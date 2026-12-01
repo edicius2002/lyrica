@@ -203,6 +203,38 @@ def test_a_song_with_no_cover_does_not_wear_the_last_one(panel):
     assert panel._shown.cover is None
 
 
+def test_reel_thumbnail_is_cleared_if_song_art_cannot_be_drawn_yet(panel, monkeypatch):
+    from PIL import Image
+
+    from lyrica import app as A
+    from lyrica import songcolour
+
+    previous = panel.canvas.create_image(0, 0)
+    panel._thumb_image = previous
+    monkeypatch.setattr(panel, "_dragging", True)
+    song = Snapshot(app="Chrome.UserData.Profile3", artist="joost klein",
+                    title="Joost - Filthy Dog (Official Video)", ok=True, playing=True)
+    panel._loading = A.Track(gen=2, snapshot=song, searched=True,
+                             art=(Image.new("RGB", (20, 20)), None, songcolour.NEUTRAL))
+    panel._promote()
+    panel._apply_art()
+    assert panel._card_for(song)[0] == "Filthy Dog"
+    assert previous not in panel.canvas.find_all()
+    monkeypatch.setattr(panel, "_dragging", False)
+    panel._apply_art()
+    assert panel._thumb_image in panel.canvas.find_all()
+
+
+def test_cached_query_cannot_restore_the_repeated_video_credit(overlay):
+    from lyrica.artwork import Release
+
+    song = Snapshot(app="Chrome.UserData.Profile3", artist="joost klein",
+                    title="Joost - Filthy Dog (Official Video)", ok=True)
+    overlay._identified = Release()
+    overlay.lyrics = Lyrics(queried=("joost klein", "Joost - Filthy Dog"))
+    assert overlay._card_for(song)[0] == "Filthy Dog"
+
+
 def test_a_worker_that_answers_after_its_track_was_abandoned_is_ignored(panel):
     # Background threads publish generation-stamped answers. Once neither the
     # loading nor shown track owns that generation, the UI thread drops it.

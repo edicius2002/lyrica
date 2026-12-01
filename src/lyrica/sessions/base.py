@@ -38,6 +38,9 @@ JUNK_TAIL = re.compile(
 )
 
 SEPARATORS = (" - ", " – ", " — ", " | ")
+_VIDEO_SEPARATOR = re.compile(r"\s+[-–—|:]\s+")
+_OFFICIAL_TAG = re.compile(
+    r"\s*[\[(](?:official (?:music )?(?:video|audio)|v[ií]deo oficial)[\])]\s*$", re.IGNORECASE)
 
 # What can join one artist to the next in a credit: "A, B - Title", "A & B",
 # "A feat. B". Used to tell a longer credit apart from a song whose name simply
@@ -69,6 +72,28 @@ def split_browser_title(title: str) -> tuple[str, str]:
             artist, track = title.split(sep, 1)
             return artist.strip(), track.strip()
     return "", title.strip()
+
+
+def _browser_credit(channel: str, title: str) -> tuple[str, str]:
+    """Return the explicit credit and track when a video title corroborates the channel."""
+    separators = list(_VIDEO_SEPARATOR.finditer(title))
+    if not channel or not separators:
+        return "", title
+    names = {r.name.casefold() for r in artist_readings(channel, channel_hint=True)}
+    # In an official upload the video may credit the performer's stage name
+    # while the channel uses their full name ("Joost" / "joost klein").
+    words = channel.casefold().split()
+    if (len(words) == 2 and len(words[0]) >= 4 and _OFFICIAL_TAG.search(title)
+            and words[0] not in {"official", "music", "canal", "channel", "radio"}):
+        names.add(words[0])
+    first, last = separators[0], separators[-1]
+    edges = ((title[:first.start()], title[first.end():]),
+             (_OFFICIAL_TAG.sub("", title[last.end():]), title[:last.start()]))
+    for credit, track in edges:
+        if track.strip() and any(r.name.casefold() in names
+                                 for r in artist_readings(credit, channel_hint=True)):
+            return credit.strip(), track.strip()
+    return "", title
 
 
 def strip_artist_prefix(artist: str, title: str) -> str:
@@ -130,9 +155,15 @@ class Snapshot:
         artist, title = self.artist.strip(), self.title
         if not artist and self.is_browser:
             artist, title = split_browser_title(title)
-        title = strip_artist_prefix(artist, title)
+        title = self._track_title(artist, title)
         artist = clean_artist(artist)
-        return artist, clean_title(strip_artist_prefix(artist, title))
+        return artist, clean_title(title)
+
+    def _track_title(self, artist: str, title: str) -> str:
+        stripped = strip_artist_prefix(clean_artist(artist), strip_artist_prefix(artist, title))
+        if stripped != title or not self.is_browser:
+            return stripped
+        return _browser_credit(artist, title)[1]
 
     def lookup_candidates(self) -> list[tuple[str, str]]:
         """Artist/title pairs to try, best first.
@@ -172,10 +203,12 @@ class Snapshot:
             artist, title = split_browser_title(title)
         readings = artist_readings(artist, channel_hint=self.is_browser)
         main = readings[0]
-        main_title = strip_artist_prefix(main.name, strip_artist_prefix(artist.strip(), title))
+        main_title = self._track_title(artist.strip(), title)
         add(main, main_title)
         if self.is_browser:
-            split_artist, split_title = split_browser_title(self.title)
+            split_artist, split_title = _browser_credit(self.artist, self.title)
+            if not split_artist:
+                split_artist, split_title = split_browser_title(self.title)
             if split_artist:
                 add(artist_readings(split_artist, channel_hint=False)[0], split_title)
         # Only the reported channel gets speculative suffix interpretations.

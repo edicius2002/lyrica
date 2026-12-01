@@ -55,7 +55,7 @@ from lyrica.lyrics import (
 )
 from lyrica.overlay_text import OUTLINE_COLOUR, measure, split_for_wrapping
 from lyrica.providers import fetch_for_candidates
-from lyrica.sessions import Snapshot, create_reader
+from lyrica.sessions import Snapshot, clean_title, create_reader
 from lyrica.workers import TrackWorkers, WorkerResult
 
 # Logical pixels at 96 dpi; scaled by the chrome's DPI factor at startup.
@@ -1548,13 +1548,16 @@ class Overlay:
                 else:
                     track.art = result.value
 
+    @staticmethod
+    def _is_unnamed_reel(snap: Snapshot) -> bool:
+        return (is_chrome_app(snap.app) and snap.title.strip().casefold() == "instagram"
+                and not snap.artist.strip() and not snap.album.strip())
+
     def _lookup_candidates(self, snap: Snapshot):
         # Artist-less reels often publish the document title as the entire
         # media description. A catalogue hit for the song "Instagram" would
         # supply an unrelated cover, artist and lyrics to that reel.
-        if (self._browser_source is not None and is_chrome_app(snap.app)
-                and snap.title.strip().casefold() == "instagram"
-                and not snap.artist.strip() and not snap.album.strip()):
+        if self._browser_source is not None and self._is_unnamed_reel(snap):
             return []
         return snap.search_candidates()
 
@@ -1652,6 +1655,13 @@ class Overlay:
         build = self._art_builder()
         wanted = max(600, self._thumb_size * 4)
         read_artwork = self.reader.read_artwork
+        previous_cover = None
+        retry_player = is_chrome_app(snap.app) and bool(snap.session_id)
+        # Across a reel/song switch the old pixels can outlive the old title.
+        # Two tracks on the same album, on the other hand, can share a sleeve.
+        if (retry_player and self._shown.cover
+                and self._is_unnamed_reel(self._shown.snapshot) != self._is_unnamed_reel(snap)):
+            previous_cover = self._shown.cover
 
         def work(cancelled):
             # One cover, shown once. Fetching the good one first and only
@@ -1662,6 +1672,17 @@ class Overlay:
             data = artwork.best_cover_for_candidates(candidates, album, size=wanted)
             if not data and not cancelled.is_set():
                 data = read_artwork(snap)
+                # Chrome can publish the title before its Windows thumbnail, or
+                # the previous reel's read can still occupy the reader slot.
+                if retry_player:
+                    for delay in (0.25, 0.75, 1.5):
+                        if data and data != previous_cover:
+                            break
+                        if cancelled.wait(delay):
+                            return None
+                        data = read_artwork(snap)
+                    if data == previous_cover:
+                        data = None
             if cancelled.is_set():
                 return None
             # After the cover, because the search both need has then run and its
@@ -1851,7 +1872,7 @@ class Overlay:
         self._clear_views()
         self.line_index = -1
         self._card_raw = None       # so the card re-derives against the new song
-        if self._pending_art is None:
+        if self._pending_art is None or self._dragging:
             self._forget_cover()
         logger.info("now showing %s", self.track_key)
 
@@ -1978,6 +1999,10 @@ class Overlay:
             readings = [c.artist.rule for c in snap.search_candidates()
                         if (c.artist.name, c.title) == found]
             if readings and all(rule in ('vevo', 'decorated') for rule in readings):
+                found = ()
+            elif snap.is_browser and found == (snap.artist, clean_title(snap.title)):
+                # A cached query may still contain the full video title.
+                # Display the current reading of those same player fields.
                 found = ()
         artist, title = found or snap.norm_artist_title()
         if self.offset:

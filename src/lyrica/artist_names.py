@@ -12,7 +12,7 @@ _DASHES = "-‐‑–—"
 _TOPIC = re.compile(rf"\s+[{_DASHES}]\s+topic$", re.IGNORECASE)
 _VEVO = re.compile(r"vevo$", re.IGNORECASE)
 _VEVO_EXTRA = re.compile(r"(official|music)$", re.IGNORECASE)
-_LABEL = r"(?:official|oficial|tv|channel|canal|youtube|productions|producciones)"
+_LABEL = r"(?:official|oficial|tv|yt|channel|canal|youtube|productions|producciones)"
 _DECORATED = re.compile(
     rf"\s+(?:[{_DASHES}]\s+)?(?:{_LABEL}|\({_LABEL}\)|\[{_LABEL}\])$",
     re.IGNORECASE,

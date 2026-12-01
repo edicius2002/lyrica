@@ -31,6 +31,24 @@ def test_repeated_topic_channel_is_removed_before_normalizing_artist():
     assert snap.lookup_candidates()[0] == ('BTS', 'Song')
 
 
+@pytest.mark.parametrize(("channel", "raw", "expected"), [
+    ("joost klein", "Joost - Filthy Dog (Official Video)", "Filthy Dog"),
+    ("Joost YT", "JOOST — Filthy Dog", "Filthy Dog"),
+    ("Joost", "Joost YT - Filthy Dog", "Filthy Dog"),
+    ("Joost", "Filthy Dog | Joost (Official Video)", "Filthy Dog"),
+    ("Joost Official", "Filthy Dog (Live) – Joost", "Filthy Dog (Live)"),
+    ("Queen", "Another - Part - Queen", "Another - Part"),
+    ("The National", "The - Last Song (Official Video)", "The - Last Song"),
+    ("Joost", "Joostland - Part II", "Joostland - Part II"),
+    ("Joost", "Filthy Dog (feat. Joost)", "Filthy Dog (feat. Joost)"),
+])
+def test_browser_artist_at_either_edge_of_a_video_title(channel, raw, expected):
+    snap = Snapshot(app="Chrome.UserData.Profile3", artist=channel, title=raw)
+    assert snap.norm_artist_title()[1] == expected
+    assert snap.search_candidates()[0].title == expected
+    assert snap.track_key().endswith("|" + raw)
+
+
 def test_vevo_readings_keep_evidence_and_explicit_title_priority():
     snap = Snapshot(app='chrome.exe', artist='BillieEilishVEVO',
                     title='Billie Eilish - CHIHIRO (Official Video)')
