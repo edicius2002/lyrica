@@ -1597,7 +1597,7 @@ class Overlay:
         lyrics jump once into place, which is better than a card held back.
         """
         snap = loading.snapshot
-        if not snap.is_browser or not youtube.api_key():
+        if not snap.is_youtube or not youtube.api_key():
             return
         gen, title, duration = loading.gen, snap.title, snap.duration
 

@@ -339,6 +339,68 @@ def test_two_playing_windows_sessions_do_not_flip_when_enumeration_reorders(monk
     assert first.session_id == second.session_id
 
 
+@pytest.mark.parametrize("current_title", ["A", "B"])
+def test_windows_current_breaks_playing_tie_then_selection_sticks(monkeypatch, current_title):
+    manager = FakeWindowsManager([FakeWindowsSession("A"), FakeWindowsSession("B")])
+    # The manager can return a different projection of the same browser session.
+    current = FakeWindowsSession(current_title)
+    monkeypatch.setattr(manager, "get_current_session", lambda: current)
+    wire_windows_manager(monkeypatch, manager)
+    reader = WindowsSessionReader()
+    assert asyncio.run(reader._read()).title == current_title
+    current.media.title = "B" if current_title == "A" else "A"
+    assert asyncio.run(reader._read()).title == current_title
+
+
+def test_unusable_current_session_keeps_a_deterministic_playing_choice(monkeypatch):
+    a, b = FakeWindowsSession("A"), FakeWindowsSession("B")
+    paused = FakeWindowsSession("Paused", status="PAUSED")
+    manager = FakeWindowsManager([a, b, paused])
+    wire_windows_manager(monkeypatch, manager)
+    monkeypatch.setattr(manager, "get_current_session", lambda: None)
+    expected = asyncio.run(WindowsSessionReader()._read()).title
+    assert expected in ("A", "B")
+    manager.sessions.reverse()
+    for current in (paused, FakeWindowsSession("Gone")):
+        monkeypatch.setattr(manager, "get_current_session", lambda current=current: current)
+        assert asyncio.run(WindowsSessionReader()._read()).title == expected
+
+    def vanished():
+        raise OSError("session disappeared")
+
+    monkeypatch.setattr(manager, "get_current_session", vanished)
+    assert asyncio.run(WindowsSessionReader()._read()).title == expected
+
+
+def test_slow_current_hint_does_not_hold_up_two_ready_players(monkeypatch):
+    manager = FakeWindowsManager([FakeWindowsSession("A"), FakeWindowsSession("B")])
+    current = FakeWindowsSession("A")
+
+    async def stalled_media():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(current, "try_get_media_properties_async", stalled_media)
+    monkeypatch.setattr(manager, "get_current_session", lambda: current)
+    wire_windows_manager(monkeypatch, manager)
+
+    async def read():
+        return await asyncio.wait_for(WindowsSessionReader()._read(), timeout=1)
+
+    assert asyncio.run(read()).playing
+
+
+def test_duplicate_current_binding_cannot_override_the_fallback(monkeypatch):
+    a, b = FakeWindowsSession("A"), FakeWindowsSession("B")
+    manager = FakeWindowsManager([a, b])
+    wire_windows_manager(monkeypatch, manager)
+    monkeypatch.setattr(manager, "get_current_session", lambda: None)
+    fallback = asyncio.run(WindowsSessionReader()._read()).title
+    other = a if fallback == "B" else b
+    manager.sessions.append(FakeWindowsSession(other.media.title))
+    monkeypatch.setattr(manager, "get_current_session", lambda: other)
+    assert asyncio.run(WindowsSessionReader()._read()).title == fallback
+
+
 def test_a_paused_selection_switches_to_another_playing_session(monkeypatch):
     a = FakeWindowsSession("A")
     b = FakeWindowsSession("B")
@@ -396,7 +458,7 @@ def test_sessions_sharing_an_app_id_have_distinct_bindings(monkeypatch):
     reader = WindowsSessionReader()
 
     first = asyncio.run(reader._read())
-    manager.sessions = [manager.sessions[1]]
+    manager.sessions = [s for s in manager.sessions if s.media.title != first.title]
     second = asyncio.run(reader._read())
 
     assert first.app == second.app

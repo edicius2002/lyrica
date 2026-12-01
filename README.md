@@ -329,10 +329,12 @@ with a film, a spoken intro, a countdown — so the words arrive whole seconds
 late. `Enter` corrects that in one press and the correction is remembered for
 that track, which is all you need if it is occasional.
 
-With a YouTube Data API key it stops being your problem. SponsorBlock has a
-category, `music_offtopic`, that exists only for music videos and marks the
-parts of one that are not the song; a segment beginning at zero says exactly
-where the song starts. Checked against twelve videos by removing every marked
+When Windows identifies the installed YouTube or YouTube Music web app, a
+YouTube Data API key enables automatic intro adjustment. A session identified
+only as Chrome or Edge uses manual adjustment, even on a YouTube tab.
+SponsorBlock's `music_offtopic` category marks stretches of a video outside
+the song. When a segment begins at zero, its end marks where the song starts.
+Checked against twelve videos by removing every marked
 stretch and comparing what was left against the release's own length, eleven
 agreed within seven seconds.
 

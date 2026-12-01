@@ -18,6 +18,13 @@ from lyrica.metadata import LookupCandidate
 # Browser apps may leave `artist` empty and encode "Artist - Title" in the title
 BROWSER_HINTS = ("chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "safari")
 
+# Chromium's kYoutubeAppId and kYoutubeMusicAppId in a Windows web-app AUMID.
+# An optional profile follows the application component.
+YOUTUBE_WEB_APPS = {
+    "_crx_agimnkijcaahngcdmfeangaknmldooml",
+    "_crx_cinhimbnkkaeohfgghhklpknlkffjgod",
+}
+
 NOISE = re.compile(
     r"[\(\[][^\)\]]*(official|oficial|video|audio|lyric|letra|visualizer|remaster|hd|4k|mv|m/v)[^\)\]]*[\)\]]",
     re.IGNORECASE,
@@ -110,6 +117,12 @@ class Snapshot:
     @property
     def is_browser(self) -> bool:
         return any(h in self.app.lower() for h in BROWSER_HINTS)
+
+    @property
+    def is_youtube(self) -> bool:
+        parts = self.app.casefold().split(".", 2)
+        return (len(parts) >= 2 and parts[0] in {"chrome", "chromium", "msedge"}
+                and parts[1] in YOUTUBE_WEB_APPS)
 
     def norm_artist_title(self) -> tuple[str, str]:
         """Best single guess at artist and title. Used for display and as the

@@ -11,9 +11,8 @@ player says it lasts. The verbose title a browser reports — the one that repea
 the artist and carries "(Official Video)" — is an asset here, because it is very
 nearly the video's real title.
 
-The length check is what makes this safe rather than merely likely. Without it a
-SoundCloud stream, which reaches the media session looking much the same, would
-be matched to somebody's YouTube upload and given that video's intro.
+The caller checks the source application before searching. The length check
+helps distinguish uploads once the session has been identified as YouTube.
 
 Needs a key of the user's own, for the same reason Discogs does: a credential
 inside a repository is a credential waiting to be committed. Without one this

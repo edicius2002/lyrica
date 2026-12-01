@@ -18,7 +18,8 @@ class StableSessionSelector:
     def __init__(self):
         self.selected: str | None = None
 
-    def choose(self, candidates: list[SessionCandidate]) -> str | None:
+    def choose(self, candidates: list[SessionCandidate],
+               preferred: str | None = None) -> str | None:
         if not candidates:
             self.selected = None
             return None
@@ -27,12 +28,10 @@ class StableSessionSelector:
              if candidate.identity == self.selected),
             None,
         )
-        if retained is not None and retained.playing:
-            return retained.identity
-
         playing = [candidate for candidate in candidates if candidate.playing]
         if playing:
-            chosen = min(playing, key=lambda candidate: candidate.identity)
+            chosen = min(playing, key=lambda c: (
+                c.identity != self.selected, c.identity != preferred, c.identity))
         elif retained is not None:
             chosen = retained
         else:

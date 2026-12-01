@@ -18,6 +18,24 @@ def _eventually(check):
         time.sleep(0.005)
 
 
+@pytest.mark.parametrize(("app_id", "expect_lookup"), [
+    ("chrome.exe", False),
+    ("MSEdge", False),
+    ("Firefox", False),
+    ("Chrome._crx_pjibgclleladliembfgfagdaldikeohf", False),  # Spotify
+    ("Chrome._crx_agimnkijcaahngcdmfeangaknmldoomlx", False),
+    ("Chrome._crx_agimnkijcaahngcdmfeangaknmldooml", True),
+    ("MSEdge._crx_cinhimbnkkaeohfgghhklpknlkffjgod.Profile1", True),
+])
+def test_cuts_lookup_requires_youtube_source(overlay, monkeypatch, app_id, expect_lookup):
+    submitted = []
+    monkeypatch.setattr(app.youtube, "api_key", lambda: "key")
+    monkeypatch.setattr(overlay._workers, "submit", lambda kind, work: submitted.append(kind))
+    track = Track(snapshot=Snapshot(app=app_id, title="Song (Official YouTube Video)"), gen=1)
+    overlay._start_cuts(track)
+    assert submitted == (["cuts"] if expect_lookup else [])
+
+
 def test_shutdown_releases_pending_jobs_and_ignores_a_late_answer():
     workers = TrackWorkers()
     entered, release = threading.Event(), threading.Event()
@@ -89,7 +107,8 @@ def test_rapid_skips_run_only_first_and_last_provider_calls(overlay, monkeypatch
     monkeypatch.setattr(app.sponsorblock, "cuts_for", find_cuts)
 
     def start(title):
-        overlay._start_fetch(Snapshot(app="chrome", artist="Singer", title=title))
+        overlay._start_fetch(Snapshot(app="Chrome._crx_agimnkijcaahngcdmfeangaknmldooml",
+                                      artist="Singer", title=title))
 
     try:
         start("First")
