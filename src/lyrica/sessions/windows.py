@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 # A missed display deadline clears stale lyrics. The broker still owns the
 # pending operation until it delivers a terminal result.
 READ_TIMEOUT_S = 5.0
+CURRENT_HINT_TIMEOUT_S = 0.25  # The playing records are already ready to display.
 FALLBACK_POLL_S = 5.0
 RETRY_INITIAL_S = 1.0
 RETRY_MAX_S = 30.0
@@ -257,15 +258,42 @@ class WindowsSessionReader(SessionReader):
         if not records:
             self._selector.choose([])
             return Snapshot()
+        playing = {s.session_id for _, s, _ in records if s.playing}
+        preferred = None
+        if len(playing) > 1 and self._selector.selected not in playing:
+            preferred = await self._current_playing_id(records)
         selected = self._selector.choose([
             SessionCandidate(snapshot.session_id, snapshot.playing, status == "PAUSED")
             for _session, snapshot, status in records
-        ])
+        ], preferred)
         # Duplicate metadata is not a physical session identity. For display,
         # prefer the playing reading; never let a paused duplicate mask it.
         return max(
             (snapshot for _, snapshot, _ in records if snapshot.session_id == selected),
             key=lambda snapshot: (snapshot.playing, snapshot.position))
+
+    async def _current_playing_id(self, records) -> str | None:
+        """Use the system's preference only if it identifies a unique playing record."""
+        eligible = {s.session_id for _, s, _ in records if s.playing and not s.session_ambiguous}
+        if not eligible:
+            return None
+        try:
+            current = self._manager.get_current_session()
+            if current is None:
+                return None
+            for session, snapshot, _ in records:
+                if session is current:
+                    return snapshot.session_id if snapshot.session_id in eligible else None
+            # WinRT can give us a fresh projection of the current session.
+            # An app id alone cannot distinguish two tabs in that browser.
+            async with asyncio.timeout(CURRENT_HINT_TIMEOUT_S):
+                readings = await self._records([current])
+        except (OSError, RuntimeError):
+            return None
+        if readings and readings[0][1].playing:
+            identity = readings[0][1].session_id
+            return identity if identity in eligible else None
+        return None
 
     def _retain_continuation(self, current: list[Snapshot]) -> None:
         """Follow one unambiguous metadata change without retaining COM objects.

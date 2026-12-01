@@ -44,6 +44,7 @@ from lyrica import (
     meter as meter_mod,
 )
 from lyrica import palette as palette_mod
+from lyrica.browser_source import BrowserSource, is_chrome_app
 from lyrica.lineview import LineView
 from lyrica.lyrics import (
     BACKING_CROSS_SOURCE_ALIGNED,
@@ -481,6 +482,13 @@ def _font_for_single_row(text: str, font: tuple, available: float) -> tuple:
 class Overlay:
     def __init__(self):
         self.reader = create_reader(interval=0.5)
+        self._browser_source = (
+            BrowserSource() if os.name == "nt" and os.getenv("LYRICA_BROWSER_SOURCE") == "1"
+            else None
+        )
+        self._source_snapshot = None
+        self._source_check_at = 0.0
+        self._source_label = ""
         self.hotkeys = hotkeys.create_listener()
         self.meter = meter_mod.create_meter()
         self.beam = None
@@ -1540,6 +1548,16 @@ class Overlay:
                 else:
                     track.art = result.value
 
+    def _lookup_candidates(self, snap: Snapshot):
+        # Artist-less reels often publish the document title as the entire
+        # media description. A catalogue hit for the song "Instagram" would
+        # supply an unrelated cover, artist and lyrics to that reel.
+        if (self._browser_source is not None and is_chrome_app(snap.app)
+                and snap.title.strip().casefold() == "instagram"
+                and not snap.artist.strip() and not snap.album.strip()):
+            return []
+        return snap.search_candidates()
+
     def _start_fetch(self, snap: Snapshot):
         """Begin assembling the track that is now playing.
 
@@ -1577,7 +1595,7 @@ class Overlay:
         gen = loading.gen
 
         def work(_cancelled):
-            found = fetch_for_candidates(snap.search_candidates(), snap.duration,
+            found = fetch_for_candidates(self._lookup_candidates(snap), snap.duration,
                                          snap.album)
             return WorkerResult(gen, "lyrics", found)
 
@@ -1597,7 +1615,7 @@ class Overlay:
         lyrics jump once into place, which is better than a card held back.
         """
         snap = loading.snapshot
-        if not snap.is_browser or not youtube.api_key():
+        if not snap.is_youtube or not youtube.api_key():
             return
         gen, title, duration = loading.gen, snap.title, snap.duration
 
@@ -1626,7 +1644,7 @@ class Overlay:
             return
 
         snap = loading.snapshot
-        candidates = snap.search_candidates()
+        candidates = self._lookup_candidates(snap)
         album = snap.album
         shape_gen = self._shape_gen
         shape_changed = self._shape_changed
@@ -1926,13 +1944,26 @@ class Overlay:
         queried = getattr(lyr, "queried", ()) if lyr is not None else ()
         return queried if len(queried) == 2 and all(queried) else ()
 
-    def _card_for(self, snap: Snapshot) -> tuple[str, str]:
+    def _source_for_card(self, shown: Snapshot, current: Snapshot) -> str:
+        if self._browser_source is None or not shown.ok or not is_chrome_app(shown.app):
+            return ""
+        if not current.playing or current.playback_key() != shown.playback_key():
+            return "Chrome"
+        now = time.monotonic()
+        if current is not self._source_snapshot or now >= self._source_check_at:
+            site = self._browser_source.label_for(current)
+            self._source_label = f"Chrome · {site}" if site else "Chrome"
+            self._source_check_at = now + 0.5
+            self._source_snapshot = current
+        return self._source_label
+
+    def _card_for(self, snap: Snapshot, source: str = "") -> tuple[str, str]:
         # Short-circuited on the raw inputs. Measuring text costs a round trip
         # into Tk, and this runs on every tick where the song changes a few
         # times an hour — a millisecond spent re-deriving an unchanged string
         # is a millisecond mouse events spend queued.
         found = self._resolved_name()
-        raw = (snap.ok, snap.artist, snap.title, found, round(self.offset, 2))
+        raw = (snap.ok, snap.artist, snap.title, found, round(self.offset, 2), source)
         if raw == self._card_raw:
             return self._card_text or ("", "")
         self._card_raw = raw
@@ -1949,6 +1980,12 @@ class Overlay:
         if self.offset:
             title += f"   [{self.offset:+.2f}s]"
         limit = self.wrap - self._thumb_size
+        if source:
+            # Keep the site readable even beside a long list of artist credits.
+            suffix = f"  ·  {source}"
+            room = limit - self._artist_font.measure(suffix)
+            artist = (self._fit(artist, self._artist_font, room) + suffix
+                      if artist and room >= self._artist_font.measure("…") else source)
         return (self._fit(title, self._title_font, limit),
                 self._fit(artist, self._artist_font, limit))
 
@@ -3000,8 +3037,8 @@ class Overlay:
             # newly selected track is paused. Otherwise artwork waits with the
             # frozen frame instead of quietly changing beneath it.
             self._apply_art()
-        card = self._card_for(self._shown.snapshot if self._shown.snapshot.ok
-                              else snap)
+        shown = self._shown.snapshot if self._shown.snapshot.ok else snap
+        card = self._card_for(shown, self._source_for_card(shown, snap))
         if card != self._card_text:
             self._card_text = card
             title, artists = card
@@ -3388,9 +3425,13 @@ class Overlay:
         self.tray.start()
         chrome_mod.hold_timer_resolution(True)
         try:
+            if self._browser_source is not None:
+                self._browser_source.start()
             self._tick()
             self.root.mainloop()
         finally:
+            if self._browser_source is not None:
+                self._browser_source.stop()
             self._workers.close()
             # Every exit, not only the one that goes through `_close`: the loop
             # can also end because the root was destroyed from under it, or

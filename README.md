@@ -322,6 +322,29 @@ The token is read from the environment and never written to disk by Lyrica, so
 it cannot end up in the repository. It is sent as a request header rather than
 in the URL, since a URL ends up in logs and proxies and a header does not.
 
+### Show which site is playing in Chrome (Windows)
+
+The optional Chrome companion adds a label such as **Chrome · Instagram** to
+the track card. It checks Instagram, YouTube, YouTube Music, Spotify Web
+and SoundCloud pages for audio or video playing at normal speed in the main
+page. Embedded or inaccessible players can leave the source unidentified. For a reel with
+only “Instagram” as its title, Lyrica also checks the duration and playback
+position against Windows.
+
+1. In each Chrome profile you use for playback, open `chrome://extensions`,
+   enable **Developer mode**, choose **Load unpacked** and select
+   [browser/chrome](browser/chrome) from this checkout.
+2. Set `LYRICA_BROWSER_SOURCE=1` in Lyrica's `.env` and restart Lyrica.
+3. Reload any music tabs that were open during installation and start playback.
+
+The extension sends playback readings to `127.0.0.1:43829` on your computer.
+The setting enables Lyrica's listener. Disable the extension in Chrome to
+stop it sending readings. When readings are missing or ambiguous, the card shows
+**Chrome**. With this option enabled, a Chrome track whose entire description
+is the page title “Instagram” is displayed without a catalogue or lyrics
+lookup. A reel's site label alone cannot identify the music in the clip or
+where the clip starts in the song.
+
 ### Videos that open with an intro (optional)
 
 A lyric timeline is anchored to the release. A music video is not — it opens
@@ -329,10 +352,12 @@ with a film, a spoken intro, a countdown — so the words arrive whole seconds
 late. `Enter` corrects that in one press and the correction is remembered for
 that track, which is all you need if it is occasional.
 
-With a YouTube Data API key it stops being your problem. SponsorBlock has a
-category, `music_offtopic`, that exists only for music videos and marks the
-parts of one that are not the song; a segment beginning at zero says exactly
-where the song starts. Checked against twelve videos by removing every marked
+When Windows identifies the installed YouTube or YouTube Music web app, a
+YouTube Data API key enables automatic intro adjustment. A session identified
+only as Chrome or Edge uses manual adjustment, even on a YouTube tab.
+SponsorBlock's `music_offtopic` category marks stretches of a video outside
+the song. When a segment begins at zero, its end marks where the song starts.
+Checked against twelve videos by removing every marked
 stretch and comparing what was left against the release's own length, eleven
 agreed within seven seconds.
 

@@ -132,6 +132,7 @@ def test_player_artwork_is_requested_for_the_loading_snapshot(monkeypatch):
         session_id="bound-session")
     loading = Track(gen=3, snapshot=snapshot)
     panel = Overlay.__new__(Overlay)
+    panel._browser_source = None
     panel._thumb_size = 58
     panel._shape_gen = 4
     panel._workers = TrackWorkers()

@@ -1,0 +1,129 @@
+const endpoint = "http://127.0.0.1:43829/v1/tabs";
+const sites = new Map([
+  ["instagram.com", "Instagram"],
+  ["www.instagram.com", "Instagram"],
+  ["youtube.com", "YouTube"],
+  ["www.youtube.com", "YouTube"],
+  ["music.youtube.com", "YouTube Music"],
+  ["open.spotify.com", "Spotify Web"],
+  ["soundcloud.com", "SoundCloud"],
+  ["www.soundcloud.com", "SoundCloud"]
+]);
+
+function siteOf(address) {
+  if (!address) return;
+  const url = new URL(address);
+  if (url.protocol === "https:" && !url.port) return sites.get(url.hostname);
+}
+
+async function readTab(tab) {
+  const site = siteOf(tab.url);
+  if (!site || tab.status !== "complete" || tab.pendingUrl) return null;
+  let timer;
+  try {
+    // A discarded or unresponsive renderer must not delay other tabs.
+    const reading = await Promise.race([
+      chrome.tabs.sendMessage(tab.id, "measure-playback", { frameId: 0 }),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 350); })
+    ]);
+    if (reading?.title) {
+      const { title, artist, duration, position } = reading;
+      return { site, title, artist, duration, position };
+    }
+  } catch {
+    // Includes tabs opened before installation, or closed during measurement.
+  } finally {
+    clearTimeout(timer);
+  }
+  return null;
+}
+
+let session;
+async function publish(tabs, uncertain) {
+  if (!session) {
+    const saved = await chrome.storage.session.get("sender");
+    session = saved.sender || { client: crypto.randomUUID(), sequence: 0, active: false };
+  }
+  const active = tabs.length > 0 || uncertain;
+  if (!active && !session.active) return;
+  session.active = active;
+  session.sequence++;
+  // Reserve the sequence before sending, including across worker restarts.
+  await chrome.storage.session.set({ sender: session });
+  const { client, sequence } = session;
+  const controller = new AbortController();
+  const cutoff = setTimeout(() => controller.abort(), 700);
+  try {
+    await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client, sequence, tabs, uncertain }),
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+      signal: controller.signal
+    });
+  } catch {
+    // Lyrica may be closed. The next active snapshot is self-contained.
+  } finally {
+    clearTimeout(cutoff);
+  }
+}
+
+let timer;
+let running = false;
+let pending = false;
+let revision = 0;
+let lastStart = -Infinity;
+
+function schedule(delay = 0) {
+  clearTimeout(timer);
+  if (running) {
+    pending = true;
+    return;
+  }
+  timer = setTimeout(refresh, Math.max(delay, 250 - (performance.now() - lastStart)));
+}
+
+async function refresh() {
+  running = true;
+  pending = false;
+  lastStart = performance.now();
+  const started = revision;
+  let audible = false;
+  try {
+    const all = await chrome.tabs.query({ audible: true });
+    const playing = all.filter(tab => !tab.mutedInfo?.muted);
+    audible = all.length > 0;
+    const readings = playing.length <= 16 ? await Promise.all(playing.map(readTab)) : [];
+    if (started !== revision) return;
+    const tabs = readings.filter(Boolean);
+    // Windows can retain a playing tab as its media session after Chrome mutes it.
+    await publish(tabs, tabs.length !== all.length);
+  } finally {
+    running = false;
+    if (pending) schedule();
+    else if (audible) schedule(1400 - (performance.now() - lastStart));
+  }
+}
+
+function invalidate() {
+  revision++;
+  schedule();
+}
+
+chrome.tabs.onUpdated.addListener((_id, change) => {
+  if ("audible" in change || "mutedInfo" in change || "url" in change || "status" in change) invalidate();
+});
+chrome.tabs.onRemoved.addListener(invalidate);
+chrome.tabs.onReplaced.addListener(invalidate);
+chrome.runtime.onStartup.addListener(invalidate);
+chrome.runtime.onInstalled.addListener(invalidate);
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message === "playback-changed" && sender.id === chrome.runtime.id &&
+      sender.frameId === 0 && siteOf(sender.url)) {
+    schedule();
+    respond(Boolean(sender.tab?.audible));
+  }
+});

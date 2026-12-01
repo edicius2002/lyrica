@@ -135,8 +135,9 @@ The Windows adapter enumerates all media sessions and maps them to immutable
 records before selection. A pure stateful selector keeps the chosen record
 while it is playing, keeps it while paused if nothing else is playing, switches
 when it disappears, and switches when it pauses while another session plays.
-Initial and replacement ties use a deterministic identity rather than
-enumeration order.
+For an initial or replacement tie between playing sessions, the reader prefers
+the Windows current session when its binding matches a unique playing record.
+If the preference is unavailable or ambiguous, the lowest binding wins.
 
 The binding includes the app id and track metadata; an app id alone is not a
 session identity because browsers publish several sessions under one id.
@@ -161,6 +162,10 @@ same operation to finish before retrying a terminal failure. Session, playback,
 timeline and metadata events wake the reader. A periodic full read recovers
 changes that a player missed reporting. Between full reads, timeline updates
 can reuse the artist, title and album already read for a session.
+
+SponsorBlock lookups require a recognized Chrome, Chromium or Edge application
+ID containing the YouTube or YouTube Music web app component. A generic browser
+session keeps manual timing. See Chromium's [web app identifiers](https://chromium.googlesource.com/chromium/src/+/f300a2af020de6cd216c9cb783c9b3109b/chrome/browser/web_applications/web_app_id_constants.h).
 
 Seek and artwork requests carry the snapshot they are acting for onto the
 reader's loop. Each resolves the exact binding against live session metadata
