@@ -42,7 +42,12 @@ def _line(panel):
     return view.text if view is not None else None
 
 
-def test_browser_source_follows_the_displayed_session_and_expires(overlay, monkeypatch):
+@pytest.mark.parametrize(("site", "display"), [
+    ("YouTube", "YouTube"), ("YouTube Music", "YouTube Music"),
+    ("Spotify Web", "Spotify"), ("SoundCloud", "SoundCloud"), ("Instagram", ""),
+])
+def test_browser_source_follows_the_displayed_session_and_expires(overlay, monkeypatch,
+                                                                 site, display):
     from dataclasses import replace
 
     from lyrica.app import Track
@@ -53,22 +58,23 @@ def test_browser_source_follows_the_displayed_session_and_expires(overlay, monke
     overlay._fetching_key = snap.playback_key()
     monkeypatch.setattr(overlay.reader, "snapshot", snap)
     monkeypatch.setattr(overlay.root, "after", lambda *_: None)
-    labels = iter(["Instagram", ""])
+    labels = iter([site, ""])
     receiver = SimpleNamespace(label_for=lambda _: next(labels))
     monkeypatch.setattr(overlay, "_browser_source", receiver)
     overlay._tick()
-    assert overlay.canvas.itemcget(overlay._artist_item, "text") == "Artist  ·  Chrome · Instagram"
-    assert overlay._source_for_card(snap, snap) == "Chrome · Instagram"
+    expected_artist = f"Artist ({display})" if display else "Artist"
+    assert overlay.canvas.itemcget(overlay._artist_item, "text") == expected_artist
+    assert overlay._source_for_card(snap, snap) == display
 
     # Still the same song, but the browser evidence has expired.
     monkeypatch.setattr(overlay, "_source_check_at", 0)
     overlay._tick()
-    assert overlay.canvas.itemcget(overlay._artist_item, "text") == "Artist  ·  Chrome"
+    assert overlay.canvas.itemcget(overlay._artist_item, "text") == "Artist"
 
     # The outgoing Chrome card cannot adopt the site of an incoming track.
     other = replace(snap, title="Other song")
-    assert overlay._source_for_card(snap, other) == "Chrome"
-    assert overlay._source_for_card(snap, replace(snap, playing=False)) == "Chrome"
+    assert overlay._source_for_card(snap, other) == ""
+    assert overlay._source_for_card(snap, replace(snap, playing=False)) == ""
     assert overlay._source_for_card(replace(snap, app="Spotify.exe"), other) == ""
 
 

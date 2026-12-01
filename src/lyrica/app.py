@@ -1948,11 +1948,14 @@ class Overlay:
         if self._browser_source is None or not shown.ok or not is_chrome_app(shown.app):
             return ""
         if not current.playing or current.playback_key() != shown.playback_key():
-            return "Chrome"
+            return ""
         now = time.monotonic()
         if current is not self._source_snapshot or now >= self._source_check_at:
             site = self._browser_source.label_for(current)
-            self._source_label = f"Chrome · {site}" if site else "Chrome"
+            self._source_label = {
+                "YouTube": "YouTube", "YouTube Music": "YouTube Music",
+                "Spotify Web": "Spotify", "SoundCloud": "SoundCloud",
+            }.get(site, "")
             self._source_check_at = now + 0.5
             self._source_snapshot = current
         return self._source_label
@@ -1982,7 +1985,7 @@ class Overlay:
         limit = self.wrap - self._thumb_size
         if source:
             # Keep the site readable even beside a long list of artist credits.
-            suffix = f"  ·  {source}"
+            suffix = f" ({source})"
             room = limit - self._artist_font.measure(suffix)
             artist = (self._fit(artist, self._artist_font, room) + suffix
                       if artist and room >= self._artist_font.measure("…") else source)
