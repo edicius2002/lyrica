@@ -42,6 +42,48 @@ def _line(panel):
     return view.text if view is not None else None
 
 
+def test_browser_source_follows_the_displayed_session_and_expires(overlay, monkeypatch):
+    from dataclasses import replace
+
+    from lyrica.app import Track
+
+    snap = Snapshot(app="chrome.exe", title="Song", artist="Artist", playing=True, ok=True)
+    overlay._loading = Track(snapshot=snap, searched=True)
+    overlay._promote()
+    overlay._fetching_key = snap.playback_key()
+    monkeypatch.setattr(overlay.reader, "snapshot", snap)
+    monkeypatch.setattr(overlay.root, "after", lambda *_: None)
+    labels = iter(["Instagram", ""])
+    receiver = SimpleNamespace(label_for=lambda _: next(labels))
+    monkeypatch.setattr(overlay, "_browser_source", receiver)
+    overlay._tick()
+    assert overlay.canvas.itemcget(overlay._artist_item, "text") == "Artist  ·  Chrome · Instagram"
+    assert overlay._source_for_card(snap, snap) == "Chrome · Instagram"
+
+    # Still the same song, but the browser evidence has expired.
+    monkeypatch.setattr(overlay, "_source_check_at", 0)
+    overlay._tick()
+    assert overlay.canvas.itemcget(overlay._artist_item, "text") == "Artist  ·  Chrome"
+
+    # The outgoing Chrome card cannot adopt the site of an incoming track.
+    other = replace(snap, title="Other song")
+    assert overlay._source_for_card(snap, other) == "Chrome"
+    assert overlay._source_for_card(snap, replace(snap, playing=False)) == "Chrome"
+    assert overlay._source_for_card(replace(snap, app="Spotify.exe"), other) == ""
+
+
+def test_bare_instagram_page_title_is_not_a_lyrics_or_catalogue_query(overlay, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setattr(overlay, "_browser_source", object())
+    reel = Snapshot(app="chrome.exe", title="Instagram", ok=True, playing=True)
+    assert overlay._lookup_candidates(reel) == []
+    song = replace(reel, artist="DEAN")
+    assert overlay._lookup_candidates(song) == song.search_candidates()
+    native = replace(reel, app="Player.exe")
+    assert overlay._lookup_candidates(native) == native.search_candidates()
+
+
 def _rendered_frame(panel):
     """The visible lyric state that a stopped transport must preserve exactly."""
     return (

@@ -322,6 +322,29 @@ The token is read from the environment and never written to disk by Lyrica, so
 it cannot end up in the repository. It is sent as a request header rather than
 in the URL, since a URL ends up in logs and proxies and a header does not.
 
+### Show which site is playing in Chrome (Windows)
+
+The optional Chrome companion adds a label such as **Chrome · Instagram** to
+the track card. It checks Instagram, YouTube, YouTube Music, Spotify Web
+and SoundCloud pages for audio or video playing at normal speed in the main
+page. Embedded or inaccessible players can leave the source unidentified. For a reel with
+only “Instagram” as its title, Lyrica also checks the duration and playback
+position against Windows.
+
+1. In each Chrome profile you use for playback, open `chrome://extensions`,
+   enable **Developer mode**, choose **Load unpacked** and select
+   [browser/chrome](browser/chrome) from this checkout.
+2. Set `LYRICA_BROWSER_SOURCE=1` in Lyrica's `.env` and restart Lyrica.
+3. Reload any music tabs that were open during installation and start playback.
+
+The extension sends playback readings to `127.0.0.1:43829` on your computer.
+The setting enables Lyrica's listener. Disable the extension in Chrome to
+stop it sending readings. When readings are missing or ambiguous, the card shows
+**Chrome**. With this option enabled, a Chrome track whose entire description
+is the page title “Instagram” is displayed without a catalogue or lyrics
+lookup. A reel's site label alone cannot identify the music in the clip or
+where the clip starts in the song.
+
 ### Videos that open with an intro (optional)
 
 A lyric timeline is anchored to the release. A music video is not — it opens
