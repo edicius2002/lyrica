@@ -12,7 +12,7 @@ from lyrica.sessions import Snapshot
 
 def _snap(title, artist, key):
     return SimpleNamespace(
-        ok=True, playing=True, position=1.0, duration=200.0,
+        app="Player.exe", ok=True, playing=True, position=1.0, duration=200.0,
         updated_at=datetime.now(UTC), live_position=lambda: 1.0,
         track_key=lambda: key, playback_key=lambda: key,
         is_browser=False, artist=artist, title=title,
@@ -76,7 +76,7 @@ def test_bare_instagram_page_title_is_not_a_lyrics_or_catalogue_query(overlay, m
     from dataclasses import replace
 
     monkeypatch.setattr(overlay, "_browser_source", object())
-    reel = Snapshot(app="chrome.exe", title="Instagram", ok=True, playing=True)
+    reel = Snapshot(app="Chrome.UserData.Profile3", title="Instagram", ok=True, playing=True)
     assert overlay._lookup_candidates(reel) == []
     song = replace(reel, artist="DEAN")
     assert overlay._lookup_candidates(song) == song.search_candidates()

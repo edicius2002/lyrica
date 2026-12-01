@@ -10,6 +10,7 @@ should not quietly override it.
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -475,7 +476,11 @@ def size_scale() -> float:
 
 
 def find_env(start: Path | None = None) -> Path | None:
-    """The nearest `.env` at or above `start`, so it works from any directory."""
+    """Prefer settings beside a packaged app, then search from the launch directory."""
+    if start is None and getattr(sys, "frozen", False):
+        installed = Path(sys.executable).with_name(FILENAME)
+        if installed.is_file():
+            return installed
     here = (start or Path.cwd()).resolve()
     for directory in (here, *here.parents):
         candidate = directory / FILENAME
