@@ -2016,8 +2016,12 @@ class Overlay:
                 # Display the current reading of those same player fields.
                 found = ()
         artist, title = found or snap.norm_artist_title()
-        # Keep production and version credits readable in the card. Lookups
-        # continue to use the original punctuation from the media session.
+        # Hide production credits on the card while retaining the player metadata for lookups.
+        title = re.sub(
+            r"\s*(?:\((?:prod\.?\s+|produced by\s+)[^()]+\)|"
+            r"\[(?:prod\.?\s+|produced by\s+)[^\[\]]+\]|"
+            r"\s[·|–—-]\s+(?:prod\.?\s+|produced by\s+).+$)",
+            "", title, flags=re.IGNORECASE).strip() or title
         title = re.sub(r"\s+\(([^()]+)\)$", r" · \1", title)
         title = title.replace("(", "").replace(")", "")
         artist = artist.replace("(", "").replace(")", "")

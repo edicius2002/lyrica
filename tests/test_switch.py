@@ -64,7 +64,7 @@ def test_browser_source_follows_the_displayed_session_and_expires(overlay, monke
     monkeypatch.setattr(overlay, "_browser_source", receiver)
     overlay._tick()
     expected_artist = f"SIX SEX · {display}" if display else "SIX SEX"
-    assert overlay.canvas.itemcget(overlay._title_item, "text") == "4 noviosS · Prod. King Doudou"
+    assert overlay.canvas.itemcget(overlay._title_item, "text") == "4 noviosS"
     assert overlay.canvas.itemcget(overlay._artist_item, "text") == expected_artist
     assert overlay._source_for_card(snap, snap) == display
     paused = replace(snap, playing=False)
