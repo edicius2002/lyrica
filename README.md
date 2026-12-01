@@ -325,7 +325,7 @@ in the URL, since a URL ends up in logs and proxies and a header does not.
 ### Show which site is playing in Chrome (Windows)
 
 The optional Chrome companion can show the confirmed music service beside the
-artist on the track card, for example **Artist (YouTube Music)**.
+artist on the track card, for example **Artist · YouTube Music**.
 It checks Instagram, YouTube, YouTube Music, Spotify Web
 and SoundCloud pages for audio or video playing at normal speed in the main
 page. Embedded or inaccessible players can leave the source unidentified. For a reel with

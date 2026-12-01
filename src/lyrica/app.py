@@ -15,6 +15,7 @@ import logging
 import logging.handlers
 import math
 import os
+import re
 import threading
 import time
 import tkinter as tk
@@ -1966,9 +1967,19 @@ class Overlay:
         return queried if len(queried) == 2 and all(queried) else ()
 
     def _source_for_card(self, shown: Snapshot, current: Snapshot) -> str:
-        if self._browser_source is None or not shown.ok or not is_chrome_app(shown.app):
+        if (self._browser_source is None or not shown.ok or not is_chrome_app(shown.app)
+                or not current.ok or current.session_ambiguous
+                or current.playback_key() != shown.playback_key()):
+            self._source_snapshot = None
+            self._source_label = ""
             return ""
-        if not current.playing or current.playback_key() != shown.playback_key():
+        if not current.playing:
+            # The displayed track keeps its confirmed credit when paused.
+            if (self._source_snapshot is not None
+                    and self._source_snapshot.playback_key() == current.playback_key()):
+                return self._source_label
+            self._source_snapshot = None
+            self._source_label = ""
             return ""
         now = time.monotonic()
         if current is not self._source_snapshot or now >= self._source_check_at:
@@ -2005,12 +2016,17 @@ class Overlay:
                 # Display the current reading of those same player fields.
                 found = ()
         artist, title = found or snap.norm_artist_title()
+        # Keep production and version credits readable in the card. Lookups
+        # continue to use the original punctuation from the media session.
+        title = re.sub(r"\s+\(([^()]+)\)$", r" · \1", title)
+        title = title.replace("(", "").replace(")", "")
+        artist = artist.replace("(", "").replace(")", "")
         if self.offset:
             title += f"   [{self.offset:+.2f}s]"
         limit = self.wrap - self._thumb_size
         if source:
             # Keep the site readable even beside a long list of artist credits.
-            suffix = f" ({source})"
+            suffix = f" · {source}"
             room = limit - self._artist_font.measure(suffix)
             artist = (self._fit(artist, self._artist_font, room) + suffix
                       if artist and room >= self._artist_font.measure("…") else source)

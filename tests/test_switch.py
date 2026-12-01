@@ -52,7 +52,8 @@ def test_browser_source_follows_the_displayed_session_and_expires(overlay, monke
 
     from lyrica.app import Track
 
-    snap = Snapshot(app="chrome.exe", title="Song", artist="Artist", playing=True, ok=True)
+    snap = Snapshot(app="chrome.exe", title="4 noviosS (Prod. King Doudou)", artist="SIX SEX",
+                    playing=True, ok=True)
     overlay._loading = Track(snapshot=snap, searched=True)
     overlay._promote()
     overlay._fetching_key = snap.playback_key()
@@ -62,14 +63,17 @@ def test_browser_source_follows_the_displayed_session_and_expires(overlay, monke
     receiver = SimpleNamespace(label_for=lambda _: next(labels))
     monkeypatch.setattr(overlay, "_browser_source", receiver)
     overlay._tick()
-    expected_artist = f"Artist ({display})" if display else "Artist"
+    expected_artist = f"SIX SEX · {display}" if display else "SIX SEX"
+    assert overlay.canvas.itemcget(overlay._title_item, "text") == "4 noviosS · Prod. King Doudou"
     assert overlay.canvas.itemcget(overlay._artist_item, "text") == expected_artist
     assert overlay._source_for_card(snap, snap) == display
+    paused = replace(snap, playing=False)
+    assert overlay._source_for_card(paused, paused) == display
 
     # Still the same song, but the browser evidence has expired.
     monkeypatch.setattr(overlay, "_source_check_at", 0)
     overlay._tick()
-    assert overlay.canvas.itemcget(overlay._artist_item, "text") == "Artist"
+    assert overlay.canvas.itemcget(overlay._artist_item, "text") == "SIX SEX"
 
     # The outgoing Chrome card cannot adopt the site of an incoming track.
     other = replace(snap, title="Other song")
