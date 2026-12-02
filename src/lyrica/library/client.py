@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -17,12 +18,26 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from lyrica import artwork, config, sponsorblock
-from lyrica.library.contract import recording_key, source_track_key
+from lyrica.library.contract import (
+    match_spotify_observation,
+    recording_key,
+    source_track_key,
+    spotify_metadata_key,
+)
 from lyrica.lyrics import Lyrics
 from lyrica.providers.cache import _lyrics_from_payload
 
 log = logging.getLogger(__name__)
 _CHECK_REVISION_S = 120
+
+
+def _spotify_key(request):
+    return spotify_metadata_key(request) if request["duration"] > 0 else None
+
+
+def _nudged(offset, delta):
+    limit = round(config.OFFSET_LIMIT_S * 1000)
+    return max(-limit, min(limit, offset + delta))
 
 
 @dataclass(frozen=True)
@@ -65,7 +80,30 @@ class ClientStore:
                     operation TEXT NOT NULL, sent INTEGER, conflict INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS unbound (
                     session TEXT PRIMARY KEY, request TEXT NOT NULL, desired INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS spotify_aliases (
+                    observation TEXT PRIMARY KEY, track TEXT);
             """)
+        with self.db(write=True) as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(tracks)")}
+            if "spotify_key" not in columns:
+                db.execute("ALTER TABLE tracks ADD COLUMN spotify_key TEXT")
+                db.execute("ALTER TABLE edits ADD COLUMN request TEXT")
+                db.execute("ALTER TABLE edits ADD COLUMN basis TEXT")
+                db.execute("ALTER TABLE edits ADD COLUMN session TEXT")
+                db.execute("CREATE INDEX tracks_spotify ON tracks(spotify_key)")
+                # Pre-alias clients used the predicted ID directly, including for replay.
+                for row in db.execute("SELECT id,request,revision FROM tracks").fetchall():
+                    request = json.loads(row["request"])
+                    metadata = _spotify_key(request)
+                    if metadata:
+                        db.execute("UPDATE tracks SET spotify_key=? WHERE id=?",
+                                   (metadata, row["id"]))
+                        db.execute("""
+                            UPDATE edits SET track=?,request=?,
+                              basis=CASE WHEN sent IS NOT NULL OR ? > 0 THEN track END WHERE track=?
+                        """, (self._pending(request), row["request"], row["revision"], row["id"]))
+            if "delta" not in {row["name"] for row in db.execute("PRAGMA table_info(edits)")}:
+                db.execute("ALTER TABLE edits ADD COLUMN delta INTEGER")
 
     @contextmanager
     def db(self, *, write=False):
@@ -81,48 +119,207 @@ class ClientStore:
         # same recording their cached ready responses are distinct.
         return (source_track_key(request) or "?") + "/" + recording_key(request)
 
+    @staticmethod
+    def _pending(request):
+        return "pending/" + source_track_key(request)
+
+    @staticmethod
+    def _alias(db, request):
+        return db.execute("SELECT track FROM spotify_aliases WHERE observation=?",
+                          (source_track_key(request),)).fetchone()
+
+    def _local_track(self, db, request):
+        metadata = _spotify_key(request)
+        if not metadata:
+            return source_track_key(request), False
+        alias = self._alias(db, request)
+        if alias is not None and alias[0] is None:
+            return None, True
+        rows = db.execute("SELECT id,request FROM tracks WHERE spotify_key=?", (metadata,))
+        matched, ambiguous = match_spotify_observation(
+            request, ((r[0], json.loads(r[1])) for r in rows))
+        if alias is not None:
+            # Newly learned editions can make a formerly unique observation ambiguous.
+            if ambiguous or (matched is not None and matched != alias[0]):
+                return None, True
+            return alias[0], False
+        return matched, ambiguous
+
+    def remote_track(self, request):
+        if not _spotify_key(request):
+            return source_track_key(request)
+        with self.db() as db:
+            alias = self._alias(db, request)
+            return self._local_track(db, request)[0] if alias else None
+
+    def pending_nudge(self, request):
+        if not _spotify_key(request):
+            return False
+        with self.db() as db:
+            return db.execute("SELECT 1 FROM edits WHERE track=? AND delta IS NOT NULL",
+                              (self._pending(request),)).fetchone() is not None
+
     def cached(self, request):
         with self.db() as db:
+            if _spotify_key(request):
+                track, ambiguous = self._local_track(db, request)
+                if track:
+                    row = db.execute("SELECT payload FROM answers WHERE key=?",
+                                     ("spotify/" + track,)).fetchone()
+                    if row:
+                        return json.loads(row[0])
+                    # Original cache rows used the first observation's exact recording key.
+                    anchor = db.execute("SELECT request FROM tracks WHERE id=?",
+                                        (track,)).fetchone()
+                    if anchor:
+                        request = json.loads(anchor[0])
+                elif ambiguous:
+                    alias = self._alias(db, request)
+                    if alias is None or alias[0] is not None:
+                        return None
             row = db.execute("SELECT payload FROM answers WHERE key=?",
                              (self.cache_key(request),)).fetchone()
         return json.loads(row[0]) if row else None
 
     def offset(self, request):
         with self.db() as db:
+            key, ambiguous = self._local_track(db, request)
+            if _spotify_key(request):
+                pending = db.execute("SELECT desired FROM edits WHERE track=?",
+                                     (self._pending(request),)).fetchone()
+                if pending:
+                    return pending[0]
+                if ambiguous:
+                    return 0
+                # An offline nudge may still be queued under its exact observation.
+                pending = db.execute("""
+                    SELECT track,request,desired FROM edits
+                    WHERE track LIKE 'pending/%' AND NOT conflict AND (basis IS NULL OR basis=?)
+                """, (key,)).fetchall()
+                matched, _ = match_spotify_observation(
+                    request, ((r["track"], json.loads(r["request"])) for r in pending))
+                if matched:
+                    return next(r["desired"] for r in pending if r["track"] == matched)
             row = db.execute("""
                 SELECT coalesce(edits.desired,tracks.offset) FROM tracks
                 LEFT JOIN edits ON edits.track=tracks.id WHERE tracks.id=?
-            """, (source_track_key(request),)).fetchone()
+            """, (key,)).fetchone()
         return row[0] if row else 0
 
-    def _remember(self, db, request, revision, offset):
-        key = source_track_key(request)
+    def _remember(self, db, key, request, revision, offset):
         if key:
             db.execute("""
-                INSERT INTO tracks(id,request,revision,offset) VALUES (?,?,?,?)
+                INSERT INTO tracks(id,request,revision,offset,spotify_key) VALUES (?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET offset=excluded.offset, revision=excluded.revision
                 WHERE excluded.revision>=tracks.revision
-            """, (key, json.dumps(request), revision, offset))
+            """, (key, json.dumps(request), revision, offset, _spotify_key(request)))
 
-    def remember(self, request, reply, *, content=False):
+    def _bind_spotify(self, db, request, key, revision, offset):
+        predicted = source_track_key(request)
+        pending = self._pending(request)
+        db.execute("INSERT OR REPLACE INTO spotify_aliases VALUES (?,?)", (predicted, key))
+        if key:
+            anchor = db.execute("SELECT request FROM tracks WHERE id=?", (key,)).fetchone()
+            if anchor:
+                saved = json.loads(anchor[0])
+                if (_spotify_key(saved) != _spotify_key(request)
+                        or (request.get("track_number") and saved.get("track_number")
+                            and saved["track_number"] != request["track_number"])):
+                    raise ValueError("Spotify source track belongs to another edition")
+                if request.get("track_number") and not saved.get("track_number"):
+                    saved["track_number"] = request["track_number"]
+                    db.execute("UPDATE tracks SET request=? WHERE id=?", (json.dumps(saved), key))
+        if key and key != predicted:
+            # A legacy cached track may be an exact-duration guess superseded by this
+            # binding. Preserve its row and outbox history, but retire it as a candidate.
+            db.execute("""UPDATE tracks SET spotify_key=NULL WHERE id=?
+                          AND NOT EXISTS (SELECT 1 FROM answers WHERE key=?)""",
+                       (predicted, "spotify/" + predicted))
+        row = db.execute("SELECT * FROM edits WHERE track=?", (pending,)).fetchone()
+        if row is None:
+            return
+        if key is None and row["session"] is not None and row["sent"] is None:
+            if row["delta"] is None:
+                unbound_request, value = row["request"], row["desired"]
+            else:
+                unbound_request = json.dumps(dict(request, duration=0))
+                value = row["delta"]
+            inserted = db.execute("INSERT OR IGNORE INTO unbound VALUES (?,?,?)",
+                                  (row["session"], unbound_request, value))
+            if inserted.rowcount:
+                db.execute("DELETE FROM edits WHERE track=?", (pending,))
+                return
+        target = db.execute("SELECT desired,conflict FROM edits WHERE track=?", (key,)).fetchone()
+        if (key is None or (row["basis"] is not None and row["basis"] != key)
+                or (target and (target["conflict"] or row["delta"] is None))):
+            # Preserve an ambiguous edit, an operation already sent to another ID,
+            # or both sides of a collision with a second queued local edit.
+            db.execute("UPDATE edits SET conflict=1 WHERE track=?", (pending,))
+            return
+        if row["delta"] is not None:
+            if target:
+                # This observation now has the same confirmed destination. Preserve
+                # the immutable in-flight operation and add to the latest local intent.
+                db.execute("UPDATE edits SET desired=? WHERE track=?",
+                           (_nudged(target["desired"], row["delta"]), key))
+                db.execute("DELETE FROM edits WHERE track=?", (pending,))
+                return
+            # Freeze the relative intent once, against the confirmed remote revision.
+            db.execute("UPDATE edits SET desired=?,base=?,delta=NULL WHERE track=?",
+                       (_nudged(offset, row["delta"]), revision, pending))
+        db.execute("UPDATE edits SET track=?,basis=NULL WHERE track=?", (key, pending))
+
+    def remember(self, request, reply, *, content=False, checked_track=None):
         revision, offset = reply["revision"], reply["offset_ms"]
         if type(revision) is not int or revision < 0 or type(offset) is not int:
             raise ValueError("invalid library offset")
         with self.db(write=True) as db:
-            self._remember(db, request, revision, offset)
+            key = source_track_key(request)
+            metadata = _spotify_key(request)
+            cache_key = self.cache_key(request)
             if content:
-                if reply["track_id"] != source_track_key(request):
+                if metadata:
+                    key = reply["track_id"]
+                    if key is None and reply.get("identity_ambiguous") is not True:
+                        raise ValueError("missing Spotify source track")
+                    if key is not None and (not isinstance(key, str)
+                                            or not re.fullmatch("[0-9a-f]{64}", key)):
+                        raise ValueError("invalid Spotify source track")
+                    self._bind_spotify(db, request, key, revision, offset)
+                    if key:
+                        cache_key = "spotify/" + key
+                elif reply["track_id"] != key:
                     raise ValueError("library returned a different source track")
                 db.execute("INSERT OR REPLACE INTO answers VALUES (?,?)",
-                           (self.cache_key(request), json.dumps(reply, separators=(",", ":"))))
+                           (cache_key, json.dumps(reply, separators=(",", ":"))))
+            elif metadata:
+                alias = self._alias(db, request)
+                key = alias[0] if alias else None
+                if checked_track is not None and checked_track != key:
+                    return
+            self._remember(db, key, request, revision, offset)
 
     def edit(self, request, session, value, *, bind=False):
-        key = source_track_key(request)
         with self.db(write=True) as db:
-            if not key:
+            key, ambiguous = self._local_track(db, request)
+            native = _spotify_key(request) is not None
+            if ambiguous or (not key and not native):
+                if bind:
+                    return
                 db.execute("INSERT OR REPLACE INTO unbound VALUES (?,?,?)",
                            (session, json.dumps(request), value))
                 return
+            basis = key
+            provisional = native and (
+                self._alias(db, request) is None or db.execute(
+                    "SELECT 1 FROM edits WHERE track=? AND NOT conflict",
+                    (self._pending(request),)).fetchone() is not None)
+            if provisional:
+                key = self._pending(request)
+            elif native and not bind:
+                # A fresh explicit edit supersedes a conflict retained for this observation.
+                db.execute("DELETE FROM edits WHERE track=? AND conflict",
+                           (self._pending(request),))
             if bind:
                 row = db.execute("SELECT desired FROM unbound WHERE session=?",
                                  (session,)).fetchone()
@@ -133,39 +330,92 @@ class ClientStore:
                 if db.execute("SELECT 1 FROM edits WHERE track=?", (key,)).fetchone():
                     return
                 db.execute("DELETE FROM unbound WHERE session=?", (session,))
-            self._remember(db, request, 0, 0)
+            if not provisional:
+                db.execute("INSERT OR IGNORE INTO tracks(id,request,spotify_key) VALUES (?,?,?)",
+                           (key, json.dumps(request), _spotify_key(request)))
             # A late attribution has never observed or edited a known remote revision.
-            base = 0 if bind else db.execute(
-                "SELECT revision FROM tracks WHERE id=?", (key,)).fetchone()[0]
+            remote = db.execute("SELECT revision FROM tracks WHERE id=?", (basis,)).fetchone()
+            base = remote[0] if remote and not bind else 0
             db.execute("""
-                INSERT INTO edits(track,desired,base,operation) VALUES (?,?,?,?)
+                INSERT INTO edits(track,desired,base,operation,request,basis,session)
+                VALUES (?,?,?,?,?,?,?)
                 ON CONFLICT(track) DO UPDATE SET desired=excluded.desired,
-                  base=CASE WHEN conflict THEN excluded.base ELSE base END,
+                  base=CASE WHEN conflict OR delta IS NOT NULL THEN excluded.base ELSE base END,
                   operation=CASE WHEN conflict THEN excluded.operation ELSE operation END,
-                  sent=CASE WHEN conflict THEN NULL ELSE sent END, conflict=0
-            """, (key, value, base, uuid.uuid4().hex))
+                  sent=CASE WHEN conflict THEN NULL ELSE sent END, conflict=0,delta=NULL
+            """, (key, value, base, uuid.uuid4().hex,
+                  json.dumps(request) if native else None, basis if provisional else None, session))
 
-    def claim(self):
+    def bind_nudge(self, request, session):
+        """Bind native Spotify keypresses made before the saved offset was available."""
+        if not _spotify_key(request):
+            return
+        with self.db(write=True) as db:
+            row = db.execute("SELECT request,desired FROM unbound WHERE session=?",
+                             (session,)).fetchone()
+            if row is None:
+                return
+            original = json.loads(row["request"])
+            if (original["duration"] != 0
+                    or spotify_metadata_key(original) != _spotify_key(request)
+                    or (original.get("track_number") and request.get("track_number")
+                        and original["track_number"] != request["track_number"])):
+                return
+            track, ambiguous = self._local_track(db, request)
+            if ambiguous:
+                return
+            delta = row["desired"]
+            pending = self._pending(request)
+            existing = db.execute("SELECT desired,conflict FROM edits WHERE track=?",
+                                  (pending,)).fetchone()
+            if existing:
+                if existing["conflict"]:
+                    return
+                db.execute("UPDATE edits SET desired=?,delta=delta+? WHERE track=?",
+                           (_nudged(existing["desired"], delta), delta, pending))
+            else:
+                cached = db.execute("""
+                    SELECT coalesce(edits.desired, tracks.offset) FROM tracks
+                    LEFT JOIN edits ON edits.track=tracks.id WHERE tracks.id=?
+                """, (track,)).fetchone()
+                projected = _nudged(cached[0] if cached else 0, delta)
+                db.execute("""
+                    INSERT INTO edits(track,desired,base,operation,request,basis,session,delta)
+                    VALUES (?,?,0,?,?,?,?,?)
+                """, (pending, projected, uuid.uuid4().hex, json.dumps(request),
+                      track, session, delta))
+            db.execute("DELETE FROM unbound WHERE session=?", (session,))
+
+    def claim(self, *, with_target=False):
         with self.db(write=True) as db:
             row = db.execute("""
-                SELECT track,desired,base,operation,sent,request FROM edits
-                JOIN tracks ON edits.track=tracks.id WHERE NOT conflict ORDER BY edits.rowid LIMIT 1
+                SELECT track,desired,base,operation,sent,
+                       coalesce(edits.request,tracks.request) AS request
+                FROM edits LEFT JOIN tracks ON edits.track=tracks.id
+                WHERE NOT conflict ORDER BY edits.rowid LIMIT 1
             """).fetchone()
             if not row:
                 return None
             value = row["desired"] if row["sent"] is None else row["sent"]
-            db.execute("UPDATE edits SET sent=? WHERE track=?", (value, row["track"]))
-            return (json.loads(row["request"]), {"operation_id": row["operation"],
-                    "expected_revision": row["base"], "offset_ms": value})
+            target = None if row["track"].startswith("pending/") else row["track"]
+            if target:
+                db.execute("UPDATE edits SET sent=? WHERE track=?", (value, row["track"]))
+            job = (json.loads(row["request"]), {"operation_id": row["operation"],
+                   "expected_revision": row["base"], "offset_ms": value})
+            return (*job, target) if with_target else job
+
+    def hold(self, operation):
+        with self.db(write=True) as db:
+            db.execute("UPDATE edits SET conflict=1 WHERE operation=?", (operation,))
 
     def acknowledge(self, request, op, reply, conflict):
-        key = source_track_key(request)
         with self.db(write=True) as db:
-            self._remember(db, request, reply["revision"], reply["offset_ms"])
-            row = db.execute("SELECT desired FROM edits WHERE track=? AND operation=?",
-                             (key, op["operation_id"])).fetchone()
+            row = db.execute("SELECT desired,track FROM edits WHERE operation=?",
+                             (op["operation_id"],)).fetchone()
             if not row:
                 return
+            key = row["track"]
+            self._remember(db, key, request, reply["revision"], reply["offset_ms"])
             if conflict:
                 db.execute("UPDATE edits SET conflict=1 WHERE track=?", (key,))
                 log.warning("Offset conflict for %s; local edit and remote revision retained", key)
@@ -222,6 +472,9 @@ class LibraryClient:
     def bind(self, request, session):
         self._writes.put(("bind", request, session, 0))
 
+    def bind_nudge(self, request, session):
+        self._writes.put(("bind_nudge", request, session, 0))
+
     def select(self, gen, request):
         # A blocked HTTP read for an outgoing song must never delay the incoming
         # song's cached lyrics. Selections and edits share the local FIFO.
@@ -240,6 +493,10 @@ class LibraryClient:
                                Content(None, artwork.Release(), None, sponsorblock.Cuts()))
                     self._updates.put(Update(identifier, self.store.offset(request), content,
                                              pending=cached is None))
+                elif action == "bind_nudge":
+                    self.store.bind_nudge(request, identifier)
+                    self._checked.pop(self.store.cache_key(request), None)
+                    self._wake.set()
                 else:
                     self.store.edit(request, identifier, value, bind=action == "bind")
                     self._wake.set()
@@ -259,6 +516,9 @@ class LibraryClient:
             return response.status_code, response.json()
 
     def _resolve(self, request, cancelled):
+        if _spotify_key(request) and "track_number" not in request:
+            # Persisted observations from older desktops predate metadata matching.
+            request = dict(request, track_number=0)
         status, reply = self._api("POST", "/v1/resolve", request)
         while status == 202 and not self._stop.is_set():
             if cancelled.wait(0.4):
@@ -273,17 +533,36 @@ class LibraryClient:
 
     def _flush(self):
         delay = 1
+        resolved_operation = None
         while not self._stop.is_set():
             self._wake.clear()
             try:
-                job = self.store.claim()
+                job = self.store.claim(with_target=True)
                 if job:
-                    request, op = job
-                    path = "/v1/source-tracks/" + source_track_key(request) + "/offset"
-                    status, reply = self._api("PUT", path, op)
-                    if status == 404:  # First heard and edited while disconnected.
+                    request, op, target = job
+                    if target is None:
+                        # Only a successful resolve can authorize the first native PUT.
                         if self._resolve(request, self._stop) is None:
                             return
+                        resolved_operation = op["operation_id"]
+                        continue
+                    if _spotify_key(request) and resolved_operation != op["operation_id"]:
+                        resolved = self._resolve(request, self._stop)
+                        if resolved is None:
+                            return
+                        if resolved[0]["track_id"] != target:
+                            self.store.hold(op["operation_id"])
+                            continue
+                        resolved_operation = op["operation_id"]
+                    path = "/v1/source-tracks/" + target + "/offset"
+                    status, reply = self._api("PUT", path, op)
+                    if status == 404:  # First heard and edited while disconnected.
+                        resolved = self._resolve(request, self._stop)
+                        if resolved is None:
+                            return
+                        if resolved[0]["track_id"] != target:
+                            self.store.hold(op["operation_id"])
+                            continue
                         status, reply = self._api("PUT", path, op)
                     if status not in (200, 409):
                         raise OSError("offset update failed")
@@ -300,14 +579,16 @@ class LibraryClient:
         """Refresh after select() has presented the local copy."""
         self._writes.join()  # Local edits (including a late binding) precede the new selection.
         cached = self.store.cached(request)
-        offset = self.store.offset(request)
         key = self.store.cache_key(request)
-        track = source_track_key(request)
         delay = 1
         while not cancelled.is_set() and not self._stop.is_set():
             try:
+                track = self.store.remote_track(request)
                 retry = float(cached.get("retry_at", 0)) if cached else 0
-                if not cached or (retry and time.time() >= retry):
+                needs_binding = (_spotify_key(request) and not track
+                                 and not (cached or {}).get("identity_ambiguous"))
+                if (not cached or needs_binding or self.store.pending_nudge(request)
+                        or (retry and time.time() >= retry)):
                     resolved = self._resolve(request, cancelled)
                     if resolved is None:
                         return
@@ -322,11 +603,10 @@ class LibraryClient:
                         continue
                     if status != 200:
                         raise OSError("offset read failed")
-                    self.store.remember(request, reply)
-                    current = self.store.offset(request)
-                    if current != offset:
-                        self._updates.put(Update(gen, current, None))
-                    offset = current
+                    self.store.remember(request, reply, checked_track=track)
+                    # Sync may have materialized a pending nudge after select()
+                    # displayed its offline estimate but before this watch began.
+                    self._updates.put(Update(gen, self.store.offset(request), None))
                     self._checked[key] = time.monotonic()
                 delay = 1
                 # Wake only for this item's expiry, a revision check or cancellation.

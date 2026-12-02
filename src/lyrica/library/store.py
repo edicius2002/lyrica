@@ -10,7 +10,12 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from lyrica.library.contract import recording_key, source_track_key
+from lyrica.library.contract import (
+    match_spotify_observation,
+    recording_key,
+    source_track_key,
+    spotify_metadata_key,
+)
 from lyrica.providers.cache import _entry_payload, entry_from_payload
 
 LEASE_SECONDS = 45
@@ -58,11 +63,22 @@ class Store:
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as db:
-            if db.execute("PRAGMA user_version").fetchone()[0] > 1:
-                raise ValueError("unsupported library schema")
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + "\nPRAGMA user_version=1; COMMIT;")
+            db.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version > 2:
+                raise ValueError("unsupported library schema")
+            if version < 2:
+                db.execute("ALTER TABLE source_tracks ADD COLUMN spotify_key TEXT")
+                rows = db.execute("""SELECT id, observation FROM source_tracks
+                                     WHERE source='spotify' AND external_id=''""")
+                db.executemany("UPDATE source_tracks SET spotify_key=? WHERE id=?", (
+                    (spotify_metadata_key(json.loads(observed)), track) for track, observed in rows
+                ))
+                db.execute("""CREATE INDEX spotify_editions ON source_tracks(spotify_key)
+                              WHERE spotify_key IS NOT NULL""")
+                db.execute("PRAGMA user_version=2")
 
     @contextmanager
     def transaction(self, *, write=True):
@@ -78,44 +94,91 @@ class Store:
                 raise BusyError from exc
             raise
 
-    def register(self, request):
-        recording = recording_key(request)
+    @staticmethod
+    def _track_and_recording(db, request, group):
         track = source_track_key(request)
+        recording = recording_key(request)
         observed = json.dumps(request, ensure_ascii=False)
-        ticket = hashlib.sha256(json.dumps([recording, track]).encode()).hexdigest()
-        with self.transaction(write=False) as db:
-            exists = db.execute("""
-                SELECT 1 FROM tickets t LEFT JOIN source_tracks s ON s.id=t.track_id
-                WHERE t.id=? AND (t.track_id IS NULL OR (s.recording=? AND s.observation=?))
-            """, (ticket, recording, observed)).fetchone()
-            if exists:
+        if not group or not track:
+            return track, recording, observed
+
+        rows = db.execute("""SELECT id, recording, observation FROM source_tracks
+                             WHERE spotify_key=?""", (group,))
+        candidates = {row["id"]: row for row in rows}
+        if "track_number" in request:
+            match, ambiguous = match_spotify_observation(request, (
+                (key, json.loads(row["observation"])) for key, row in candidates.items()
+            ))
+            if ambiguous:
+                return None
+        else:
+            # Older desktop clients validate the exact provisional ID locally.
+            match = track if track in candidates else None
+        if match:
+            row = candidates[match]
+            observed = row["observation"]
+            prior = json.loads(observed)
+            if request.get("track_number") and not prior.get("track_number"):
+                # Keep the original duration anchor, even after repeated jitter.
+                prior["track_number"] = request["track_number"]
+                observed = json.dumps(prior, ensure_ascii=False)
+            return match, row["recording"], observed
+        if "track_number" in request and any(
+                row["recording"] == recording for row in candidates.values()):
+            # Known editions with distinct numbers can share a whole-second key.
+            recording = hashlib.sha256(f"spotify-edition:{track}".encode()).hexdigest()
+        return track, recording, observed
+
+    def register(self, request):
+        group = spotify_metadata_key(request)
+        # Resolve and register in the same snapshot. Repeat selection under the write lock
+        # on a miss so simultaneous first plays cannot create duplicate editions.
+        for write in (False, True):
+            with self.transaction(write=write) as db:
+                identities = self._track_and_recording(db, request, group)
+                if identities is None:
+                    return None
+                track, recording, observed = identities
+                ticket = hashlib.sha256(json.dumps([recording, track]).encode()).hexdigest()
+                if not write:
+                    exists = db.execute("""
+                        SELECT 1 FROM tickets t LEFT JOIN source_tracks s ON s.id=t.track_id
+                        WHERE t.id=? AND (t.track_id IS NULL OR (s.recording=? AND s.observation=?))
+                    """, (ticket, recording, observed)).fetchone()
+                    if exists:
+                        return ticket
+                    continue
+                db.execute("INSERT OR IGNORE INTO recordings(id, observation) VALUES (?, ?)",
+                           (recording, observed))
+                if track is not None:
+                    self._register_track(db, request, track, recording, observed, group)
+                db.execute("INSERT OR IGNORE INTO tickets VALUES(?,?,?)",
+                           (ticket, recording, track))
                 return ticket
-        with self.transaction() as db:
-            db.execute("INSERT OR IGNORE INTO recordings(id, observation) VALUES (?, ?)",
-                       (recording, observed))
-            if track is not None:
-                initial = 0
-                if request["source"] == "spotify" and not request["external_id"]:
-                    legacy_key = "|".join(request[k] for k in ("app", "artist", "title"))
-                    row = db.execute(
-                        """SELECT offset_ms FROM legacy_offsets WHERE track_key=?
-                           AND source='spotify' AND track_key NOT IN
-                               (SELECT track_key FROM legacy_offset_bindings)""",
-                        (legacy_key,)).fetchone()
-                    initial = row[0] if row else 0
-                    if row:
-                        db.execute("INSERT INTO legacy_offset_bindings VALUES(?,?)",
-                                   (legacy_key, track))
-                db.execute("""
-                    INSERT INTO source_tracks(id, source, external_id, recording, observation,
-                                              offset_ms, revision)
-                    VALUES (?,?,?,?,?,?,?)
-                    ON CONFLICT(id) DO UPDATE SET recording=excluded.recording,
-                                                observation=excluded.observation
-                """, (track, request["source"], request["external_id"], recording,
-                      observed, initial, int(initial != 0)))
-            db.execute("INSERT OR IGNORE INTO tickets VALUES(?,?,?)", (ticket, recording, track))
-        return ticket
+
+    @staticmethod
+    def _register_track(db, request, track, recording, observation, group):
+        initial = 0
+        if request["source"] == "spotify" and not request["external_id"]:
+            legacy_key = "|".join(request[k] for k in ("app", "artist", "title"))
+            row = db.execute(
+                """SELECT offset_ms FROM legacy_offsets WHERE track_key=?
+                   AND source='spotify' AND track_key NOT IN
+                       (SELECT track_key FROM legacy_offset_bindings)
+                   AND NOT EXISTS (SELECT 1 FROM source_tracks WHERE id=?)""",
+                (legacy_key, track)).fetchone()
+            initial = row[0] if row else 0
+            if row:
+                db.execute("INSERT INTO legacy_offset_bindings VALUES(?,?)", (legacy_key, track))
+        db.execute("""
+            INSERT INTO source_tracks(id, source, external_id, recording, observation,
+                                      offset_ms, revision, spotify_key)
+            VALUES (?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET recording=excluded.recording,
+                                        observation=excluded.observation,
+                                        spotify_key=excluded.spotify_key
+        """, (track, request["source"], request["external_id"], recording,
+              observation, initial, int(initial != 0), group))
 
     def poll(self, ticket, *, refresh=False):
         """Return (public response, optional newly claimed job); commit before network I/O."""

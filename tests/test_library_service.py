@@ -3,12 +3,13 @@ import secrets
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 
 import pytest
 
 from lyrica import artwork, providers, sponsorblock
-from lyrica.library.contract import normalize_request
+from lyrica.library.contract import normalize_request, source_track_key
 from lyrica.library.server import Library, make_server
 from lyrica.library.store import BusyError, Store
 from lyrica.lyrics import Lyrics, Precision
@@ -208,6 +209,131 @@ def test_legacy_offsets_bind_once_only_to_compatible_spotify_tracks(tmp_path, si
         assert ready(service, track)["offset_ms"] == 0
     finally:
         service.close()
+
+
+def test_native_spotify_reuses_v1_track_recording_and_offset_across_jitter(tmp_path, simulated):
+    path = tmp_path / "library.db"
+    legacy = observation("spotify", "", app="Spotify.exe", duration=185.95)
+    library = Library(Store(path))
+    try:
+        original = ready(library, legacy)
+        track = original["track_id"]
+        assert track == source_track_key(legacy)
+        library.store.set_offset(track, dict(offset_ms=1250, expected_revision=0,
+                                             operation_id="legacy-edit"))
+    finally:
+        library.close()
+    # Reopen an actual v1 source_tracks layout. Its observations have no track_number.
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX spotify_editions")
+        db.execute("ALTER TABLE source_tracks DROP COLUMN spotify_key")
+        db.execute("PRAGMA user_version=1")
+        db.execute("INSERT INTO legacy_offsets VALUES(?,?,?)", (
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify|Artist|Song", "spotify", -500))
+
+    library = Library(Store(path))
+    try:
+        replay = legacy | dict(app="SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+                               duration=186.15, track_number=2)
+        answer = ready(library, replay)
+        assert (answer["track_id"], answer["offset_ms"], answer["revision"]) == (track, 1250, 1)
+        assert answer["lyrics"] == original["lyrics"] and answer["cover"] == original["cover"]
+        assert simulated.calls == 1
+        assert ready(library, legacy)["track_id"] == track
+        with library.store.transaction(write=False) as db:
+            assert db.execute("SELECT count(*) FROM recordings").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM legacy_offset_bindings").fetchone()[0] == 0
+            stored = json.loads(db.execute("SELECT observation FROM source_tracks").fetchone()[0])
+            assert stored["duration"] == 185.95 and stored["track_number"] == 2
+        # Calibration remains relative to the original reading, even after several replays.
+        different = ready(library, legacy | {"duration": 187.1, "track_number": 2})
+        assert different["track_id"] != track and different["offset_ms"] == 0
+    finally:
+        library.close()
+
+
+def test_spotify_collisions_keep_editions_and_existing_adjustments_separate(tmp_path, simulated):
+    service = Library(Store(tmp_path / "library.db"))
+    try:
+        track = observation("spotify", "", app="Spotify", track_number=2)
+        first = ready(service, track)
+        second = ready(service, track | {"track_number": 7})
+        assert first["track_id"] != second["track_id"]
+        for result, value in ((first, 250), (second, -500)):
+            service.store.set_offset(result["track_id"], dict(
+                expected_revision=0, offset_ms=value, operation_id=str(value)))
+        calls = simulated.calls
+        ambiguous = ready(service, track | {"track_number": 0, "duration": 185.1})
+        assert ambiguous["track_id"] is None and ambiguous["identity_ambiguous"] is True
+        assert ambiguous["lyrics"] is None and ambiguous["cover"] is None
+        assert ready(service, track)["offset_ms"] == 250
+        assert ready(service, track | {"track_number": 7})["offset_ms"] == -500
+        assert simulated.calls == calls
+        with service.store.transaction(write=False) as db:
+            assert db.execute("SELECT count(*) FROM source_tracks").fetchone()[0] == 2
+            assert db.execute("SELECT count(*) FROM recordings").fetchone()[0] == 2
+    finally:
+        service.close()
+
+
+def test_spotify_overlapping_legacy_rows_remain_ambiguous_even_on_exact_duration(tmp_path):
+    store = Store(tmp_path / "library.db")
+    request = observation("spotify", "", app="Spotify")
+    for duration, value in [(185.5, 700), (185.9, -250)]:
+        old = request | {"duration": duration}
+        store.register(old)
+        store.set_offset(source_track_key(old), dict(expected_revision=0, offset_ms=value,
+                                                      operation_id=str(value)))
+    assert store.register(request | {"duration": 185.5, "track_number": 2}) is None
+    with store.transaction(write=False) as db:
+        offsets = [r[0] for r in db.execute("SELECT offset_ms FROM source_tracks")]
+        assert sorted(offsets) == [-250, 700]
+
+
+def test_pending_native_spotify_requests_do_not_register_or_fetch(tmp_path, simulated):
+    library = Library(Store(tmp_path / "library.db"))
+    try:
+        pending = observation("spotify", "", app="Spotify", duration=0, track_number=0)
+        for artist, title in [("Artist", "Song"), ("", "")]:
+            status, answer = library.resolve(pending | {"artist": artist, "title": title})
+            assert status == 200 and answer["identity_pending"]
+            assert answer["track_id"] is None
+            assert answer["lyrics"] is None and answer["cover"] is None
+        with library.store.transaction(write=False) as db:
+            assert db.execute("SELECT count(*) FROM recordings").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM tickets").fetchone()[0] == 0
+        assert simulated.calls == 0
+    finally:
+        library.close()
+
+
+def test_warm_spotify_resolution_reads_through_a_wal_writer(tmp_path, simulated):
+    library = Library(Store(tmp_path / "library.db"))
+    try:
+        native = observation("spotify", "", app="Spotify", duration=184.95, track_number=2)
+        expected = ready(library, native)
+        with library.store.transaction():
+            assert library.resolve(native | {"duration": 185.15}) == (200, expected)
+        assert simulated.calls == 1
+    finally:
+        library.close()
+
+
+def test_simultaneous_native_spotify_first_plays_register_one_edition(tmp_path):
+    store = Store(tmp_path / "library.db")
+    request = observation("spotify", "", app="Spotify.exe", track_number=2)
+    start = threading.Barrier(4)
+
+    def register(duration):
+        start.wait(3)
+        return store.register(request | {"duration": duration})
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tickets = list(pool.map(register, (184.96, 185.05, 185.1, 185.2)))
+    assert len(set(tickets)) == 1
+    with store.transaction(write=False) as db:
+        assert db.execute("SELECT count(*) FROM source_tracks").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM recordings").fetchone()[0] == 1
 
 
 def test_unnamed_instagram_reel_never_queries_for_a_song_called_instagram(tmp_path, simulated):

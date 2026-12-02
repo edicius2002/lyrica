@@ -1059,6 +1059,11 @@ class Overlay:
         self._restyle(indices)
 
     def _nudge(self, dt: float):
+        snap = self.reader.snapshot
+        if self._library and snap.ok and snap.library_pending:
+            # Key events may precede the next display tick. Start this edit at
+            # the new song's offset rather than adding to the outgoing song.
+            self._observe_library_track(snap)
         self._set_offset(self.offset + dt)
 
     def _align(self):
@@ -1666,8 +1671,13 @@ class Overlay:
 
         if self._library:
             loading.library_request = request
-            loading.edit_session = uuid.uuid4().hex
+            loading.edit_session = snap.observation_id or uuid.uuid4().hex
             loading.bindable = not snap.session_ambiguous
+            if snap.library_pending:
+                loading.searched = True
+                loading.lyrics_state = LYRICS_ABSENT
+                self._promote(SCENE_CARD_ONLY)
+                return
             if request is None:
                 loading.searched = True
                 loading.lyrics_state = LYRICS_ABSENT
@@ -1678,11 +1688,15 @@ class Overlay:
                 # Attribution was lost. An identical title may now be coming
                 # from another tab; retain subsequent unbound edits for review.
                 loading.bindable = False
-            if (previous.offset_edited and previous.bindable and previous.library_request
+            if (previous.offset_edited and previous.bindable and loading.bindable
+                    and previous.library_request
                     and same_session
                     and not source_track_key(previous.library_request)
                     and source_track_key(request)):
-                self._library.bind(request, previous.edit_session)
+                if previous.snapshot.library_pending:
+                    self._library.bind_nudge(request, previous.edit_session)
+                else:
+                    self._library.bind(request, previous.edit_session)
                 loading.offset = previous.offset
             self._library.select(gen, request)
             self._workers.submit("library", lambda cancel: self._library.watch(gen, request,
@@ -3087,7 +3101,8 @@ class Overlay:
         previous = self._library_sample
         self._library_sample = snap
         self._library_check_at = now + 0.5
-        if (not snap.playing and not snap.session_ambiguous and previous and previous.ok
+        if (not snap.observation_id and not snap.playing and not snap.session_ambiguous
+                and previous and previous.ok
                 and snap.playback_key() == previous.playback_key()):
             return self._library_request
         identity = self._browser_source.identity_for(snap) if self._browser_source else None
@@ -3096,6 +3111,16 @@ class Overlay:
         except ValueError:
             self._library_request = None
         return self._library_request
+
+    def _observe_library_track(self, snap: Snapshot) -> None:
+        request = self._library_observation(snap)
+        if snap.session_ambiguous:
+            self._loading.bindable = False
+        if (snap.playback_key() != self._fetching_key
+                or request != self._loading.library_request
+                or snap.library_pending != self._loading.snapshot.library_pending):
+            self._fetching_key = snap.playback_key()
+            self._start_fetch(snap, request)
 
     def _tick(self):
         self._drain_actions()
@@ -3117,13 +3142,7 @@ class Overlay:
 
         snap = self.reader.snapshot
         if self._library and snap.ok:
-            request = self._library_observation(snap)
-            if snap.session_ambiguous:
-                self._loading.bindable = False
-            if (snap.playback_key() != self._fetching_key
-                    or request != self._loading.library_request):
-                self._fetching_key = snap.playback_key()
-                self._start_fetch(snap, request)
+            self._observe_library_track(snap)
         elif self._library:
             self._loading.bindable = False
             self._fetching_key = ""

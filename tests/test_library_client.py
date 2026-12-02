@@ -1,3 +1,5 @@
+import json
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -228,3 +230,191 @@ def test_real_loopback_service_shares_one_recording_and_recovers_three_offsets(t
             http.shutdown()
             server.join(1)
             remote.close()
+
+
+def native(duration=199.8, number=1):
+    return dict(source="spotify", external_id="", app="Spotify.exe", artist="Singer",
+                title="Song", album="Album", duration=duration, track_number=number)
+
+
+def test_native_offline_replay_reads_compatible_content_and_edits_canonical_id(tmp_path):
+    store = ClientStore(tmp_path / "client.sqlite")
+    first, replay = native(), native(200.4)
+    canonical = source_track_key(native(199.7))
+    response = dict(ready(first, -250, 3), track_id=canonical)
+    store.remember(first, response, content=True)
+    assert store.cached(replay) == response
+    assert store.offset(replay) == -250
+    assert store.cached(native(200.4, 2)) is None
+    assert store.cached(native(202)) is None
+    store.edit(replay, "session", 0)
+    assert store.offset(first) == 0
+    request, edit, target = store.claim(with_target=True)
+    assert (request, edit["expected_revision"], target) == (replay, 3, None)
+    store.remember(replay, response, content=True)
+    store = ClientStore(tmp_path / "client.sqlite")
+    assert store.claim(with_target=True) == (replay, edit, canonical)
+    store.acknowledge(replay, edit, dict(offset_ms=0, revision=4), False)
+    assert store.offset(first) == store.offset(replay) == 0
+    assert store.claim() is None
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_native_flush_resolves_before_put_and_retains_ambiguous_edit(
+        tmp_path, monkeypatch, ambiguous):
+    calls = []
+    req = native()
+    canonical = source_track_key(native(200.1))
+    resolved = dict(ready(req), track_id=None if ambiguous else canonical,
+                    identity_ambiguous=ambiguous)
+
+    def api(self, method, path, payload=None):
+        calls.append((method, path))
+        if method == "POST":
+            return 200, resolved
+        return 200, dict(offset_ms=0, revision=1)
+
+    monkeypatch.setattr(LibraryClient, "_api", api)
+    client = LibraryClient("http://127.0.0.1", "test", tmp_path)
+    try:
+        client.edit(req, "session-a", 0)
+        client._writes.join()
+        deadline = time.monotonic() + 3
+        while True:
+            with client.store.db() as db:
+                if db.execute("SELECT count(*) FROM edits").fetchone()[0] == 0:
+                    break
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        expected = [("POST", "/v1/resolve")]
+        if not ambiguous:
+            expected.append(("PUT", f"/v1/source-tracks/{canonical}/offset"))
+        assert calls == expected
+        if ambiguous:
+            with client.store.db() as db:
+                assert tuple(db.execute("SELECT session,desired FROM unbound").fetchone()) == (
+                    "session-a", 0)
+    finally:
+        client.close()
+
+
+def test_native_multiple_editions_and_incomplete_request_hold_original_session(tmp_path):
+    store = ClientStore(tmp_path / "queue.sqlite")
+    earlier = native(number=0)
+    store.remember(earlier, dict(ready(earlier, 500, 1), track_id=source_track_key(native())),
+                   content=True)
+    for number in (1, 2):
+        req = native(number=number)
+        store.remember(req, ready(req, number * 500, 1), content=True)
+    for i, req in enumerate((native(number=0), native(duration=0))):
+        assert store.cached(req) is None
+        assert store.offset(req) == 0
+        assert store.remote_track(req) is None
+        store.edit(req, f"session-{i}", 0)
+    assert store.claim() is None
+    with store.db() as db:
+        assert [tuple(row) for row in db.execute("SELECT session,desired FROM unbound")] == [
+            ("session-0", 0), ("session-1", 0)]
+
+
+@pytest.mark.parametrize("same_target", [False, True])
+def test_client_upgrade_retains_sent_native_operation_and_guards_target(tmp_path, same_target):
+    path = tmp_path / "old.sqlite"
+    req = native(number=0)
+    del req["track_number"]
+    old_id = source_track_key(req)
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE tracks(id TEXT PRIMARY KEY,request TEXT NOT NULL,
+                                revision INTEGER NOT NULL,offset INTEGER NOT NULL);
+            CREATE TABLE edits(track TEXT PRIMARY KEY,desired INTEGER NOT NULL,
+                               base INTEGER NOT NULL,operation TEXT NOT NULL,
+                               sent INTEGER,conflict INTEGER NOT NULL DEFAULT 0);
+        """)
+        db.execute("INSERT INTO tracks VALUES(?,?,2,500)", (old_id, json.dumps(req)))
+        db.execute("INSERT INTO edits VALUES(?,0,2,'old-operation',250,0)", (old_id,))
+    store = ClientStore(path)
+    assert store.offset(native(number=0)) == 0
+    request, edit, target = store.claim(with_target=True)
+    assert (request, target) == (req, None)
+    assert edit == dict(expected_revision=2, offset_ms=250, operation_id="old-operation")
+    confirmed = old_id if same_target else source_track_key(native(200.2, 0))
+    store.remember(req, dict(ready(req, 500, 2), track_id=confirmed), content=True)
+    if same_target:
+        assert store.claim(with_target=True) == (req, edit, old_id)
+        store.acknowledge(req, edit, dict(offset_ms=250, revision=3), False)
+        _, newer = store.claim()
+        assert (newer["offset_ms"], newer["expected_revision"]) == (0, 3)
+    else:
+        assert store.claim() is None
+        with store.db() as db:
+            assert tuple(db.execute("SELECT operation,sent,desired,conflict FROM edits").fetchone()
+                         ) == ("old-operation", 250, 0, 1)
+
+
+@pytest.mark.parametrize("delta,expected", [(500, 2500), (-2000, 0), (0, 2000), (29_000, 30_000)])
+def test_native_pending_nudge_uses_remote_baseline_and_freezes_once(tmp_path, delta, expected):
+    path = tmp_path / "client.sqlite"
+    store = ClientStore(path)
+    req = native()
+    waiting = dict(req, duration=0)
+    store.edit(waiting, "play-A", 250)
+    store.edit(waiting, "play-A", delta)  # The overlay sends accumulated keypresses.
+    other = dict(req, title="Song B")
+    store.bind_nudge(other, "play-A")
+    store.bind_nudge(req, "play-B")
+    assert store.claim() is None
+    store.bind_nudge(req, "play-A")
+    store.bind_nudge(req, "play-A")  # Receiving confirmation again must have no effect.
+    store = ClientStore(path)
+    assert store.claim(with_target=True)[2] is None
+    canonical = source_track_key(native(200.2))
+    resolved = dict(ready(req, 2000, 5), track_id=canonical)
+    store.remember(req, resolved, content=True)
+    store.remember(req, resolved, content=True)
+    assert store.offset(req) == expected
+    _, op, target = store.claim(with_target=True)
+    assert (target, op["offset_ms"], op["expected_revision"]) == (canonical, expected, 5)
+    # A retry after a lost acknowledgement must send precisely the original request.
+    store = ClientStore(path)
+    store.remember(req, dict(resolved, offset_ms=expected, revision=6), content=True)
+    assert store.claim(with_target=True) == (req, op, target)
+    store.acknowledge(req, op, {"offset_ms": expected, "revision": 6}, False)
+    assert store.claim() is None
+    assert store.offset(req) == expected
+
+
+def test_native_pending_nudge_projects_offline_and_preserves_conflicting_remote_edit(tmp_path):
+    store = ClientStore(tmp_path / "client.sqlite")
+    first, replay = native(), native(200.1)
+    canonical = source_track_key(first)
+    store.remember(first, ready(first, 2000, 5), content=True)
+    store.edit(dict(replay, duration=0), "a", 250)
+    store.bind_nudge(replay, "a")
+    assert store.offset(first) == store.offset(replay) == 2250
+    store.remember(replay, dict(ready(replay, 3000, 6), track_id=canonical), content=True)
+    _, op = store.claim()
+    assert (op["offset_ms"], op["expected_revision"]) == (3250, 6)
+    store.acknowledge(replay, op, {"offset_ms": 4000, "revision": 7}, True)
+    assert store.offset(replay) == 3250
+    assert store.claim() is None
+    with store.db() as db:
+        assert tuple(db.execute("SELECT offset,revision FROM tracks").fetchone()) == (4000, 7)
+
+
+def test_native_pending_nudge_preserves_an_already_sent_operation(tmp_path):
+    store = ClientStore(tmp_path / "client.sqlite")
+    first, replay = native(), native(200.1)
+    canonical = source_track_key(first)
+    store.remember(first, ready(first, 2000, 5), content=True)
+    store.edit(first, "old", 2250)
+    _, already_sent = store.claim()
+    store.edit(dict(replay, duration=0), "new", 250)
+    store.bind_nudge(replay, "new")
+    assert store.offset(replay) == 2500
+    store.remember(replay, dict(ready(replay, 2000, 5), track_id=canonical), content=True)
+    assert store.claim() == (first, already_sent)
+    store.acknowledge(first, already_sent, {"offset_ms": 2250, "revision": 6}, False)
+    _, later = store.claim()
+    assert later["operation_id"] != already_sent["operation_id"]
+    assert (later["offset_ms"], later["expected_revision"]) == (2500, 6)

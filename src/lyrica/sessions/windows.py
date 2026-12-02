@@ -19,9 +19,11 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC
 
+from lyrica.library.contract import is_spotify_app
 from lyrica.sessions.base import SessionReader, Snapshot
 from lyrica.sessions.notifications import WindowsSessionNotifications
 from lyrica.sessions.selection import SessionCandidate, StableSessionSelector
+from lyrica.sessions.spotify import SpotifyObservation
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +83,8 @@ class WindowsSessionReader(SessionReader):
         self._seek_slot = threading.Lock()
         self._selector = StableSessionSelector()
         self._previous_sessions: list[Snapshot] = []
+        self._spotify: SpotifyObservation | None = None
+        self._spotify_session = None
 
     @staticmethod
     def available() -> bool:
@@ -206,6 +210,7 @@ class WindowsSessionReader(SessionReader):
             self._notifications.close()
         self._notifications = None
         self._manager = None
+        self._spotify_session = None
         self._generation += 1
 
     async def _loop(self):
@@ -236,7 +241,9 @@ class WindowsSessionReader(SessionReader):
                             await read
 
                 delay = RETRY_INITIAL_S
-                await self._notifications.wait(max(FALLBACK_POLL_S, self.interval))
+                await self._notifications.wait(
+                    max(FALLBACK_POLL_S, self.interval),
+                    retry_in=self.interval if self.snapshot.library_pending else None)
         finally:
             self._owner_loop = None
             self._main_task = None
@@ -257,6 +264,7 @@ class WindowsSessionReader(SessionReader):
         self._retain_continuation([snapshot for _, snapshot, _ in records])
         if not records:
             self._selector.choose([])
+            self._spotify_session = None
             return Snapshot()
         playing = {s.session_id for _, s, _ in records if s.playing}
         preferred = None
@@ -268,9 +276,25 @@ class WindowsSessionReader(SessionReader):
         ], preferred)
         # Duplicate metadata is not a physical session identity. For display,
         # prefer the playing reading; never let a paused duplicate mask it.
-        return max(
-            (snapshot for _, snapshot, _ in records if snapshot.session_id == selected),
-            key=lambda snapshot: (snapshot.playing, snapshot.position))
+        session, sample, _ = max(
+            (row for row in records if row[1].session_id == selected),
+            key=lambda row: (row[1].playing, row[1].position))
+        if not is_spotify_app(sample.app):
+            self._spotify_session = None
+            return sample
+        watcher = self._notifications
+        replaced = (self._spotify_session is not session
+                    and (watcher is None or watcher.membership_event
+                         or sum(row[1].app == sample.app for row in records) > 1))
+        ambiguity_changed = (self._spotify is not None
+                             and self._spotify.last.session_ambiguous != sample.session_ambiguous)
+        restarted = self._spotify_session is None or replaced or ambiguity_changed
+        self._spotify_session = session
+        self._spotify = SpotifyObservation.observe(
+            sample, self._spotify, bool(watcher and id(session) in watcher.changed_media),
+            not (watcher and watcher.changed_during_read(session)), restarted=restarted)
+        observed = self._spotify.snapshot()
+        return replace(observed, library_pending=True) if sample.session_ambiguous else observed
 
     async def _current_playing_id(self, records) -> str | None:
         """Use the system's preference only if it identifies a unique playing record."""
@@ -317,8 +341,10 @@ class WindowsSessionReader(SessionReader):
 
     @staticmethod
     def _session_id(app: str, artist: str, title: str,
-                    album: str, duration: float) -> str:
+                    album: str, duration: float, track_number: int = 0) -> str:
         evidence = "\x1f".join((app, artist, title, album, f"{duration:.3f}"))
+        if track_number and is_spotify_app(app):
+            evidence += f"\x1f{track_number}"
         return hashlib.sha1(
             evidence.encode("utf-8"), usedforsecurity=False).hexdigest()
 
@@ -332,12 +358,17 @@ class WindowsSessionReader(SessionReader):
                 playback = session.get_playback_info()
                 status = (playback.playback_status.name
                           if playback and playback.playback_status else "")
-                fields = cache.get(id(session)) if cache is not None else None
+                app = session.source_app_user_model_id or ""
+                # A timeline event can precede the next metadata event. Bypass
+                # the local cache so every native Spotify pair comes from fresh
+                # getters on this one projection, in either publication order.
+                fields = (cache.get(id(session)) if cache is not None
+                          and not is_spotify_app(app) else None)
                 if fields is None:
                     media = await _winrt_call(session.try_get_media_properties_async,
                                               check=check)
                     fields = ((media.artist or "").strip(), (media.title or "").strip(),
-                              (media.album_title or "").strip())
+                              (media.album_title or "").strip(), getattr(media, "track_number", 0))
                     if cache is not None:
                         cache[id(session)] = fields
                 timeline = session.get_timeline_properties()
@@ -346,8 +377,7 @@ class WindowsSessionReader(SessionReader):
             except (OSError, RuntimeError):
                 logger.debug("media session disappeared while being read", exc_info=True)
                 continue
-            app = session.source_app_user_model_id or ""
-            artist, title, album = fields
+            artist, title, album, track_number = fields
             duration = timeline.end_time.total_seconds()
             updated = timeline.last_updated_time
             if updated is not None and updated.tzinfo is None:
@@ -357,12 +387,13 @@ class WindowsSessionReader(SessionReader):
                 artist=artist,
                 title=title,
                 album=album,
+                track_number=track_number,
                 duration=duration,
                 position=timeline.position.total_seconds(),
                 updated_at=updated,
                 playing=(status == "PLAYING"),
                 ok=bool(title),
-                session_id=self._session_id(app, artist, title, album, duration),
+                session_id=self._session_id(app, artist, title, album, duration, track_number),
             )
             if snapshot.ok:
                 records.append((session, snapshot, status))
@@ -373,6 +404,8 @@ class WindowsSessionReader(SessionReader):
     async def _resolve_session(self, snapshot: Snapshot, check=None):
         if not snapshot.ok or not snapshot.session_id or snapshot.session_ambiguous:
             return None
+        if not self._current_observation(snapshot):
+            return None
         if self._manager is None:
             return None
         if check is not None:
@@ -381,6 +414,13 @@ class WindowsSessionReader(SessionReader):
         matches = [session for session, candidate, _status in records
                    if candidate.session_id == snapshot.session_id]
         return matches[0] if len(matches) == 1 else None
+
+    def _current_observation(self, snapshot: Snapshot) -> bool:
+        if not snapshot.observation_id:
+            return True
+        return (not snapshot.library_pending and self._spotify_session is not None
+                and self._spotify is not None
+                and self._spotify.observation_id == snapshot.observation_id)
 
     async def _matching_media(self, session, snapshot: Snapshot, check=None):
         """Recheck track identity immediately before acting on a session."""
@@ -397,5 +437,8 @@ class WindowsSessionReader(SessionReader):
             (media.title or "").strip(),
             (media.album_title or "").strip(),
             timeline.end_time.total_seconds(),
+            getattr(media, "track_number", 0),
         )
-        return media if identity == snapshot.session_id else None
+        if identity == snapshot.session_id and self._current_observation(snapshot):
+            return media
+        return None
