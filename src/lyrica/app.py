@@ -3048,8 +3048,17 @@ class Overlay:
         return moving
 
     def _advance_lyrics_fade(self) -> bool:
+        if self._lyrics_fade_at is None:
+            return False
         moving, self._lyrics_fade_at = self._advance_fade(
             self._lyrics_fade_at, LYRICS_FADE_S, appearing=True)
+        if not moving:
+            # The scene has already revealed this row. A preview still hidden
+            # behind a backing vocal keeps its entrance for when there is room.
+            index = self.line_index + 1
+            preview = self._views.get(index)
+            if preview is not None and preview._visible:
+                self._incoming_fades.pop(index, None)
         return moving
 
     def _advance_cut_fade(self) -> bool:
