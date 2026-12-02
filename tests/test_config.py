@@ -1,4 +1,6 @@
 """Reading a local .env, for values that must not be committed (offline)."""
+import sys
+
 import pytest
 
 from lyrica import config
@@ -54,6 +56,16 @@ def test_the_file_is_found_in_a_parent_directory(tmp_path):
 def test_no_file_is_not_an_error(tmp_path):
     assert find_env(tmp_path) is None
     assert load(tmp_path) == {}
+
+
+def test_packaged_shortcut_finds_settings_beside_executable(tmp_path, monkeypatch):
+    install = tmp_path / "Lyrica"
+    install.mkdir()
+    (install / ".env").write_text("LYRICA_BROWSER_SOURCE=1")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(install / "Lyrica.exe"))
+    monkeypatch.chdir(tmp_path)
+    assert find_env() == install / ".env"
 
 
 # --- loading ----------------------------------------------------------------

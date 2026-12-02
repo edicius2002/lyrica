@@ -12,7 +12,7 @@ from lyrica.sessions import Snapshot
 
 def _snap(title, artist, key):
     return SimpleNamespace(
-        ok=True, playing=True, position=1.0, duration=200.0,
+        app="Player.exe", ok=True, playing=True, position=1.0, duration=200.0,
         updated_at=datetime.now(UTC), live_position=lambda: 1.0,
         track_key=lambda: key, playback_key=lambda: key,
         is_browser=False, artist=artist, title=title,
@@ -42,33 +42,43 @@ def _line(panel):
     return view.text if view is not None else None
 
 
-def test_browser_source_follows_the_displayed_session_and_expires(overlay, monkeypatch):
+@pytest.mark.parametrize(("site", "display"), [
+    ("YouTube", "YouTube"), ("YouTube Music", "YouTube Music"),
+    ("Spotify Web", "Spotify"), ("SoundCloud", "SoundCloud"), ("Instagram", ""),
+])
+def test_browser_source_follows_the_displayed_session_and_expires(overlay, monkeypatch,
+                                                                 site, display):
     from dataclasses import replace
 
     from lyrica.app import Track
 
-    snap = Snapshot(app="chrome.exe", title="Song", artist="Artist", playing=True, ok=True)
+    snap = Snapshot(app="chrome.exe", title="4 noviosS (Prod. King Doudou)", artist="SIX SEX",
+                    playing=True, ok=True)
     overlay._loading = Track(snapshot=snap, searched=True)
     overlay._promote()
     overlay._fetching_key = snap.playback_key()
     monkeypatch.setattr(overlay.reader, "snapshot", snap)
     monkeypatch.setattr(overlay.root, "after", lambda *_: None)
-    labels = iter(["Instagram", ""])
+    labels = iter([site, ""])
     receiver = SimpleNamespace(label_for=lambda _: next(labels))
     monkeypatch.setattr(overlay, "_browser_source", receiver)
     overlay._tick()
-    assert overlay.canvas.itemcget(overlay._artist_item, "text") == "Artist  ·  Chrome · Instagram"
-    assert overlay._source_for_card(snap, snap) == "Chrome · Instagram"
+    expected_artist = f"SIX SEX · {display}" if display else "SIX SEX"
+    assert overlay.canvas.itemcget(overlay._title_item, "text") == "4 noviosS"
+    assert overlay.canvas.itemcget(overlay._artist_item, "text") == expected_artist
+    assert overlay._source_for_card(snap, snap) == display
+    paused = replace(snap, playing=False)
+    assert overlay._source_for_card(paused, paused) == display
 
     # Still the same song, but the browser evidence has expired.
     monkeypatch.setattr(overlay, "_source_check_at", 0)
     overlay._tick()
-    assert overlay.canvas.itemcget(overlay._artist_item, "text") == "Artist  ·  Chrome"
+    assert overlay.canvas.itemcget(overlay._artist_item, "text") == "SIX SEX"
 
     # The outgoing Chrome card cannot adopt the site of an incoming track.
     other = replace(snap, title="Other song")
-    assert overlay._source_for_card(snap, other) == "Chrome"
-    assert overlay._source_for_card(snap, replace(snap, playing=False)) == "Chrome"
+    assert overlay._source_for_card(snap, other) == ""
+    assert overlay._source_for_card(snap, replace(snap, playing=False)) == ""
     assert overlay._source_for_card(replace(snap, app="Spotify.exe"), other) == ""
 
 
@@ -76,7 +86,7 @@ def test_bare_instagram_page_title_is_not_a_lyrics_or_catalogue_query(overlay, m
     from dataclasses import replace
 
     monkeypatch.setattr(overlay, "_browser_source", object())
-    reel = Snapshot(app="chrome.exe", title="Instagram", ok=True, playing=True)
+    reel = Snapshot(app="Chrome.UserData.Profile3", title="Instagram", ok=True, playing=True)
     assert overlay._lookup_candidates(reel) == []
     song = replace(reel, artist="DEAN")
     assert overlay._lookup_candidates(song) == song.search_candidates()
@@ -195,6 +205,52 @@ def test_a_song_with_no_cover_does_not_wear_the_last_one(panel):
     assert panel._thumb_photo is None
     assert previous_sleeve not in panel.canvas.find_all()
     assert panel._shown.cover is None
+
+
+def test_reel_thumbnail_is_cleared_if_song_art_cannot_be_drawn_yet(panel, monkeypatch):
+    from PIL import Image
+
+    from lyrica import app as A
+    from lyrica import songcolour
+
+    previous = panel.canvas.create_image(0, 0)
+    panel._thumb_image = previous
+    monkeypatch.setattr(panel, "_dragging", True)
+    song = Snapshot(app="Chrome.UserData.Profile3", artist="joost klein",
+                    title="Joost - Filthy Dog (Official Video)", ok=True, playing=True)
+    panel._loading = A.Track(gen=2, snapshot=song, searched=True,
+                             art=(Image.new("RGB", (20, 20)), None, songcolour.NEUTRAL))
+    panel._promote()
+    panel._apply_art()
+    assert panel._card_for(song)[0] == "Filthy Dog"
+    assert previous not in panel.canvas.find_all()
+    monkeypatch.setattr(panel, "_dragging", False)
+    panel._apply_art()
+    assert panel._thumb_image in panel.canvas.find_all()
+
+
+def test_cached_query_cannot_restore_the_repeated_video_credit(overlay):
+    from lyrica.artwork import Release
+
+    song = Snapshot(app="Chrome.UserData.Profile3", artist="joost klein",
+                    title="Joost - Filthy Dog (Official Video)", ok=True)
+    overlay._identified = Release()
+    overlay.lyrics = Lyrics(queried=("joost klein", "Joost - Filthy Dog"))
+    assert overlay._card_for(song)[0] == "Filthy Dog"
+
+
+@pytest.mark.parametrize("answer", ["player", "cached", "catalogue"])
+def test_rooftop_card_uses_the_title_without_channel_or_venue(overlay, answer):
+    from lyrica.artwork import Release
+
+    song = Snapshot(app="Chrome.UserData.Profile3", artist="Fred again . .",
+                    title="Fred again.. - Rooftop Live (Arun’s Roof, London)", ok=True)
+    overlay._identified = (Release("Fred again..", song.title)
+                           if answer == "catalogue" else Release())
+    overlay.lyrics = Lyrics(queried=(song.artist, song.title)) if answer == "cached" else None
+    title, artist = overlay._card_for(song, "YouTube")
+    assert title == "Rooftop Live"
+    assert artist.endswith(" · YouTube")
 
 
 def test_a_worker_that_answers_after_its_track_was_abandoned_is_ignored(panel):

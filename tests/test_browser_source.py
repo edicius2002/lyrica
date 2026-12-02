@@ -71,10 +71,13 @@ def test_strong_match_can_survive_missing_clocks(observations):
     assert reports.label_for(snap(app="Chrome", duration=0, updated_at=None)) == "YouTube Music"
 
 
-def test_instagram_reel_requires_two_compatible_clocks_with_only_a_page_title(observations):
+@pytest.mark.parametrize("app", [
+    "chrome.exe", "Chrome.UserData.Profile3", "Chrome.UserData.Default",
+])
+def test_instagram_reel_requires_two_compatible_clocks_with_only_a_page_title(observations, app):
     reports, publish, _now = observations
     publish(tab("Instagram", "Instagram", "", duration=79.479, position=2.8))
-    selected = snap(title="Instagram", artist="", duration=79.479, position=2.88)
+    selected = snap(app=app, title="Instagram", artist="", duration=79.479, position=2.88)
     assert reports.label_for(selected) == "Instagram"
     assert reports.label_for(replace(selected, duration=0)) == ""
     assert reports.label_for(replace(selected, updated_at=datetime(1601, 1, 1, tzinfo=UTC))) == ""

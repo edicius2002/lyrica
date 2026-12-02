@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+import re
 import socket
 import threading
 from dataclasses import dataclass, replace
@@ -28,6 +29,7 @@ def is_chrome_app(app: str) -> bool:
     app = app.strip().lower()
     return (app in {"chrome", "chrome.exe", "google chrome", "chrome beta",
                     "chrome dev", "chrome canary", "chrome sxs"}
+            or re.fullmatch(r"chrome\.userdata\.(?:default|profile[0-9]+)", app) is not None
             or app.replace("/", "\\").endswith("\\chrome.exe"))
 
 

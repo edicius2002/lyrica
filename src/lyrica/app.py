@@ -15,6 +15,7 @@ import logging
 import logging.handlers
 import math
 import os
+import re
 import threading
 import time
 import tkinter as tk
@@ -55,7 +56,7 @@ from lyrica.lyrics import (
 )
 from lyrica.overlay_text import OUTLINE_COLOUR, measure, split_for_wrapping
 from lyrica.providers import fetch_for_candidates
-from lyrica.sessions import Snapshot, create_reader
+from lyrica.sessions import Snapshot, clean_title, create_reader
 from lyrica.workers import TrackWorkers, WorkerResult
 
 # Logical pixels at 96 dpi; scaled by the chrome's DPI factor at startup.
@@ -460,6 +461,22 @@ def _single_row_width(pieces: list, font: tuple) -> int:
             width += space
         width += measure(font_obj, key, piece)
     return width
+
+
+def _card_title(title: str) -> str:
+    """Hide parenthetical details and production credits on the card only."""
+    text = title
+    while "(" in text:
+        reduced = re.sub(r"\s*\([^()]*\)", "", text)
+        if reduced == text:
+            break
+        text = reduced
+    text = re.sub(r"\s*\[(?:prod\.?\s+|produced by\s+)[^\[\]]+\]|"
+                  r"\s+[·|–—-]\s+(?:prod\.?\s+|produced by\s+).+$",
+                  "", text, flags=re.IGNORECASE).strip()
+    if text != title:
+        text = re.sub(r"\s+[·|–—-]$", "", text).strip()
+    return (text or title).replace("(", "").replace(")", "")
 
 
 def _font_for_single_row(text: str, font: tuple, available: float) -> tuple:
@@ -1548,13 +1565,16 @@ class Overlay:
                 else:
                     track.art = result.value
 
+    @staticmethod
+    def _is_unnamed_reel(snap: Snapshot) -> bool:
+        return (is_chrome_app(snap.app) and snap.title.strip().casefold() == "instagram"
+                and not snap.artist.strip() and not snap.album.strip())
+
     def _lookup_candidates(self, snap: Snapshot):
         # Artist-less reels often publish the document title as the entire
         # media description. A catalogue hit for the song "Instagram" would
         # supply an unrelated cover, artist and lyrics to that reel.
-        if (self._browser_source is not None and is_chrome_app(snap.app)
-                and snap.title.strip().casefold() == "instagram"
-                and not snap.artist.strip() and not snap.album.strip()):
+        if self._browser_source is not None and self._is_unnamed_reel(snap):
             return []
         return snap.search_candidates()
 
@@ -1652,6 +1672,13 @@ class Overlay:
         build = self._art_builder()
         wanted = max(600, self._thumb_size * 4)
         read_artwork = self.reader.read_artwork
+        previous_cover = None
+        retry_player = is_chrome_app(snap.app) and bool(snap.session_id)
+        # Across a reel/song switch the old pixels can outlive the old title.
+        # Two tracks on the same album, on the other hand, can share a sleeve.
+        if (retry_player and self._shown.cover
+                and self._is_unnamed_reel(self._shown.snapshot) != self._is_unnamed_reel(snap)):
+            previous_cover = self._shown.cover
 
         def work(cancelled):
             # One cover, shown once. Fetching the good one first and only
@@ -1662,6 +1689,17 @@ class Overlay:
             data = artwork.best_cover_for_candidates(candidates, album, size=wanted)
             if not data and not cancelled.is_set():
                 data = read_artwork(snap)
+                # Chrome can publish the title before its Windows thumbnail, or
+                # the previous reel's read can still occupy the reader slot.
+                if retry_player:
+                    for delay in (0.25, 0.75, 1.5):
+                        if data and data != previous_cover:
+                            break
+                        if cancelled.wait(delay):
+                            return None
+                        data = read_artwork(snap)
+                    if data == previous_cover:
+                        data = None
             if cancelled.is_set():
                 return None
             # After the cover, because the search both need has then run and its
@@ -1851,7 +1889,7 @@ class Overlay:
         self._clear_views()
         self.line_index = -1
         self._card_raw = None       # so the card re-derives against the new song
-        if self._pending_art is None:
+        if self._pending_art is None or self._dragging:
             self._forget_cover()
         logger.info("now showing %s", self.track_key)
 
@@ -1945,14 +1983,27 @@ class Overlay:
         return queried if len(queried) == 2 and all(queried) else ()
 
     def _source_for_card(self, shown: Snapshot, current: Snapshot) -> str:
-        if self._browser_source is None or not shown.ok or not is_chrome_app(shown.app):
+        if (self._browser_source is None or not shown.ok or not is_chrome_app(shown.app)
+                or not current.ok or current.session_ambiguous
+                or current.playback_key() != shown.playback_key()):
+            self._source_snapshot = None
+            self._source_label = ""
             return ""
-        if not current.playing or current.playback_key() != shown.playback_key():
-            return "Chrome"
+        if not current.playing:
+            # The displayed track keeps its confirmed credit when paused.
+            if (self._source_snapshot is not None
+                    and self._source_snapshot.playback_key() == current.playback_key()):
+                return self._source_label
+            self._source_snapshot = None
+            self._source_label = ""
+            return ""
         now = time.monotonic()
         if current is not self._source_snapshot or now >= self._source_check_at:
             site = self._browser_source.label_for(current)
-            self._source_label = f"Chrome · {site}" if site else "Chrome"
+            self._source_label = {
+                "YouTube": "YouTube", "YouTube Music": "YouTube Music",
+                "Spotify Web": "Spotify", "SoundCloud": "SoundCloud",
+            }.get(site, "")
             self._source_check_at = now + 0.5
             self._source_snapshot = current
         return self._source_label
@@ -1976,13 +2027,21 @@ class Overlay:
                         if (c.artist.name, c.title) == found]
             if readings and all(rule in ('vevo', 'decorated') for rule in readings):
                 found = ()
+            elif snap.is_browser and found == (snap.artist, clean_title(snap.title)):
+                # A cached query may still contain the full video title.
+                # Display the current reading of those same player fields.
+                found = ()
         artist, title = found or snap.norm_artist_title()
+        title = _card_title(title)
+        if found and snap.is_browser and title == _card_title(clean_title(snap.title)):
+            title = _card_title(snap.norm_artist_title()[1])
+        artist = artist.replace("(", "").replace(")", "")
         if self.offset:
             title += f"   [{self.offset:+.2f}s]"
         limit = self.wrap - self._thumb_size
         if source:
             # Keep the site readable even beside a long list of artist credits.
-            suffix = f"  ·  {source}"
+            suffix = f" · {source}"
             room = limit - self._artist_font.measure(suffix)
             artist = (self._fit(artist, self._artist_font, room) + suffix
                       if artist and room >= self._artist_font.measure("…") else source)

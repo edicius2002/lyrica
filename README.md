@@ -324,8 +324,9 @@ in the URL, since a URL ends up in logs and proxies and a header does not.
 
 ### Show which site is playing in Chrome (Windows)
 
-The optional Chrome companion adds a label such as **Chrome · Instagram** to
-the track card. It checks Instagram, YouTube, YouTube Music, Spotify Web
+The optional Chrome companion can show the confirmed music service beside the
+artist on the track card, for example **Artist · YouTube Music**.
+It checks Instagram, YouTube, YouTube Music, Spotify Web
 and SoundCloud pages for audio or video playing at normal speed in the main
 page. Embedded or inaccessible players can leave the source unidentified. For a reel with
 only “Instagram” as its title, Lyrica also checks the duration and playback
@@ -339,9 +340,9 @@ position against Windows.
 
 The extension sends playback readings to `127.0.0.1:43829` on your computer.
 The setting enables Lyrica's listener. Disable the extension in Chrome to
-stop it sending readings. When readings are missing or ambiguous, the card shows
-**Chrome**. With this option enabled, a Chrome track whose entire description
-is the page title “Instagram” is displayed without a catalogue or lyrics
+stop it sending readings. For Instagram and for missing or ambiguous readings,
+the artist line omits the service label. With this option enabled, a Chrome
+track whose entire description is the page title “Instagram” is displayed without a catalogue or lyrics
 lookup. A reel's site label alone cannot identify the music in the clip or
 where the clip starts in the song.
 

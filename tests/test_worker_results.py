@@ -3,6 +3,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import pytest
 from conftest import queue_result
 
 from lyrica import artwork, sponsorblock
@@ -124,36 +125,46 @@ def test_a_cut_correction_fades_the_landed_scene_out_of_the_wash(monkeypatch):
     assert panel._cut_fade_at is None
 
 
-def test_player_artwork_is_requested_for_the_loading_snapshot(monkeypatch):
+@pytest.mark.parametrize(("previous_title", "reads", "expected"), [
+    ("Instagram", [b"player-art"], b"player-art"),
+    ("Instagram", [None, b"player-art"], b"player-art"),
+    ("Instagram", [b"old-cover", b"player-art"], b"player-art"),
+    ("Instagram", [b"old-cover"] * 4, None),
+    ("Other song on the album", [b"old-cover"], b"old-cover"),
+])
+def test_player_artwork_is_requested_for_the_loading_snapshot(monkeypatch, previous_title,
+                                                              reads, expected):
     from lyrica import app
 
     snapshot = Snapshot(
-        app="browser", artist="Artist", title="Song", ok=True,
+        app="Chrome.UserData.Profile3", artist="joost klein", title="Joost - Filthy Dog", ok=True,
         session_id="bound-session")
     loading = Track(gen=3, snapshot=snapshot)
     panel = Overlay.__new__(Overlay)
     panel._browser_source = None
+    panel._shown = Track(snapshot=Snapshot(app=snapshot.app, title=previous_title, ok=True),
+                         cover=b"old-cover")
     panel._thumb_size = 58
     panel._shape_gen = 4
     panel._workers = TrackWorkers()
     panel._shape_changed = threading.Event()
     panel._art_builder = lambda: lambda data: ("built", data)
     received = []
-    panel.reader = SimpleNamespace(
-        read_artwork=lambda snap: received.append(snap) or b"player-art")
+    answers = iter(reads)
+    panel.reader = SimpleNamespace(read_artwork=lambda snap: received.append(snap) or next(answers))
     monkeypatch.setattr(app.artwork, "available", lambda: True)
     monkeypatch.setattr(app.artwork, "best_cover_for_candidates", lambda *a, **k: None)
     monkeypatch.setattr(app.artwork, "identify", lambda *a, **k: None)
 
     panel._start_artwork(loading)
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 5
     while not (results := panel._workers.drain()):
         assert time.monotonic() < deadline
         time.sleep(0.005)
     result, = results
 
-    assert received == [snapshot]
-    assert result.value.cover == b"player-art"
+    assert received == [snapshot] * len(reads)
+    assert result.value.cover == expected
 
 
 def test_same_track_in_another_session_cannot_drive_visible_lyrics():
