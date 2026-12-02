@@ -43,6 +43,63 @@ def _line(panel):
     return view.text if view is not None else None
 
 
+@pytest.mark.parametrize(("cover_at", "words_at", "card_at"), [
+    (0, 0, 1.25), (1, 1.5, 1.25), (1.7, 2.4, 1.25), (0, 0, 1.75),
+], ids=["warm", "cold", "late-provider", "delayed-frame"])
+def test_full_transition_schedule_for_early_on_time_and_late_results(
+        panel, monkeypatch, cover_at, words_at, card_at):
+    from PIL import Image
+
+    from lyrica import app as A
+
+    now = 0.0
+    monkeypatch.setattr(A, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(panel.root, "after", lambda *_: None)
+    monkeypatch.setattr(panel._workers, "submit", lambda *_: None)
+    monkeypatch.setattr(panel, "_start_cuts", lambda *_: None)
+    outgoing = Snapshot(app="chrome.exe", title="Traductor", artist="Tiago PZK", position=7,
+                        duration=200, playing=True, ok=True, updated_at=datetime.now(UTC))
+    panel._shown.snapshot = panel.reader.snapshot = outgoing
+    panel._fetching_key = outgoing.playback_key()
+    monkeypatch.setattr(panel, "_browser_source", SimpleNamespace(label_for=lambda _: "YouTube"))
+    panel._tick()
+    panel._pending_art = (Image.new("RGB", (12, 12), "red"), None, None)
+    panel._apply_art()
+    outgoing_cover = panel._thumb_photo
+    incoming = _snap("Song B", "Artist B", "k|B")
+    incoming.live_position = lambda: 7.0
+    panel.reader.snapshot = incoming
+    panel._tick()  # starts the lookup and the transition clock
+    size = panel.width, panel.height
+    reveal_at = max(card_at + 0.25, words_at)
+    for now in (0, 0.5, 0.99, 1, 1.1, 1.24, 1.25, 1.49, 1.5, 1.7, 1.75, 2, 2.4, 2.57):
+        if 1.25 <= now < card_at:
+            continue  # Simulate a busy Tk loop missing the normal card-swap frame.
+        if now == cover_at:
+            result = A.ArtworkResult(A.artwork.Release("Artist B", "Song B", "Album"), b"B",
+                                     (Image.new("RGB", (12, 12), "blue"), None, None))
+            queue_result(panel, A.WorkerResult(panel.fetch_gen, "artwork", result,
+                                              shape_gen=panel._shape_gen))
+        if now == words_at:
+            words = Lyrics(lines=[(0, "intro of B"), (5, "current line of B")], synced=True)
+            queue_result(panel, A.WorkerResult(panel.fetch_gen, "lyrics", words))
+        panel._tick()
+        assert (panel.width, panel.height) == size and panel._collapse is None
+        if now < card_at:
+            assert panel.canvas.itemcget(panel._title_item, "text") == "Traductor"
+            assert panel.canvas.itemcget(panel._artist_item, "text") == "Tiago PZK · YouTube"
+            assert panel._thumb_photo is outgoing_cover and _line(panel) == "last of A"
+            assert panel._outgoing_fade_at == (1 if now >= 1 else None)
+        else:
+            assert panel.canvas.itemcget(panel._title_item, "text") == "Song B"
+            assert panel.canvas.itemcget(panel._artist_item, "text") == "Artist B"
+            assert panel._thumb_photo is not outgoing_cover
+            assert (panel._thumb_photo is not None) == (now >= cover_at)
+            assert _line(panel) == ("current line of B" if now >= reveal_at else None)
+            if now == reveal_at:
+                assert panel._lyrics_fade_at == now
+
+
 def test_nudging_while_old_words_fade_only_edits_the_incoming_observation(panel, monkeypatch):
     edits = []
     library = SimpleNamespace(updates=lambda: (), edit=lambda *args: edits.append(args))
@@ -95,23 +152,29 @@ def test_spotify_transition_uses_cached_lyrics_before_resizing(panel, tmp_path, 
         panel._tick()
         assert not panel._compact and panel._collapse is None
         assert _line(panel) == "last of A"
-        assert panel._outgoing_fade_at is not None
-        fade = panel._outgoing_fade_at
-        if confirmed_after_fade:
-            now += A.OUTGOING_FADE_S + 0.01
-            panel._tick()
-            assert panel._lyrics_state == A.LYRICS_UNKNOWN
-            assert (panel.width, panel.height) == full and panel._collapse is None
-        panel.reader.snapshot = song
-        panel._tick()
-        client._writes.join()
-        panel._tick()
+        assert panel._outgoing_fade_at is None
+        start = now
         if not confirmed_after_fade:
-            assert panel._outgoing_fade_at == fade
-            assert (panel.width, panel.height) == full and panel._collapse is None
-            now += A.OUTGOING_FADE_S + 0.01
+            now = start + 0.4
+            panel.reader.snapshot = song
             panel._tick()
+            client._writes.join()
+        now = start + 1
+        panel._tick()
+        assert panel._outgoing_fade_at == now and _line(panel) == "last of A"
+        now = start + 1.26
+        panel._tick()
         assert panel._shown.snapshot.title == "B"
+        if confirmed_after_fade:
+            now = start + 1.3
+            panel.reader.snapshot = song
+            panel._tick()
+            client._writes.join()
+            panel._tick()
+        assert panel._lyrics_state == A.LYRICS_UNKNOWN and _line(panel) is None
+        assert (panel.width, panel.height) == full and panel._collapse is None
+        now = start + 1.52
+        panel._tick()
         if has_lyrics:
             assert not panel._compact and panel._collapse is None
             assert (panel.width, panel.height) == full

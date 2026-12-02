@@ -257,6 +257,8 @@ SUSPEND_GLASS_WHILE_DRAGGING = True
 # slow provider continues in the background; late results are revealed through
 # CARD_ONLY instead of holding the whole transition open.
 REVEAL_WAIT_S = 1.0
+# Let the new cover and credits settle before bringing in the words.
+CARD_BEFORE_LYRICS_S = 0.25
 
 LINE_LEAD_S = 0.115
 WORD_LEAD_S = 0.150
@@ -358,6 +360,7 @@ class Track:
     # after another one was already overdue inherited an expired one and went
     # up half-made.
     deadline: float = 0.0
+    lyrics_at: float = 0.0  # Earliest reveal on a song change; zero for startup.
     library_request: dict | None = None
     edit_session: str = ""
     offset_edited: bool = False
@@ -367,6 +370,12 @@ class Track:
     def whole(self) -> bool:
         """Whether this song is ready to be put up as one thing."""
         return self.searched and self.lyrics_state != LYRICS_UNKNOWN
+
+    @property
+    def visible_lyrics_state(self) -> str:
+        if time.monotonic() < self.lyrics_at:
+            return LYRICS_UNKNOWN
+        return self.lyrics_state
 
 
 @dataclass(frozen=True)
@@ -1669,6 +1678,8 @@ class Overlay:
                         offset=0.0 if self._library else config.saved_offset(snap.track_key()),
                         scene=SCENE_PREPARING)
         loading.deadline = time.monotonic() + REVEAL_WAIT_S
+        if self._shown.snapshot.ok:
+            loading.lyrics_at = loading.deadline + OUTGOING_FADE_S + CARD_BEFORE_LYRICS_S
         self._loading = loading
 
         gen = loading.gen
@@ -1677,20 +1688,21 @@ class Overlay:
             loading.library_request = request
             loading.edit_session = snap.observation_id or uuid.uuid4().hex
             loading.bindable = not snap.session_ambiguous
+            same_session = previous.snapshot.playback_key() == snap.playback_key()
+            if (same_session and previous.library_request and request
+                    and not previous.library_request["external_id"]
+                    and previous.library_request["source"] in ("", request["source"])):
+                # Confirming the same playback starts a lookup generation,
+                # but the original song switch still owns its visual cues.
+                loading.deadline = previous.deadline
+                loading.lyrics_at = previous.lyrics_at
             if snap.library_pending:
-                # The clock and title are still being paired. A database answer
-                # about lyrics belongs to the confirmed edition.
-                loading.deadline = time.monotonic()
-                if self._views or self._echo:
-                    if self._outgoing_fade_at is None:
-                        self._begin_outgoing_fade()
-                else:
+                if not self._shown.snapshot.ok:
                     self._promote(SCENE_CARD_ONLY)
                 return
             if request is None:
                 loading.searched = True
                 return
-            same_session = previous.snapshot.playback_key() == snap.playback_key()
             if (same_session and previous.library_request and not source_track_key(request)
                     and source_track_key(previous.library_request)):
                 # Attribution was lost. An identical title may now be coming
@@ -1956,8 +1968,8 @@ class Overlay:
         is no interval in which two songs are on screen at once.
         """
         track = self._loading
-        track.scene = scene or (
-            SCENE_CARD_ONLY if track.lyrics_state == LYRICS_UNKNOWN else SCENE_READY)
+        state = track.visible_lyrics_state
+        track.scene = SCENE_CARD_ONLY if state == LYRICS_UNKNOWN else (scene or SCENE_READY)
         self._shown = track
         self.track_key = track.snapshot.track_key()
         self.offset = track.offset
@@ -1965,7 +1977,7 @@ class Overlay:
         # land after the promotion. Set here as well so the size and the column
         # are right on the frame the song goes up, rather than on the next one.
         self.lyrics = track.lyrics
-        self._lyrics_state = track.lyrics_state
+        self._lyrics_state = state
         self._identified = track.identified
         self._cuts, self._cuts_checked = track.cuts, None
         self._pending_art, track.art = track.art, None
@@ -1981,10 +1993,11 @@ class Overlay:
         # but revealing them at the same time makes the text look attached to
         # the stretching edge. Keep it in the wash until expansion has landed.
         expanding_for_lyrics = (
-            track.lyrics_state == LYRICS_PRESENT and self._compact)
+            state == LYRICS_PRESENT and self._compact)
         self._lyrics_reveal_pending = expanding_for_lyrics
         self._lyrics_fade_at = (
-            time.monotonic() if fade_lyrics and not expanding_for_lyrics else None)
+            time.monotonic() if fade_lyrics and state == LYRICS_PRESENT
+            and not expanding_for_lyrics else None)
         self._clear_views()
         self.line_index = -1
         self._card_raw = None       # so the card re-derives against the new song
@@ -2019,23 +2032,18 @@ class Overlay:
         put up a name, change it to a different name a second later, and grow a
         thumbnail beside it — three separate events for one song starting.
 
-        Held until they can go up together instead. The previous track stays on
-        screen for that second rather than the panel blanking, because it was
-        true a moment ago and a gap reads as a fault. Warm, all of this is about
-        ten milliseconds and nobody sees it at all.
-
-        The deadline is what keeps a source that never answers — no network, no
-        cover anywhere — from holding the panel on the last song forever.
+        A song change uses that cadence even when the result is cached. At
+        startup a complete first track can appear immediately. Late assets
+        join the incoming card as they arrive.
         """
         return Overlay._promotion_scene(self) is not None
 
     def _promotion_scene(self) -> str | None:
         """The incoming scene that may be shown now, or None while preparing."""
-        if self._loading.whole:
-            return SCENE_READY
-        if time.monotonic() < self._loading.deadline:
+        track = self._loading
+        if time.monotonic() < track.deadline and (track.lyrics_at or not track.whole):
             return None
-        if self._loading.lyrics_state == LYRICS_UNKNOWN:
+        if track.visible_lyrics_state == LYRICS_UNKNOWN:
             return SCENE_CARD_ONLY
         return SCENE_READY
 
@@ -3069,7 +3077,7 @@ class Overlay:
         self._lyrics_fade_at = None
 
         lyr = self.lyrics
-        if lyr is None or not lyr.synced or not lyr.lines:
+        if self._lyrics_state == LYRICS_UNKNOWN or lyr is None or not lyr.synced or not lyr.lines:
             self._clear_views()
             self.line_index = -1
             return
@@ -3174,6 +3182,11 @@ class Overlay:
                 if self._advance_outgoing_fade():
                     interval = FAST_TICK_MS
                 elif target_scene is not None:
+                    # A delayed frame still gives the new card time on screen
+                    # before its words begin to appear.
+                    if self._loading.lyrics_at:
+                        self._loading.lyrics_at = max(
+                            self._loading.lyrics_at, time.monotonic() + CARD_BEFORE_LYRICS_S)
                     self._promote(
                         target_scene,
                         fade_lyrics=(target_scene == SCENE_READY
@@ -3185,7 +3198,7 @@ class Overlay:
                     self._clear_views()
                     self.line_index = -1
             elif (target_scene is not None and (self._views or self._echo)
-                  and (snap.playing or self._loading.lyrics_state != LYRICS_PRESENT)):
+                  and (snap.playing or self._loading.visible_lyrics_state != LYRICS_PRESENT)):
                 # Freeze and dissolve the old rows before mounting the next
                 # song at its own playback position, even on a warm cache hit.
                 self._begin_outgoing_fade()
@@ -3202,8 +3215,8 @@ class Overlay:
         # promotion, that answer was written where nobody looked, and a song
         # with no lyrics stayed expanded until the next track change. It is the
         # same song, so there is nothing crossed about hearing it out.
+        self._lyrics_state = self._shown.visible_lyrics_state
         self.lyrics = self._shown.lyrics
-        self._lyrics_state = self._shown.lyrics_state
         late_reveal = False
         scene_changed = promoted
         if (self._shown.scene == SCENE_CARD_ONLY
@@ -3234,7 +3247,9 @@ class Overlay:
             # frozen frame instead of quietly changing beneath it.
             self._apply_art()
         shown = self._shown.snapshot if self._shown.snapshot.ok else snap
-        card = self._card_for(shown, self._source_for_card(shown, snap))
+        card = self._card_text
+        if self._shown is self._loading or not self._shown.snapshot.ok or card is None:
+            card = self._card_for(shown, self._source_for_card(shown, snap))
         if card != self._card_text:
             self._card_text = card
             title, artists = card
@@ -3289,7 +3304,7 @@ class Overlay:
         lyr = self.lyrics
         lyrics_revealing = (
             self._lyrics_reveal_pending or self._lyrics_fade_at is not None)
-        render_lyrics = (not static_mounted and not gliding
+        render_lyrics = (self._lyrics_state != LYRICS_UNKNOWN and not static_mounted and not gliding
                          and (live_transport or late_reveal or lyrics_revealing))
         if render_lyrics and lyr is not None and lyr.synced and lyr.lines:
             self._settle_cuts(lyr, snap)
