@@ -4,6 +4,8 @@ Windows detecta la reproducción. El servicio de la Pi consulta los proveedores,
 
 ## Instalación y conexión
 
+Al actualizar una instalación existente, actualiza primero el servicio de la Pi y después el cliente de Windows. El servicio puede atender durante ese intervalo las solicitudes del cliente anterior. Los registros anteriores conservan sus identificadores y ajustes.
+
 La unidad de usuario [lyrica-library.service](../deploy/lyrica-library.service) espera la instalación bajo `~/.local/share/lyrica-library/`. Coloca allí un entorno Python 3.11 o superior en `venv/` con las dependencias de `pyproject.toml`. El enlace `current` debe apuntar a una copia del proyecto con `src/lyrica`. Crea `data/` y un archivo privado `library.env` con `LYRICA_LIBRARY_TOKEN` generado al azar. Las credenciales opcionales de proveedores se configuran en este archivo en la Pi. La opción `LYRICA_LIBRARY_VIDEO_CUTS=1` permite consultar los cortes de un ID de vídeo confirmado.
 
 Instala la unidad bajo `~/.config/systemd/user/`, ejecuta `systemctl --user daemon-reload` y `systemctl --user enable --now lyrica-library.service`. Con persistencia de usuario habilitada, el servicio arranca también sin una sesión SSH abierta. Verifica el estado con `systemctl --user status lyrica-library.service`.
@@ -22,7 +24,8 @@ El puerto 43829 recibe las lecturas de la extensión. El puerto 43830 es el extr
 
 - **Pi.** La base principal es `data/library.sqlite3`. Guarda grabaciones, registros por fuente, resultados de letras, estados de los proveedores, portadas asociadas, ajustes y sus revisiones. Las búsquedas de catálogo y sus archivos auxiliares viven en `data/runtime/`.
 - **Windows.** La copia local y la cola de ajustes están bajo `%LOCALAPPDATA%\Lyrica\library\` por defecto. El ajuste se aplica en el PC. El cliente reintenta al recuperar la conexión y conserva las dos versiones de un ajuste en conflicto hasta la siguiente edición explícita. Al poner un ajuste a cero, ese cambio también se sincroniza.
-- **Identidad.** La etiqueta visible puede omitir paréntesis o un canal repetido. Para el catálogo se usan los datos originales, la duración y los calificadores de versión. Si Chrome solo confirma la plataforma, se usa una clave provisional con metadatos suficientes. Con fuente incierta el ajuste permanece sin atribuir. Spotify de escritorio usa los metadatos que publica Windows.
+- **Identidad.** La etiqueta visible puede omitir paréntesis o un canal repetido. Para el catálogo se usan los datos originales, la duración y los calificadores de versión. Si Chrome solo confirma la plataforma, se usa una clave provisional con metadatos suficientes. Con fuente incierta el ajuste permanece sin atribuir.
+- **Spotify de escritorio.** Windows entrega los metadatos y la cronología por separado. Durante un cambio de canción, Lyrica muestra el título y retiene los ajustes hasta confirmar la reproducción. La Pi busca la pista por artista, título y álbum, comprueba el número cuando ambos registros lo incluyen y admite hasta un segundo de diferencia respecto de la duración guardada. Una coincidencia única recupera la letra y el ajuste existentes. Si dos ediciones encajan, el ajuste queda pendiente. La identificación funciona con datos locales.
 - **Respaldo.** Copia la base activa mediante `sqlite3.Connection.backup()` y ejecuta `PRAGMA integrity_check` sobre la copia. Conserva también `library.env` en almacenamiento privado. Para revisar las decisiones de caché usa `journalctl _SYSTEMD_USER_UNIT=lyrica-library.service`.
 
 ## Importar una biblioteca de Windows

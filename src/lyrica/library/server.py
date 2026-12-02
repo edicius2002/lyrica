@@ -74,7 +74,14 @@ class Library:
         self.pool.shutdown(wait=True)
 
     def resolve(self, request):
-        ticket = self.store.register(normalize_request(request))
+        request = normalize_request(request)
+        pending = "track_number" in request and request["duration"] <= 0
+        ticket = None if pending else self.store.register(request)
+        if ticket is None:
+            return 200, dict(status="ready", track_id=None, identity_ambiguous=not pending,
+                             identity_pending=pending, revision=0,
+                             offset_ms=0, lyrics=None, release=asdict(artwork.Release()),
+                             cover=None, cuts=[], retry_at=0)
         return self.poll(ticket, refresh=True)
 
     def poll(self, ticket, *, refresh=False):

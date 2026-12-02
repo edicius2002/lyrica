@@ -143,6 +143,9 @@ class Snapshot:
     ok: bool = False               # a valid session exists
     session_id: str = ""           # immutable platform binding for this reading
     session_ambiguous: bool = False  # duplicate bindings cannot authorize actions
+    library_pending: bool = False
+    observation_id: str = ""       # one continuous occurrence, including its pending reads
+    track_number: int = 0          # 0 if the player did not publish it
 
     @property
     def is_browser(self) -> bool:
@@ -233,6 +236,8 @@ class Snapshot:
     def playback_key(self) -> str:
         """Track key plus session binding, without changing saved offset keys."""
         key = self.track_key()
+        if self.observation_id:
+            return f"{key}|{self.observation_id}"
         return f"{key}|{self.session_id}" if self.session_id else key
 
     def live_position(self) -> float:

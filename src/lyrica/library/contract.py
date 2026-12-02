@@ -16,6 +16,7 @@ _IDS = {
     "instagram": r"[A-Za-z0-9_-]{1,64}",
 }
 _TEXT_FIELDS = ("source", "external_id", "app", "artist", "title", "album")
+SPOTIFY_DURATION_TOLERANCE_S = 1.0
 
 
 def is_spotify_app(app: str) -> bool:
@@ -24,7 +25,7 @@ def is_spotify_app(app: str) -> bool:
 
 
 def normalize_request(data: dict) -> dict:
-    if not isinstance(data, dict) or set(data) != {*_TEXT_FIELDS, "duration"}:
+    if not isinstance(data, dict) or set(data) - {"track_number"} != {*_TEXT_FIELDS, "duration"}:
         raise ValueError("invalid playback fields")
     result = {}
     for key in _TEXT_FIELDS:
@@ -42,6 +43,12 @@ def normalize_request(data: dict) -> dict:
             or not math.isfinite(duration)):
         raise ValueError("invalid duration")
     result["duration"] = float(duration)
+    if "track_number" in data:
+        number = data["track_number"]
+        if (source != "spotify" or external or not is_spotify_app(result["app"])
+                or type(number) is not int or not 0 <= number <= 2**32 - 1):
+            raise ValueError("invalid native Spotify track number")
+        result["track_number"] = number
     return result
 
 
@@ -50,9 +57,13 @@ def playback_request(snap: Snapshot, identity=None) -> dict:
     external = identity.external_id if identity else ""
     if not source and is_spotify_app(snap.app) and not snap.session_ambiguous:
         source = "spotify"
-    return normalize_request(dict(source=source, external_id=external, app=snap.app,
-                                  artist=snap.artist, title=snap.title,
-                                  album=snap.album, duration=snap.duration))
+    request = dict(source=source, external_id=external, app=snap.app,
+                   artist=snap.artist, title=snap.title, album=snap.album, duration=snap.duration)
+    if source == "spotify" and not external and is_spotify_app(snap.app):
+        request["track_number"] = snap.track_number
+        if snap.library_pending:
+            request["duration"] = 0
+    return normalize_request(request)
 
 
 def _digest(*parts) -> str:
@@ -64,6 +75,33 @@ def _text(value: str) -> str:
     return " ".join(value.casefold().split())
 
 
+def spotify_metadata_key(request: dict) -> str | None:
+    """Group native Spotify observations for matching, including pre-track-number rows."""
+    if (request["source"] != "spotify" or request["external_id"]
+            or not is_spotify_app(request["app"]) or not request["artist"] or not request["title"]):
+        return None
+    return _digest("spotify-metadata-v1", _text(request["artist"]), _text(request["title"]),
+                   _text(request["album"]))
+
+
+def match_spotify_observation(request: dict, candidates) -> tuple[str | None, bool]:
+    """Only one compatible stored edition may supply a playback correction."""
+    group = spotify_metadata_key(request)
+    if group is None or request["duration"] <= 0:
+        return None, False
+    number = request.get("track_number", 0)
+    match = None
+    for key, saved in candidates:
+        if (spotify_metadata_key(saved) != group or saved["duration"] <= 0
+                or abs(saved["duration"] - request["duration"]) > SPOTIFY_DURATION_TOLERANCE_S
+                or (number and saved.get("track_number") and number != saved["track_number"])):
+            continue
+        if match is not None and key != match:
+            return None, True
+        match = key
+    return match, False
+
+
 def source_track_key(request: dict) -> str | None:
     """A durable offset needs either a verified item ID or sufficient source evidence."""
     source = request["source"]
@@ -73,8 +111,11 @@ def source_track_key(request: dict) -> str | None:
         return _digest("item-v1", source, request["external_id"])
     if not request["artist"] or not request["title"] or request["duration"] <= 0:
         return None
-    return _digest("provisional-v1", source, _text(request["app"]), _text(request["artist"]),
-                   _text(request["title"]), _text(request["album"]), round(request["duration"], 3))
+    seed = ("provisional-v1", source, _text(request["app"]), _text(request["artist"]),
+            _text(request["title"]), _text(request["album"]), round(request["duration"], 3))
+    if request.get("track_number"):
+        return _digest(*seed, request["track_number"])
+    return _digest(*seed)
 
 
 def recording_key(request: dict) -> str:
