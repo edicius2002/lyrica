@@ -1,5 +1,6 @@
 import json
 import secrets
+import sqlite3
 import threading
 import time
 from http.client import HTTPConnection
@@ -7,8 +8,9 @@ from http.client import HTTPConnection
 import pytest
 
 from lyrica import artwork, providers, sponsorblock
+from lyrica.library.contract import normalize_request
 from lyrica.library.server import Library, make_server
-from lyrica.library.store import Store
+from lyrica.library.store import BusyError, Store
 from lyrica.lyrics import Lyrics, Precision
 from lyrica.providers.base import ProviderOutcome
 
@@ -152,6 +154,26 @@ def test_crash_and_late_worker_cannot_overwrite_reclaimed_job(tmp_path):
     assert new_job is None and answer["cover"] == "ZnJlc2g="
 
 
+def test_busy_commit_retries_saving_the_same_provider_answer(tmp_path, simulated, monkeypatch):
+    store = Store(tmp_path / "library.db")
+    finish = store.finish
+    attempts = []
+
+    def contested(*args):
+        attempts.append(args)
+        if len(attempts) == 1:
+            raise BusyError
+        finish(*args)
+
+    monkeypatch.setattr(store, "finish", contested)
+    library = Library(store)
+    try:
+        assert ready(library, observation())["lyrics"]["lines"] == [[1, "first"]]
+        assert attempts[0] == attempts[1] and simulated.calls == 1
+    finally:
+        library.close()
+
+
 def test_cuts_belong_to_the_confirmed_video_even_with_a_shared_recording(tmp_path, simulated,
                                                                          monkeypatch):
     monkeypatch.setattr(sponsorblock, "cuts_for", lambda video: sponsorblock.Cuts(
@@ -232,6 +254,51 @@ def test_http_token_required_and_offset_zero_is_a_revision(tmp_path, simulated):
         assert call("PUT", path, dict(offset_ms=0, expected_revision=1, operation_id="reset")) == (
             200, {"revision": 2, "offset_ms": 0})
     finally:
+        httpd.shutdown()
+        thread.join()
+        httpd.server_close()
+        library.close()
+
+
+def test_http_readers_progress_while_an_independent_writer_holds_the_wal(tmp_path, simulated):
+    store = Store(tmp_path / "library.db")
+    library = Library(store)
+    request = observation()
+    result = ready(library, request)
+    finished = store.register(normalize_request(request))
+    pending = store.register(observation(external="bbbbbbbbbbb", title="pending"))
+    store.poll(pending)  # Simulate a worker with a valid lease.
+    unclaimed = store.register(observation(external="ccccccccccc", title="unclaimed"))
+    token = secrets.token_urlsafe()
+    httpd = make_server(library, token, 0)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    def call(path, body=None):
+        conn = HTTPConnection(*httpd.server_address, timeout=4)
+        try:
+            conn.request("POST" if body else "GET", path, json.dumps(body) if body else None,
+                         {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            return response.status, json.loads(response.read()), response.getheader("Retry-After")
+        finally:
+            conn.close()
+
+    writer = sqlite3.connect(store.path)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE source_tracks SET offset_ms=500")
+        assert call("/v1/jobs/" + finished)[:2] == (200, result)
+        assert call("/v1/resolve", request)[:2] == (200, result)
+        assert call("/v1/jobs/" + pending)[0] == 202
+        offset = "/v1/source-tracks/" + result["track_id"] + "/offset"
+        assert call(offset)[:2] == (200, {"revision": 0, "offset_ms": 0})
+        status, _, retry_after = call("/v1/jobs/" + unclaimed)
+        assert status == 503 and int(retry_after) > 0
+        writer.rollback()
+        assert call("/v1/jobs/" + unclaimed)[0] == 202
+    finally:
+        writer.close()
         httpd.shutdown()
         thread.join()
         httpd.server_close()

@@ -103,7 +103,11 @@ class Library:
 
         def heartbeat():
             while not done.wait(LEASE_SECONDS / 3):
-                if not self.store.renew(recording, owner):
+                try:
+                    renewed = self.store.renew(recording, owner)
+                except BusyError:
+                    continue
+                if not renewed:
                     return
 
         worker = threading.Thread(target=heartbeat, daemon=True)
@@ -114,10 +118,21 @@ class Library:
         except Exception:
             logger.exception("lookup failed for recording %s", recording)
             answer = None, asdict(artwork.Release()), None, time.time() + RETRY_BACKOFF_INITIAL_S
+        try:
+            deadline = time.monotonic() + LEASE_SECONDS
+            while True:
+                try:
+                    self.store.finish(recording, owner, *answer)
+                    break
+                except BusyError:
+                    if time.monotonic() >= deadline:
+                        logger.warning("database busy saving recording %s; lease will expire",
+                                       recording)
+                        break
+                    time.sleep(0.25)
         finally:
             done.set()
             worker.join()
-        self.store.finish(recording, owner, *answer)
 
 
 def make_server(library, token, port=43830):
@@ -180,7 +195,7 @@ def make_server(library, token, port=43830):
             except KeyError:
                 code, answer = 404, {"error": "not found"}
             except BusyError:
-                code, answer = 503, {"error": "lookup workers busy"}
+                code, answer = 503, {"error": "library busy"}
             except Exception:
                 logger.exception("library request failed")
                 code, answer = 500, {"error": "library error"}
