@@ -324,6 +324,9 @@ in the URL, since a URL ends up in logs and proxies and a header does not.
 
 ### Show which site is playing in Chrome (Windows)
 
+To keep synced lyrics, artwork and **per-source sync adjustments** on a Raspberry
+Pi and reuse previously fetched songs offline, see the [private library setup](docs/pi-library.md).
+
 The optional Chrome companion can show the confirmed music service beside the
 artist on the track card, for example **Artist · YouTube Music**.
 It checks Instagram, YouTube, YouTube Music, Spotify Web

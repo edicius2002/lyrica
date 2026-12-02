@@ -2,7 +2,11 @@ import json
 from contextlib import closing
 from sqlite3 import connect
 
-from lyrica.library.migrate import import_library
+import pytest
+
+from lyrica.library.contract import source_track_key
+from lyrica.library.migrate import assign_offset, import_library
+from lyrica.library.store import Store
 
 
 def test_migration_is_repeatable_and_never_guesses_a_chrome_source(tmp_path):
@@ -34,3 +38,16 @@ def test_migration_is_repeatable_and_never_guesses_a_chrome_source(tmp_path):
     with closing(connect(db)) as connection:
         assert connection.execute(
             "SELECT offset_ms FROM legacy_offsets WHERE source='spotify'").fetchone() == (-500,)
+
+    store = Store(db)
+    item = dict(source="youtube", external_id="dQw4w9WgXcQ", app="Chrome", artist="Artist",
+                title="Track", duration=180, album="")
+    store.register(item)
+    dest = source_track_key(item)
+    legacy = "Chrome.UserData.Profile3|Artist|Track"
+    assert store.get_offset(dest)["offset_ms"] == 0
+    assert assign_offset(db, legacy, dest, apply=False)["destination_revision"] == 0
+    assert assign_offset(db, legacy, dest, apply=True)["offset_ms"] == 2000
+    assert assign_offset(db, legacy, dest, apply=True)["revision"] == 1
+    with pytest.raises(ValueError, match="incompatible"):
+        assign_offset(db, "Spotify.exe|Artist|Track", dest, apply=True)

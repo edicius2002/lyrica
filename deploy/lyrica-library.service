@@ -1,0 +1,18 @@
+[Unit]
+Description=Lyrica private lyrics library
+After=network.target
+
+[Service]
+WorkingDirectory=%h/.local/share/lyrica-library
+EnvironmentFile=%h/.local/share/lyrica-library/library.env
+Environment=PYTHONPATH=%h/.local/share/lyrica-library/current/src
+Environment=LYRICA_CACHE_DIR=%h/.local/share/lyrica-library/data/runtime
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/share/lyrica-library/venv/bin/python -m lyrica.library.server --db %h/.local/share/lyrica-library/data/library.sqlite3
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
