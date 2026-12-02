@@ -22,6 +22,25 @@ def ready(req, offset=0, revision=0):
                 release=dict(artist="Singer", title="Song", album="Album"))
 
 
+def test_default_local_mode_requires_no_library_url_or_token(monkeypatch):
+    monkeypatch.delenv("LYRICA_LIBRARY_TOKEN", raising=False)
+    monkeypatch.delenv("LYRICA_LIBRARY_URL", raising=False)
+    assert LibraryClient.configured() is None
+    monkeypatch.setenv("LYRICA_LIBRARY_URL", "  ")
+    assert LibraryClient.configured() is None
+
+
+@pytest.mark.parametrize(("url", "token"), [
+    ("http://127.0.0.1:43830", ""), ("http://localhost", "bad\x00token"),
+    ("http://example.com:43830", "test"), ("http://@127.0.0.1", "test"),
+    ("http://127.0.0.1:bad", "test"), ("http://127.0.0.1:70000", "test"),
+])
+def test_invalid_library_settings_fail_before_creating_a_store(tmp_path, url, token):
+    with pytest.raises(ValueError):
+        LibraryClient(url, token, tmp_path)
+    assert not (tmp_path / "library").exists()
+
+
 def test_offsets_are_per_verified_source_and_video_and_survive_restart(tmp_path):
     path = tmp_path / "client.sqlite"
     store = ClientStore(path)
@@ -161,6 +180,10 @@ def test_remote_mode_uses_new_generation_for_two_videos_with_identical_metadata(
     assert overlay.fetch_gen == gen + 1
     assert overlay._loading.library_request["external_id"] == "b" * 11
     assert overlay._loading.offset == 0
+    overlay._promote()
+    monkeypatch.setattr(overlay.reader, "snapshot", Snapshot())
+    overlay._set_offset(-2)
+    assert len(saved) == 1
 
 
 def test_real_loopback_service_shares_one_recording_and_recovers_three_offsets(tmp_path):

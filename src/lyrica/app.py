@@ -1079,8 +1079,12 @@ class Overlay:
         self._set_offset(lyr.lines[0][0] - self._cuts.to_song(snap.live_position()))
 
     def _set_offset(self, seconds: float):
-        if self._library and (self._shown is not self._loading or not self._shown.library_request):
-            return
+        if self._library:
+            snap = self.reader.snapshot
+            if (not snap.ok or self._shown is not self._loading or not self._shown.library_request
+                    or snap.playback_key() != self._shown.snapshot.playback_key()
+                    or self._library_observation(snap) != self._shown.library_request):
+                return
         self.offset = max(-config.OFFSET_LIMIT_S,
                           min(config.OFFSET_LIMIT_S, seconds))
         if self._library:

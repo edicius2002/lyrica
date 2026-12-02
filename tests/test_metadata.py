@@ -331,6 +331,8 @@ def test_the_card_keeps_the_players_own_words_until_something_resolves():
 class Aligning:
     """The overlay's offset state, without Tk or a session."""
 
+    _library = None  # Exercise the local offset store.
+
     def __init__(self, lyrics, position, key="chrome.exe|A|B", cuts=None):
         from types import SimpleNamespace
 

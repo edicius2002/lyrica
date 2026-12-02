@@ -188,12 +188,14 @@ class LibraryClient:
     def __init__(self, url, token, root):
         endpoint = urlsplit(url)
         if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}
-                or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment
-                or endpoint.path not in ("", "/")):
+                or endpoint.username is not None or endpoint.password is not None
+                or endpoint.query or endpoint.fragment or endpoint.path not in ("", "/")
+                or endpoint.port == 0):
             raise ValueError("LYRICA_LIBRARY_URL must be the local SSH forwarding endpoint")
-        if not token or not token.isascii() or any(c.isspace() for c in token):
+        if not token or not token.isascii() or not token.isprintable() or " " in token:
             raise ValueError("LYRICA_LIBRARY_TOKEN must be a nonempty ASCII token")
-        self.url = url.rstrip("/")
+        host = "[::1]" if endpoint.hostname == "::1" else endpoint.hostname
+        self.url = "http://" + host + (f":{endpoint.port}" if endpoint.port else "")
         self.token = token
         address = hashlib.sha256(self.url.encode()).hexdigest()[:16]
         self.store = ClientStore(root / "library" / f"{address}.sqlite")
