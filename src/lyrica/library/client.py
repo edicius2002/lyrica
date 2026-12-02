@@ -64,6 +64,14 @@ class Update:
     pending: bool = False
 
 
+def _lyrics_pending(reply):
+    if reply is None or reply.get("identity_pending") or reply.get("identity_ambiguous"):
+        return True
+    # An expired negative entry may be replaced by lyrics during this lookup.
+    retry = reply.get("retry_at", 0)
+    return not reply["lyrics"] and bool(retry and retry <= time.time())
+
+
 class ClientStore:
     def __init__(self, path: Path):
         self.path = path
@@ -492,7 +500,7 @@ class LibraryClient:
                     content = (Content.parse(cached) if cached else
                                Content(None, artwork.Release(), None, sponsorblock.Cuts()))
                     self._updates.put(Update(identifier, self.store.offset(request), content,
-                                             pending=cached is None))
+                                             pending=_lyrics_pending(cached)))
                 elif action == "bind_nudge":
                     self.store.bind_nudge(request, identifier)
                     self._checked.pop(self.store.cache_key(request), None)
@@ -593,7 +601,8 @@ class LibraryClient:
                     if resolved is None:
                         return
                     cached, content = resolved
-                    self._updates.put(Update(gen, self.store.offset(request), content))
+                    self._updates.put(Update(gen, self.store.offset(request), content,
+                                             pending=_lyrics_pending(cached)))
                     self._checked[key] = time.monotonic()
                 elif track and time.monotonic() - self._checked.get(key, -float("inf")) >= (
                         _CHECK_REVISION_S):

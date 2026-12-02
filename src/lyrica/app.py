@@ -1064,6 +1064,8 @@ class Overlay:
             # Key events may precede the next display tick. Start this edit at
             # the new song's offset rather than adding to the outgoing song.
             self._observe_library_track(snap)
+            self._set_offset(self._loading.offset + dt, track=self._loading)
+            return
         self._set_offset(self.offset + dt)
 
     def _align(self):
@@ -1083,22 +1085,23 @@ class Overlay:
             return
         self._set_offset(lyr.lines[0][0] - self._cuts.to_song(snap.live_position()))
 
-    def _set_offset(self, seconds: float):
+    def _set_offset(self, seconds: float, *, track: Track | None = None):
+        value = max(-config.OFFSET_LIMIT_S, min(config.OFFSET_LIMIT_S, seconds))
         if self._library:
             snap = self.reader.snapshot
-            if (not snap.ok or self._shown is not self._loading or not self._shown.library_request
-                    or snap.playback_key() != self._shown.snapshot.playback_key()
-                    or self._library_observation(snap) != self._shown.library_request):
+            track = track or self._shown
+            if (not snap.ok or track is not self._loading or not track.library_request
+                    or snap.playback_key() != track.snapshot.playback_key()
+                    or self._library_observation(snap) != track.library_request):
                 return
-        self.offset = max(-config.OFFSET_LIMIT_S,
-                          min(config.OFFSET_LIMIT_S, seconds))
-        if self._library:
-            track = self._shown
-            track.offset = self.offset
+            track.offset = value
             track.offset_edited = True
-            self._library.edit(track.library_request, track.edit_session, round(self.offset * 1000))
+            self._library.edit(track.library_request, track.edit_session, round(value * 1000))
+            if track is not self._shown:
+                return
         else:
-            config.save_offset(self.offset, self.track_key)
+            config.save_offset(value, self.track_key)
+        self.offset = value
 
     # --- collapsing to the card ---
     def _card_span(self) -> int:
@@ -1144,7 +1147,10 @@ class Overlay:
         left the second one wearing the first one's width, so a long title was
         truncated inside a panel sized for a short one.
         """
-        self._compact = self._want_compact()
+        compact = self._want_compact()
+        if compact and not self._compact:
+            self._backing_height = 0
+        self._compact = compact
         target = self._target_size()
         if self._collapse is not None and self._collapse[2:4] == target:
             # Already on its way there. Re-arming would rebuild the animation
@@ -1641,18 +1647,16 @@ class Overlay:
         keep its last line and makes a half-changed panel impossible rather
         than unlikely.
         """
-        # A rapid second skip may interrupt either presentation fade. Restore
-        # the frame's true colours before freezing it, and never let the first
-        # incoming track's expired deadline promote the second one early.
-        if self._lyrics_reveal_pending:
-            # These glyphs are already indistinguishable from the wash. Drop
-            # them without first making them flash into view as outgoing text.
+        # The fade belongs to the rows still on screen. A second skip or a
+        # newly confirmed Spotify identity must not brighten them again.
+        faded = (self._outgoing_fade_at is not None and
+                 time.monotonic() >= self._outgoing_fade_at + OUTGOING_FADE_S)
+        if self._lyrics_reveal_pending or faded:
             self._clear_views()
             self.line_index = -1
-        elif (self._outgoing_fade_at is not None or self._lyrics_fade_at is not None
-              or self._cut_fade_at is not None):
+            self._outgoing_fade_at = None
+        elif self._lyrics_fade_at is not None or self._cut_fade_at is not None:
             self._fade_text_scene(1.0)
-        self._outgoing_fade_at = None
         self._lyrics_fade_at = None
         self._lyrics_reveal_pending = False
         self._cut_fade_at = None
@@ -1674,13 +1678,17 @@ class Overlay:
             loading.edit_session = snap.observation_id or uuid.uuid4().hex
             loading.bindable = not snap.session_ambiguous
             if snap.library_pending:
-                loading.searched = True
-                loading.lyrics_state = LYRICS_ABSENT
-                self._promote(SCENE_CARD_ONLY)
+                # The clock and title are still being paired. A database answer
+                # about lyrics belongs to the confirmed edition.
+                loading.deadline = time.monotonic()
+                if self._views or self._echo:
+                    if self._outgoing_fade_at is None:
+                        self._begin_outgoing_fade()
+                else:
+                    self._promote(SCENE_CARD_ONLY)
                 return
             if request is None:
                 loading.searched = True
-                loading.lyrics_state = LYRICS_ABSENT
                 return
             same_session = previous.snapshot.playback_key() == snap.playback_key()
             if (same_session and previous.library_request and not source_track_key(request)
@@ -2542,9 +2550,8 @@ class Overlay:
         return cache[text]
 
     def _backing_min_height(self) -> int:
-        """Retain measured extra height until the song or display scale changes."""
-        key = (id(getattr(self, "lyrics", None)), self.chrome.scale,
-               getattr(self, "wrap", None))
+        """Keep room for backing vocals across consecutive expanded lyric scenes."""
+        key = (self.chrome.scale, getattr(self, "wrap", None))
         if getattr(self, "_backing_height_key", None) != key:
             self._backing_height_key = key
             self._backing_height = 0
@@ -3166,27 +3173,28 @@ class Overlay:
             if self._outgoing_fade_at is not None:
                 if self._advance_outgoing_fade():
                     interval = FAST_TICK_MS
-                else:
-                    # An answer may change while the outgoing words fade. Use
-                    # its newest state: a late positive answer can replace the
-                    # empty scene and reveal its lyrics from the settled panel.
-                    target_scene = self._promotion_scene() or SCENE_CARD_ONLY
+                elif target_scene is not None:
                     self._promote(
                         target_scene,
                         fade_lyrics=(target_scene == SCENE_READY
                                      and self._loading.lyrics_state == LYRICS_PRESENT))
                     promoted = True
-            elif (target_scene is not None
-                  and self._loading.lyrics_state != LYRICS_PRESENT
-                  and (self._views or self._echo)):
-                # Both a timed-out unknown answer and a definite no-lyrics
-                # answer lead to an empty column. Dissolve the old words first;
-                # promotion then starts the card contraction on a later frame.
+                else:
+                    # A further skip started a new lookup during the fade.
+                    # Its own answer or deadline decides when to show the card.
+                    self._clear_views()
+                    self.line_index = -1
+            elif (target_scene is not None and (self._views or self._echo)
+                  and (snap.playing or self._loading.lyrics_state != LYRICS_PRESENT)):
+                # Freeze and dissolve the old rows before mounting the next
+                # song at its own playback position, even on a warm cache hit.
                 self._begin_outgoing_fade()
                 self._advance_outgoing_fade()
                 interval = FAST_TICK_MS
             elif target_scene is not None:
-                self._promote(target_scene)
+                self._promote(target_scene, fade_lyrics=(
+                    snap.playing and self._shown.snapshot.ok
+                    and self._loading.lyrics_state == LYRICS_PRESENT))
                 promoted = True
         # Read from the shown track rather than kept as a copy of it. A song put
         # up on the deadline goes up not knowing whether it has words, and its
