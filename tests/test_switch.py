@@ -239,6 +239,20 @@ def test_cached_query_cannot_restore_the_repeated_video_credit(overlay):
     assert overlay._card_for(song)[0] == "Filthy Dog"
 
 
+@pytest.mark.parametrize("answer", ["player", "cached", "catalogue"])
+def test_rooftop_card_uses_the_title_without_channel_or_venue(overlay, answer):
+    from lyrica.artwork import Release
+
+    song = Snapshot(app="Chrome.UserData.Profile3", artist="Fred again . .",
+                    title="Fred again.. - Rooftop Live (Arun’s Roof, London)", ok=True)
+    overlay._identified = (Release("Fred again..", song.title)
+                           if answer == "catalogue" else Release())
+    overlay.lyrics = Lyrics(queried=(song.artist, song.title)) if answer == "cached" else None
+    title, artist = overlay._card_for(song, "YouTube")
+    assert title == "Rooftop Live"
+    assert artist.endswith(" · YouTube")
+
+
 def test_a_worker_that_answers_after_its_track_was_abandoned_is_ignored(panel):
     # Background threads publish generation-stamped answers. Once neither the
     # loading nor shown track owns that generation, the UI thread drops it.

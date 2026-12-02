@@ -74,12 +74,17 @@ def split_browser_title(title: str) -> tuple[str, str]:
     return "", title.strip()
 
 
+def _credit_key(name: str) -> str:
+    # The channel and its written credit can space the same periods differently.
+    return re.sub(r"\s*\.\s*", ".", name.casefold().replace("…", "..."))
+
+
 def _browser_credit(channel: str, title: str) -> tuple[str, str]:
     """Return the explicit credit and track when a video title corroborates the channel."""
     separators = list(_VIDEO_SEPARATOR.finditer(title))
     if not channel or not separators:
         return "", title
-    names = {r.name.casefold() for r in artist_readings(channel, channel_hint=True)}
+    names = {_credit_key(r.name) for r in artist_readings(channel, channel_hint=True)}
     # In an official upload the video may credit the performer's stage name
     # while the channel uses their full name ("Joost" / "joost klein").
     words = channel.casefold().split()
@@ -90,7 +95,7 @@ def _browser_credit(channel: str, title: str) -> tuple[str, str]:
     edges = ((title[:first.start()], title[first.end():]),
              (_OFFICIAL_TAG.sub("", title[last.end():]), title[:last.start()]))
     for credit, track in edges:
-        if track.strip() and any(r.name.casefold() in names
+        if track.strip() and any(_credit_key(r.name) in names
                                  for r in artist_readings(credit, channel_hint=True)):
             return credit.strip(), track.strip()
     return "", title

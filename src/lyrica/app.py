@@ -463,6 +463,22 @@ def _single_row_width(pieces: list, font: tuple) -> int:
     return width
 
 
+def _card_title(title: str) -> str:
+    """Hide parenthetical details and production credits on the card only."""
+    text = title
+    while "(" in text:
+        reduced = re.sub(r"\s*\([^()]*\)", "", text)
+        if reduced == text:
+            break
+        text = reduced
+    text = re.sub(r"\s*\[(?:prod\.?\s+|produced by\s+)[^\[\]]+\]|"
+                  r"\s+[·|–—-]\s+(?:prod\.?\s+|produced by\s+).+$",
+                  "", text, flags=re.IGNORECASE).strip()
+    if text != title:
+        text = re.sub(r"\s+[·|–—-]$", "", text).strip()
+    return (text or title).replace("(", "").replace(")", "")
+
+
 def _font_for_single_row(text: str, font: tuple, available: float) -> tuple:
     """Choose an unwrapped font before any canvas items are constructed."""
     # Split once, outside the loop. The pieces do not depend on the font, and a
@@ -2016,14 +2032,9 @@ class Overlay:
                 # Display the current reading of those same player fields.
                 found = ()
         artist, title = found or snap.norm_artist_title()
-        # Hide production credits on the card while retaining the player metadata for lookups.
-        title = re.sub(
-            r"\s*(?:\((?:prod\.?\s+|produced by\s+)[^()]+\)|"
-            r"\[(?:prod\.?\s+|produced by\s+)[^\[\]]+\]|"
-            r"\s[·|–—-]\s+(?:prod\.?\s+|produced by\s+).+$)",
-            "", title, flags=re.IGNORECASE).strip() or title
-        title = re.sub(r"\s+\(([^()]+)\)$", r" · \1", title)
-        title = title.replace("(", "").replace(")", "")
+        title = _card_title(title)
+        if found and snap.is_browser and title == _card_title(clean_title(snap.title)):
+            title = _card_title(snap.norm_artist_title()[1])
         artist = artist.replace("(", "").replace(")", "")
         if self.offset:
             title += f"   [{self.offset:+.2f}s]"
