@@ -49,6 +49,81 @@
     return /(?::\/\/|\bwww\.|\b[\w.-]+\.[a-z]{2,}\/|^(?:blob|data|about):)/i.test(trimmed) ? "" : trimmed.slice(0, 256);
   }
 
+  function urlOf(value) {
+    if (!value) return null;
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" && !url.port ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function videoId(url) {
+    if (!url || !["www.youtube.com", "youtube.com", "music.youtube.com"].includes(url.hostname)) return "";
+    const id = url.pathname === "/watch" ? url.searchParams.get("v") :
+      url.pathname.match(/^\/(?:shorts|live)\/([\w-]+)\/?$/)?.[1];
+    return /^[\w-]{11}$/.test(id || "") ? id : "";
+  }
+
+  function playingId(media, metadata) {
+    const page = urlOf(location.href);
+    if (!page) return "";
+    const video = videoId(page);
+    if (video) {
+      const player = media.closest(".html5-video-player");
+      if (!player || player.matches(".ad-showing, .ad-interrupting")) return "";
+      // Navigation can change the address before the old video has stopped.
+      const evidence = [];
+      const playerLink = videoId(urlOf(player.querySelector("a.ytp-title-link")?.href));
+      if (playerLink) evidence.push(playerLink);
+      for (const image of metadata?.artwork || []) {
+        const url = urlOf(image.src);
+        if (url && /^(?:i\d*\.ytimg\.com|img\.youtube\.com)$/.test(url.hostname)) {
+          const id = url.pathname.match(/^\/(?:vi|vi_webp)\/([\w-]{11})\//)?.[1];
+          if (id) evidence.push(id);
+        }
+      }
+      return evidence.length && evidence.every(id => id === video) ? video : "";
+    }
+    if (page.hostname === "open.spotify.com" && metadata?.title) {
+      // This widget follows the current track, even while browsing a playlist or another album.
+      const link = document.querySelector('[data-testid="now-playing-widget"] a[data-testid="context-item-link"]');
+      if (link?.textContent.trim() !== metadata.title.trim()) return "";
+      const url = urlOf(link.href);
+      return url?.hostname === page.hostname ?
+        url.pathname.match(/^\/(?:intl-[a-z-]+\/)?track\/([a-zA-Z0-9]{22})\/?$/)?.[1] || "" : "";
+    }
+    if (["soundcloud.com", "www.soundcloud.com"].includes(page.hostname)) {
+      const url = urlOf(media.currentSrc);
+      if (url && ["api.soundcloud.com", "api-v2.soundcloud.com"].includes(url.hostname)) {
+        const id = url.pathname.match(/^\/tracks\/([1-9]\d{0,19})\/stream\/?$/)?.[1];
+        if (id) return id;
+      }
+      // The player can keep the previous track going as the user browses.
+      // The public page supplies a numeric app link; bind it to the active
+      // player's permalink and title before treating it as the playing track.
+      const link = document.querySelector("a.playbackSoundBadge__titleLink");
+      const name = (link?.querySelector('[aria-hidden="true"]') || link)?.textContent.trim();
+      const current = urlOf(link?.href);
+      const canonical = urlOf(document.querySelector('link[rel="canonical"]')?.href);
+      if (!metadata?.title || name !== metadata.title.trim() || !current || !canonical ||
+          current.origin !== page.origin || canonical.origin !== page.origin ||
+          current.pathname !== page.pathname || canonical.pathname !== page.pathname) return "";
+      return document.querySelector('meta[property="al:ios:url"]')?.content
+        .match(/^soundcloud:\/\/sounds:([1-9]\d{0,19})$/)?.[1] || "";
+    }
+    if (["instagram.com", "www.instagram.com"].includes(page.hostname)) {
+      const id = page.pathname.match(/^\/reel\/([\w-]{5,32})\/?$/)?.[1];
+      const article = id && media.closest("article");
+      if (article) {
+        const timeLink = urlOf(article.querySelector("a[href] time")?.closest("a")?.href);
+        if (timeLink?.origin === page.origin && timeLink.pathname === page.pathname) return id;
+      }
+    }
+    return "";
+  }
+
   function measure() {
     monitorPlayback = true;
     const playing = Array.from(document.querySelectorAll("audio, video")).filter(isPlaying);
@@ -58,9 +133,19 @@
     const media = playing[0];
     const title = text(session?.metadata?.title) || text(document.title);
     if (!title) return null;
+    // A track reference is confirmed only after two reads of the same advancing
+    // element, page and stream. Replacing the stream or seeking resets its sample.
+    const sample = samples.get(media);
+    const id = playingId(media, session?.metadata);
+    if (sample.id !== id) {
+      sample.id = id;
+      sample.idPosition = media.currentTime;
+    }
     return {
       title,
       artist: text(session?.metadata?.artist),
+      page: location.href,
+      external_id: media.currentTime > sample.idPosition + 0.01 ? id : "",
       position: media.currentTime,
       duration: media.duration > 0 && media.duration <= Number.MAX_SAFE_INTEGER ? media.duration : null
     };

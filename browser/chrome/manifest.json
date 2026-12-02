@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Lyrica",
   "description": "Identifica el sitio que reproduce la pista de Chrome en Lyrica para Windows.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "minimum_chrome_version": "102",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAh+fiUjD6BsNcu4KpjWw6ygDHEgiaPQa0VOG6gieYBXhd6y2yeanLHoRogJ1t9jPJInwOqQVF2psK0kJ17XLlRRJFB/SZq8gd9UeD2B2a589VgNxTbmf5iOs4GIorUsKpOnRtOfJWVcYCEGa+qKVjFXS2O5uzIWcpmRFC+kT1j4B74CvHKgu3RPIELrtf1UybeAdykr/bXz+8N+Woki+PKWx3CnQ8yOY+4L/ObwoC7/T8o9kOJRcJYUC1MTecP5r47qd9nB0NT6on+ZU9lg4j+EsPFgijMdQgAU9n4slZ8IteF9xaPNJn+01uAREveb1cftwByeWLrPGGwtcwEaK6aQIDAQAB",
   "permissions": ["storage"],

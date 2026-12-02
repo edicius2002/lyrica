@@ -18,7 +18,14 @@ from lyrica.sessions.base import Snapshot, split_browser_title
 _HOST = "127.0.0.1"
 _PORT = 43829
 _ORIGIN = "chrome-extension://phhhhehmkpmlioankefdhckklhllikim"
-_SITES = {"Instagram", "YouTube", "YouTube Music", "Spotify Web", "SoundCloud"}
+_SOURCES = {"Instagram": "instagram", "YouTube": "youtube", "YouTube Music": "youtube_music",
+            "Spotify Web": "spotify", "SoundCloud": "soundcloud"}
+_LABELS = {source: site for site, source in _SOURCES.items()}
+_ID_PATTERNS = {
+    "instagram": r"[A-Za-z0-9_-]{5,32}", "youtube": r"[A-Za-z0-9_-]{11}",
+    "youtube_music": r"[A-Za-z0-9_-]{11}", "spotify": r"[A-Za-z0-9]{22}",
+    "soundcloud": r"[1-9][0-9]{0,19}",
+}
 _TTL = 8.0
 _MAX_BODY = 65536
 _MAX_CLIENTS = 8
@@ -54,25 +61,40 @@ def _seconds(value: object) -> float | None:
 
 
 @dataclass(frozen=True)
+class BrowserIdentity:
+    source: str
+    external_id: str = ""
+
+    @property
+    def label(self) -> str:
+        return _LABELS[self.source]
+
+
+@dataclass(frozen=True)
 class _Tab:
-    site: str
+    identity: BrowserIdentity
     credits: tuple[tuple[str, str], ...]
     duration: float | None
     position: float | None
 
     @classmethod
-    def parse(cls, item: dict):
-        if not isinstance(item, dict) or item.keys() != {
-            "site", "title", "artist", "duration", "position"
-        }:
+    def parse(cls, item: dict, version: int):
+        required = {"site", "title", "artist", "duration", "position"}
+        if (not isinstance(item, dict) or not required <= item.keys()
+                or (item.keys() - required) - ({"external_id"} if version == 2 else set())):
             raise ValueError("invalid tab")
         site = item["site"]
-        if not isinstance(site, str) or site not in _SITES:
+        if not isinstance(site, str) or site not in _SOURCES:
             raise ValueError("invalid site")
+        source = _SOURCES[site]
+        external_id = item.get("external_id", "")
+        if (not isinstance(external_id, str)
+                or (external_id and not re.fullmatch(_ID_PATTERNS[source], external_id))):
+            raise ValueError("invalid source ID")
         for field in (item["title"], item["artist"]):
             if not isinstance(field, str) or len(field) > 256 or "://" in field:
                 raise ValueError("invalid metadata")
-        return cls(site, _credits(item["title"], item["artist"]),
+        return cls(BrowserIdentity(source, external_id), _credits(item["title"], item["artist"]),
                    _seconds(item["duration"]) or None, _seconds(item["position"]))
 
 
@@ -86,8 +108,14 @@ class _Report:
 
 def _report(body: bytes, at: float) -> tuple[str, _Report]:
     obj = json.loads(body.decode("utf-8"))
-    if not isinstance(obj, dict) or obj.keys() != {"client", "sequence", "uncertain", "tabs"}:
+    if not isinstance(obj, dict):
         raise ValueError("invalid observation")
+    version = obj.get("version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("unknown report version")
+    fields = {"client", "sequence", "uncertain", "tabs"}
+    if obj.keys() != (fields | {"version"} if version == 2 else fields):
+        raise ValueError("invalid observation fields")
     client, seq, uncertain, tabs = (obj[k] for k in ("client", "sequence", "uncertain", "tabs"))
     if not isinstance(client, str) or str(UUID(client)) != client:
         raise ValueError("invalid client")
@@ -95,7 +123,7 @@ def _report(body: bytes, at: float) -> tuple[str, _Report]:
         raise ValueError("invalid sequence or uncertainty")
     if not isinstance(tabs, list) or len(tabs) > 16:
         raise ValueError("invalid tab count")
-    return client, _Report(seq, at, uncertain, tuple(_Tab.parse(t) for t in tabs))
+    return client, _Report(seq, at, uncertain, tuple(_Tab.parse(t, version) for t in tabs))
 
 
 def _smtc_position(snap: Snapshot) -> float | None:
@@ -130,7 +158,7 @@ def _match(tab, elapsed, credits, duration, position) -> bool | None:
             if title != observed_title:
                 continue
             if artist and observed_artist:
-                if artist == observed_artist and title != tab.site.casefold():
+                if artist == observed_artist and title != tab.identity.label.casefold():
                     return True
                 if artist == observed_artist:
                     weak = True
@@ -172,28 +200,38 @@ class _Observations:
             if expired:
                 self.latest = self.latest | expired
 
-    def label_for(self, snap: Snapshot) -> str:
+    def identity_for(self, snap: Snapshot) -> BrowserIdentity | None:
         if not snap.ok or not snap.playing or snap.session_ambiguous or not is_chrome_app(snap.app):
-            return ""
+            return None
         now = monotonic()
         if now < self.overflow_until:
-            return ""
+            return None
         credits = _credits(snap.title, snap.artist)
         position = _smtc_position(snap)
-        label = ""
+        found = None
         for report in self.latest.values():
             age = now - report.at
             if age >= _TTL:
                 continue
             if report.uncertain:
-                return ""
+                return None
             for tab in report.tabs:
                 match = _match(tab, age, credits, snap.duration, position)
-                if match is None or (match and label):
-                    return ""
+                if match is None or (match and found is not None):
+                    return None
                 if match:
-                    label = tab.site
-        return label
+                    found = tab.identity
+                    # Credits alone can identify a site, but two videos of one
+                    # song may have the same credits. Wait for the current
+                    # Windows timeline before binding a persistent offset.
+                    if (found.external_id and (position is None or tab.position is None
+                                               or not tab.duration or not snap.duration)):
+                        found = BrowserIdentity(found.source)
+        return found
+
+    def label_for(self, snap: Snapshot) -> str:
+        identity = self.identity_for(snap)
+        return identity.label if identity else ""
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -322,3 +360,8 @@ class BrowserSource:
     def label_for(self, snap: Snapshot) -> str:
         server = self._server
         return server.observations.label_for(snap) if server is not None else ""
+
+    def identity_for(self, snap: Snapshot) -> BrowserIdentity | None:
+        """A current, unambiguous playback origin. Older companions provide only the site."""
+        server = self._server
+        return server.observations.identity_for(snap) if server is not None else None
