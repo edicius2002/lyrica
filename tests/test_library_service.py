@@ -1,0 +1,238 @@
+import json
+import secrets
+import threading
+import time
+from http.client import HTTPConnection
+
+import pytest
+
+from lyrica import artwork, providers, sponsorblock
+from lyrica.library.server import Library, make_server
+from lyrica.library.store import Store
+from lyrica.lyrics import Lyrics, Precision
+from lyrica.providers.base import ProviderOutcome
+
+
+def observation(source="youtube", external="abcdefghijk", **change):
+    return dict(source=source, external_id=external, app="Chrome", title="Song",
+                artist="Artist", album="Album", duration=185) | change
+
+
+def ready(lib, request):
+    status, data = lib.resolve(request)
+    deadline = time.monotonic() + 8
+    while status == 202 and time.monotonic() < deadline:
+        time.sleep(0.01)
+        status, data = lib.poll(data["job_id"])
+    assert status == 200
+    return data
+
+
+def hit():
+    return ProviderOutcome.hit(Lyrics(lines=[(1.0, "first")], synced=True, source="test"))
+
+
+@pytest.fixture
+def simulated(monkeypatch):
+    class Provider:
+        name = "test"
+        max_precision = Precision.LINE
+        carries_backing = False
+        calls = 0
+        outcome = None
+
+        def lookup(self, query):
+            self.calls += 1
+            return self.outcome
+
+    provider = Provider()
+    provider.outcome = hit()
+    monkeypatch.setattr(providers, "PROVIDERS", [provider])
+    monkeypatch.setattr(artwork, "best_cover_for_candidates", lambda *a: b"cover")
+    monkeypatch.setattr(artwork, "identify", lambda *a: artwork.Release("Artist", "Song", "Album"))
+    return provider
+
+
+def test_provider_results_survive_restart_and_track_offsets_stay_separate(tmp_path, simulated):
+    path = tmp_path / "library.db"
+    yt = observation()
+    spotify = observation("spotify", "A" * 22, app="Spotify.exe")
+    other = observation("youtube", "abcdefghijl")
+    first = Library(Store(path))
+    try:
+        song = ready(first, yt)
+        assert song["lyrics"]["lines"] == [[1, "first"]]
+        assert song["retry_at"] == 0 and song["cover"] == "Y292ZXI="
+        edit = dict(offset_ms=2000, expected_revision=0, operation_id="operation-1")
+        assert first.store.set_offset(song["track_id"], edit) == (
+            200, {"revision": 1, "offset_ms": 2000})
+    finally:
+        first.close()
+    second = Library(Store(path))
+    try:
+        tracks = [ready(second, request) for request in (spotify, other, yt)]
+        assert len({t["track_id"] for t in tracks}) == 3
+        assert [t["offset_ms"] for t in tracks] == [0, 0, 2000]
+        assert second.store.set_offset(song["track_id"], edit)[1]["revision"] == 1
+        status, conflict = second.store.set_offset(song["track_id"], edit | {"operation_id": "new"})
+        assert status == 409 and conflict == {"revision": 1, "offset_ms": 2000}
+        assert ready(second, observation("", ""))["track_id"] is None
+        assert simulated.calls == 1
+        with second.store.transaction() as db:
+            assert db.execute("SELECT count(*) FROM covers").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM provider_cache").fetchone()[0] == 1
+    finally:
+        second.close()
+
+
+def test_two_simultaneous_resolves_share_work_but_report_their_own_offset(tmp_path):
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def get(request, cache):
+        calls.append(request)
+        started.set()
+        release.wait(5)
+        return None, {}, None, 0
+
+    library = Library(Store(tmp_path / "lib.db"), fetch=get)
+    try:
+        a, b = observation(), observation("spotify", "A" * 22)
+        status, first = library.resolve(a)
+        assert status == 202 and started.wait(2)
+        status, second = library.resolve(b)
+        assert status == 202 and first["job_id"] != second["job_id"]
+        release.set()
+        ready(library, a)
+        assert library.poll(first["job_id"])[1]["track_id"] != library.poll(
+            second["job_id"])[1]["track_id"]
+        assert len(calls) == 1
+    finally:
+        release.set()
+        library.close()
+
+
+@pytest.mark.parametrize("outcome,days", [
+    (ProviderOutcome.no_match(), True),
+    (ProviderOutcome.unavailable(retry_after=90), False),
+])
+def test_negative_and_temporary_results_have_independent_due_dates(tmp_path, simulated,
+                                                                  outcome, days):
+    simulated.outcome = outcome
+    library = Library(Store(tmp_path / "library.db"))
+    try:
+        before = time.time()
+        answer = ready(library, observation())
+        assert answer["lyrics"] is None
+        delay = answer["retry_at"] - before
+        assert 604799 <= delay <= 604805 if days else 89 <= delay <= 95
+        assert ready(library, observation())["retry_at"] == answer["retry_at"]
+        with library.store.transaction() as db:
+            db.execute("UPDATE recordings SET retry_at=1")
+        assert ready(library, observation())["lyrics"] is None
+        assert simulated.calls == 1  # SQLite provider state also suppresses a redundant call.
+    finally:
+        library.close()
+
+
+def test_crash_and_late_worker_cannot_overwrite_reclaimed_job(tmp_path):
+    first = Store(tmp_path / "library.db")
+    ticket = first.register(observation())
+    _, job1 = first.poll(ticket)
+    with pytest.raises(RuntimeError), first.transaction() as db:
+        db.execute("DELETE FROM tickets")
+        raise RuntimeError("simulated interrupted transaction")
+    with first.transaction() as db:
+        db.execute("UPDATE recordings SET lease_until=0")
+    restarted = Store(first.path)
+    _, job2 = restarted.poll(ticket)
+    first.finish(*job1[:2], None, {}, b"obsolete", 0)
+    restarted.finish(*job2[:2], None, {}, b"fresh", 0)
+    answer, new_job = restarted.poll(ticket)
+    assert new_job is None and answer["cover"] == "ZnJlc2g="
+
+
+def test_cuts_belong_to_the_confirmed_video_even_with_a_shared_recording(tmp_path, simulated,
+                                                                         monkeypatch):
+    monkeypatch.setattr(sponsorblock, "cuts_for", lambda video: sponsorblock.Cuts(
+        ((0, 12),) if video.endswith("k") else ((0, 2),)))
+    library = Library(Store(tmp_path / "library.db"), video_cuts=True)
+    try:
+        assert ready(library, observation())["cuts"] == [(0, 12)]
+        assert ready(library, observation(external="abcdefghijl"))["cuts"] == [(0, 2)]
+        assert ready(library, observation("spotify", "A" * 22))["cuts"] == []
+        assert ready(library, observation(external=""))["cuts"] == []
+        assert simulated.calls == 1
+    finally:
+        library.close()
+
+
+def test_legacy_offsets_bind_once_only_to_compatible_spotify_tracks(tmp_path, simulated):
+    store = Store(tmp_path / "library.db")
+    with store.transaction() as db:
+        db.executemany("INSERT INTO legacy_offsets VALUES(?,?,?)", [
+            ("Chrome|Artist|Song", "", 500),
+            ("Spotify.exe|Artist|Song", "spotify", -250),
+        ])
+    service = Library(store)
+    try:
+        track = observation("spotify", "", app="Spotify.exe")
+        original = ready(service, track)
+        assert original["offset_ms"] == -250
+        assert ready(service, track | {"duration": 270})["offset_ms"] == 0
+        assert ready(service, observation())["offset_ms"] == 0
+        store.set_offset(original["track_id"], dict(
+            expected_revision=1, offset_ms=0, operation_id="reset"))
+        assert ready(service, track)["offset_ms"] == 0
+    finally:
+        service.close()
+
+
+def test_unnamed_instagram_reel_never_queries_for_a_song_called_instagram(tmp_path, simulated):
+    library = Library(Store(tmp_path / "library.db"))
+    try:
+        reel = observation("instagram", "abc", title="Instagram", artist="", album="")
+        data = ready(library, reel)
+        assert data["track_id"] and data["lyrics"] is None and simulated.calls == 0
+        assert data["cover"] is None and not data["release"]["title"]
+    finally:
+        library.close()
+
+
+def test_http_token_required_and_offset_zero_is_a_revision(tmp_path, simulated):
+    library = Library(Store(tmp_path / "library.db"))
+    token = secrets.token_urlsafe()
+    httpd = make_server(library, token, 0)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    def call(method, path, body=None, auth=token):
+        conn = HTTPConnection(*httpd.server_address, timeout=3)
+        try:
+            conn.request(method, path, json.dumps(body) if body is not None else None, {
+                "Authorization": f"Bearer {auth}", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    try:
+        assert call("POST", "/v1/resolve", {}, auth="wrong")[0] == 401
+        assert call("POST", "/v1/resolve", {"unknown": 1})[0] == 400
+        status, pending = call("POST", "/v1/resolve", observation())
+        assert status == 202
+        ready(library, observation())
+        status, result = call("GET", "/v1/jobs/" + pending["job_id"])
+        assert status == 200
+        path = "/v1/source-tracks/" + result["track_id"] + "/offset"
+        assert call("GET", path) == (200, {"revision": 0, "offset_ms": 0})
+        edit = dict(offset_ms=-250, expected_revision=0, operation_id="edit")
+        assert call("PUT", path, edit) == call("PUT", path, edit) == (
+            200, {"revision": 1, "offset_ms": -250})
+        assert call("PUT", path, dict(offset_ms=0, expected_revision=1, operation_id="reset")) == (
+            200, {"revision": 2, "offset_ms": 0})
+    finally:
+        httpd.shutdown()
+        thread.join()
+        httpd.server_close()
+        library.close()
