@@ -1,5 +1,6 @@
 """One song at a time: what is on screen is always one song's worth."""
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -40,6 +41,85 @@ def panel(overlay):
 def _line(panel):
     view = panel._views.get(panel.line_index)
     return view.text if view is not None else None
+
+
+def test_nudging_while_old_words_fade_only_edits_the_incoming_observation(panel, monkeypatch):
+    edits = []
+    library = SimpleNamespace(updates=lambda: (), edit=lambda *args: edits.append(args))
+    monkeypatch.setattr(panel, "_library", library)
+    monkeypatch.setattr(panel.root, "after", lambda *_: None)
+    panel.offset = 2.0
+    panel.reader.snapshot = Snapshot(app="Spotify.exe", artist="Singer", title="B",
+                                     playing=True, ok=True, library_pending=True,
+                                     observation_id="incoming")
+    panel._nudge(0.25)
+    panel._nudge(0.25)
+    panel._align()  # The old song's first line can't align the new song.
+    assert panel.offset == 2.0 and _line(panel) == "last of A"
+    assert [(r["title"], session, value) for r, session, value in edits] == [
+        ("B", "incoming", 250), ("B", "incoming", 500)]
+
+
+@pytest.mark.parametrize("has_lyrics", [True, False])
+@pytest.mark.parametrize("confirmed_after_fade", [False, True])
+def test_spotify_transition_uses_cached_lyrics_before_resizing(panel, tmp_path, monkeypatch,
+                                                              has_lyrics, confirmed_after_fade):
+    from lyrica import app as A
+    from lyrica.library.client import LibraryClient
+    from lyrica.library.contract import playback_request, source_track_key
+    from lyrica.providers.cache import _lyrics_payload
+
+    song = Snapshot(app="Spotify.exe", artist="Singer", title="B", album="Album",
+                    duration=180, position=2, updated_at=datetime.now(UTC), playing=True,
+                    ok=True, observation_id="incoming")
+    request = playback_request(song)
+    client = LibraryClient("http://127.0.0.1:43830", "test", tmp_path)
+    monkeypatch.setattr(panel, "_library", client)
+    now = time.monotonic()
+    monkeypatch.setattr(A, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(client, "watch", lambda *_: None)  # Exercise the offline SQLite copy.
+    monkeypatch.setattr(panel.root, "after", lambda *_: None)
+    # Album art is independent of the cached lyric decision.
+    monkeypatch.setattr(panel, "_start_artwork", lambda track, _: setattr(track, "searched", True))
+    # A previous backing vocal can already have expanded the lyric column.
+    panel._backing_min_height()
+    panel._backing_height = panel.height + 18
+    panel._resize_window(*panel._target_size())
+    full = panel.width, panel.height
+    try:
+        words = Lyrics(lines=[(0, "words from B")], synced=True)
+        client.store.remember(request, dict(track_id=source_track_key(request), revision=0,
+                              offset_ms=0, lyrics=_lyrics_payload(words) if has_lyrics else None,
+                              release={}, cover=None, cuts=[], retry_at=0), content=True)
+        panel.reader.snapshot = replace(song, library_pending=True)
+        panel._tick()
+        assert not panel._compact and panel._collapse is None
+        assert _line(panel) == "last of A"
+        assert panel._outgoing_fade_at is not None
+        fade = panel._outgoing_fade_at
+        if confirmed_after_fade:
+            now += A.OUTGOING_FADE_S + 0.01
+            panel._tick()
+            assert panel._lyrics_state == A.LYRICS_UNKNOWN
+            assert (panel.width, panel.height) == full and panel._collapse is None
+        panel.reader.snapshot = song
+        panel._tick()
+        client._writes.join()
+        panel._tick()
+        if not confirmed_after_fade:
+            assert panel._outgoing_fade_at == fade
+            assert (panel.width, panel.height) == full and panel._collapse is None
+            now += A.OUTGOING_FADE_S + 0.01
+            panel._tick()
+        assert panel._shown.snapshot.title == "B"
+        if has_lyrics:
+            assert not panel._compact and panel._collapse is None
+            assert (panel.width, panel.height) == full
+            assert _line(panel) == "words from B" and panel._lyrics_fade_at is not None
+        else:
+            assert panel._compact and panel._collapse is not None
+    finally:
+        client.close()
 
 
 @pytest.mark.parametrize(("site", "display"), [
@@ -174,6 +254,27 @@ def test_a_rapid_second_skip_cancels_the_first_transition_deadline(panel, monkey
     assert panel._loading.snapshot.track_key() == "k|C"
     assert panel._loading.deadline > time.monotonic()
     assert panel._loading.scene == A.SCENE_PREPARING
+
+
+def test_skipping_again_mid_fade_keeps_the_outgoing_rows_fading(panel, monkeypatch):
+    from lyrica import app as A
+
+    now = time.monotonic()
+    monkeypatch.setattr(A, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(panel.root, "after", lambda *_args: None)
+    monkeypatch.setattr(panel._workers, "submit", lambda *_: None)
+    monkeypatch.setattr(panel, "_start_cuts", lambda *_: None)
+    panel._begin_outgoing_fade()
+    fade = panel._outgoing_fade_at
+    now += A.OUTGOING_FADE_S / 2
+    snap = _snap("C", "c", "k|C")
+    panel.reader.snapshot = snap
+    panel._tick()
+    assert panel._outgoing_fade_at == fade and _line(panel) == "last of A"
+    now += A.OUTGOING_FADE_S
+    panel._tick()
+    assert not panel._views and panel._shown is not panel._loading
+    assert panel._collapse is None and not panel._compact
 
 
 def test_a_seek_does_not_outlive_the_song_it_was_made_on(panel):
@@ -601,6 +702,11 @@ def test_a_promoted_track_uses_its_own_clock_on_the_same_tick(panel, monkeypatch
     panel._fetching_key = "k|B"
     monkeypatch.setattr(panel.root, "after", lambda *_args: None)
 
+    panel._tick()
+
+    assert _line(panel) == "last of A"
+    assert panel._outgoing_fade_at is not None
+    panel._outgoing_fade_at = time.monotonic() - A.OUTGOING_FADE_S
     panel._tick()
 
     assert panel._shown is incoming

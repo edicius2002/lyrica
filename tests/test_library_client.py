@@ -24,6 +24,36 @@ def ready(req, offset=0, revision=0):
                 release=dict(artist="Singer", title="Song", album="Album"))
 
 
+def test_unresolved_edition_has_unknown_lyrics_on_first_lookup_and_cached_replay(
+        tmp_path, monkeypatch):
+    req = native()
+    answer = dict(ready(req), identity_ambiguous=True, track_id=None)
+    monkeypatch.setattr(LibraryClient, "_api", lambda *args: (200, answer))
+    client = LibraryClient("http://127.0.0.1", "test", tmp_path)
+    try:
+        reply = wait_for_content(client, req, 1, lambda u: u.content and u.content.release.album)
+        assert reply.pending
+        client.select(2, req)
+        client._writes.join()
+        assert next(client.updates()).pending
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(("retry_at", "pending"), [(0, False), (1, True)])
+def test_offline_selection_distinguishes_a_cached_negative_from_one_due_for_refresh(
+        tmp_path, retry_at, pending):
+    client = LibraryClient("http://127.0.0.1", "test", tmp_path)
+    try:
+        req = song()
+        client.store.remember(req, dict(ready(req), retry_at=retry_at), content=True)
+        client.select(1, req)
+        client._writes.join()
+        assert next(client.updates()).pending is pending
+    finally:
+        client.close()
+
+
 def test_default_local_mode_requires_no_library_url_or_token(monkeypatch):
     monkeypatch.delenv("LYRICA_LIBRARY_TOKEN", raising=False)
     monkeypatch.delenv("LYRICA_LIBRARY_URL", raising=False)

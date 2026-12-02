@@ -154,6 +154,7 @@ def overlay(_overlay_once):
     bloom._fonts.clear()
     o._clear_views()
     o._compact = False
+    o._backing_height = 0
     o._collapse = None
     o._resize_window(*o._target_size())
     o.line_index = -1
