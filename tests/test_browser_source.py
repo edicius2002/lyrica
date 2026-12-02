@@ -21,9 +21,11 @@ def snap(**changes):
                             ok=True, playing=True), **changes)
 
 
-def payload(*tabs, sequence=1, uncertain=False, client=None):
-    return json.dumps(dict(client=client or str(uuid4()), sequence=sequence,
-                           tabs=tabs, uncertain=uncertain)).encode()
+def payload(*tabs, sequence=1, uncertain=False, client=None, version=1):
+    obj = dict(client=client or str(uuid4()), sequence=sequence, tabs=tabs, uncertain=uncertain)
+    if version != 1:
+        obj["version"] = version
+    return json.dumps(obj).encode()
 
 
 @pytest.fixture
@@ -69,6 +71,14 @@ def test_strong_match_can_survive_missing_clocks(observations):
     reports, publish, _now = observations
     publish(tab(duration=None, position=None))
     assert reports.label_for(snap(app="Chrome", duration=0, updated_at=None)) == "YouTube Music"
+
+
+def test_native_id_waits_for_the_incoming_windows_timeline(observations):
+    reports, publish, _ = observations
+    publish(tab() | {"external_id": "aaaaaaaaaaa"}, version=2)
+    assert reports.identity_for(snap(updated_at=None)) == bs.BrowserIdentity("youtube_music")
+    assert reports.identity_for(snap(duration=0)) == bs.BrowserIdentity("youtube_music")
+    assert reports.identity_for(snap()).external_id == "aaaaaaaaaaa"
 
 
 @pytest.mark.parametrize("app", [
@@ -166,9 +176,56 @@ def test_http_accepts_only_the_companion_on_literal_loopback(receiver):
     assert request(receiver, method="OPTIONS", **headers) == (204, bs._ORIGIN)
     assert request(receiver, body=body, **headers) == (204, bs._ORIGIN)
     assert receiver.label_for(snap()) == "YouTube Music"
+    assert receiver.identity_for(snap()) == bs.BrowserIdentity("youtube_music")
     receiver.stop()
     assert receiver.label_for(snap()) == ""
+    assert receiver.identity_for(snap()) is None
     receiver.stop()
+
+
+@pytest.mark.parametrize(("site", "source", "external_id"), [
+    ("YouTube", "youtube", "aaaaaaaaaaa"), ("YouTube Music", "youtube_music", "aaaaaaaaaaa"),
+    ("Spotify Web", "spotify", "a" * 22), ("SoundCloud", "soundcloud", "1234"),
+    ("Instagram", "instagram", "Dd1gQBsCWE8"),
+])
+def test_versioned_identity_expires_and_is_bound_to_the_selected_track(
+        observations, site, source, external_id):
+    reports, publish, now = observations
+    selected = snap()
+    publish(tab(site=site) | {"external_id": external_id}, version=2)
+    assert reports.identity_for(selected) == bs.BrowserIdentity(source, external_id)
+    assert reports.label_for(selected) == site
+    assert reports.identity_for(replace(selected, title="Different track")) is None
+    publish(tab(site=site), version=2, sequence=2)
+    assert reports.identity_for(selected) == bs.BrowserIdentity(source)
+    now[0] += bs._TTL
+    assert reports.identity_for(selected) is None
+
+
+def test_videos_with_matching_song_credits_need_one_matching_clock(observations):
+    reports, publish, _ = observations
+    one = tab(site="YouTube") | {"external_id": "aaaaaaaaaaa"}
+    two = one | {"external_id": "bbbbbbbbbbb"}
+    publish(one, two, version=2)
+    assert reports.identity_for(snap()) is None
+    publish(one, two | {"position": 90}, version=2, sequence=2)
+    assert reports.identity_for(snap(position=90)).external_id == "bbbbbbbbbbb"
+
+
+@pytest.mark.parametrize(("site", "external_id"), [
+    ("YouTube", "short"), ("Spotify Web", "https://open.spotify.com/track/private"),
+    ("SoundCloud", "slug/track"), ("Instagram", "../../abc"), ("YouTube", 12345),
+])
+def test_versioned_reports_reject_invalid_source_ids(site, external_id):
+    with pytest.raises(ValueError):
+        bs._report(payload(tab(site=site) | {"external_id": external_id}, version=2), 0)
+
+
+def test_old_reports_cannot_claim_external_ids():
+    with pytest.raises(ValueError):
+        bs._report(payload(tab() | {"external_id": "aaaaaaaaaaa"}), 0)
+    with pytest.raises(ValueError):
+        bs._report(payload(tab(), version=3), 0)
 
 
 @pytest.mark.parametrize("fields", [

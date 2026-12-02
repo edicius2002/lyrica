@@ -1,0 +1,230 @@
+"""Loopback service for a Raspberry Pi, reached through an SSH local forward."""
+
+import argparse
+import hmac
+import json
+import logging
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from lyrica import artwork, providers, sponsorblock
+from lyrica.library.contract import normalize_request
+from lyrica.library.store import LEASE_SECONDS, MAX_LOOKUPS, BusyError, ProviderCache, Store
+from lyrica.providers.base import OutcomeKind
+from lyrica.providers.cache import CONFIRMED_MISS_TTL_S, RETRY_BACKOFF_INITIAL_S, _lyrics_payload
+from lyrica.sessions.base import Snapshot
+
+logger = logging.getLogger(__name__)
+MAX_BODY = 32 * 1024
+OFFSET_PATH = re.compile(r"/v1/source-tracks/([a-zA-Z0-9_-]{1,160})/offset")
+JOB_PATH = re.compile(r"/v1/jobs/([0-9a-f]{64})")
+
+
+def _next_lyrics_retry(entries, now):
+    """Earliest time any provider can usefully improve a visited candidate."""
+    deadlines = []
+    for entry in entries:
+        for provider in providers.PROVIDERS:
+            if (providers._nothing_left_to_beat(entry.lyrics, [provider])
+                    and not providers._may_add_backing(entry.lyrics, [provider])):
+                continue
+            state = entry.states.get(provider.name)
+            if state is None:
+                deadlines.append(now + RETRY_BACKOFF_INITIAL_S)
+            elif state.kind is OutcomeKind.NO_MATCH:
+                deadlines.append(state.checked_at + CONFIRMED_MISS_TTL_S)
+            elif state.kind is not OutcomeKind.HIT:
+                deadlines.append(state.retry_at)
+    # An immediately retryable timeout is retried on a later play, not every poll.
+    return max(now + 1, min(deadlines)) if deadlines else 0
+
+
+def lookup(request, cache):
+    snap = Snapshot(**{k: request[k] for k in ("app", "artist", "title", "duration", "album")})
+    candidates = snap.search_candidates()
+    if (snap.title.casefold() == "instagram" and not snap.artist and not snap.album
+            and (request["source"] == "instagram" or snap.is_browser)):
+        candidates = []
+    if not candidates:
+        return None, asdict(artwork.Release()), None, 0
+    lyrics = providers.fetch_for_candidates(candidates, snap.duration, snap.album, cache=cache)
+    retry_at = _next_lyrics_retry(cache.entries.values(), time.time())
+    release = artwork.identify(candidates, snap.album)
+    cover = artwork.best_cover_for_candidates(candidates, snap.album)
+    if candidates and not cover:
+        check_cover = time.time() + artwork.MISS_TTL_S
+        retry_at = min(retry_at, check_cover) if retry_at else check_cover
+    return _lyrics_payload(lyrics) if lyrics else None, asdict(release), cover, retry_at
+
+
+class Library:
+    def __init__(self, store, *, fetch=lookup, video_cuts=False):
+        self.store = store
+        self.fetch = fetch
+        self.video_cuts = video_cuts
+        self.pool = ThreadPoolExecutor(max_workers=MAX_LOOKUPS, thread_name_prefix="library")
+
+    def close(self):
+        self.pool.shutdown(wait=True)
+
+    def resolve(self, request):
+        ticket = self.store.register(normalize_request(request))
+        return self.poll(ticket, refresh=True)
+
+    def poll(self, ticket, *, refresh=False):
+        response, job = self.store.poll(ticket, refresh=refresh)
+        if job:
+            logger.info("lookup started for recording %s", job[0])
+            self.pool.submit(self._run, *job)
+        elif refresh:
+            logger.info("library %s for ticket %s",
+                        "cache hit" if response["status"] == "ready" else "coalesced lookup",
+                        ticket)
+        if response["status"] == "pending":
+            return 202, response
+        response["cuts"] = []
+        if self.video_cuts:
+            video = self.store.video_for_ticket(ticket)
+            if video:
+                cuts = sponsorblock.cuts_for(video)
+                response["cuts"] = list(cuts.spans) if cuts else []
+                expiry = time.time() + sponsorblock.TTL_S
+                response["retry_at"] = min(response["retry_at"] or expiry, expiry)
+        return 200, response
+
+    def _run(self, recording, owner, request):
+        done = threading.Event()
+
+        def heartbeat():
+            while not done.wait(LEASE_SECONDS / 3):
+                try:
+                    renewed = self.store.renew(recording, owner)
+                except BusyError:
+                    continue
+                if not renewed:
+                    return
+
+        worker = threading.Thread(target=heartbeat, daemon=True)
+        worker.start()
+        try:
+            cache = ProviderCache(self.store, recording, owner)
+            answer = self.fetch(request, cache)
+        except Exception:
+            logger.exception("lookup failed for recording %s", recording)
+            answer = None, asdict(artwork.Release()), None, time.time() + RETRY_BACKOFF_INITIAL_S
+        try:
+            deadline = time.monotonic() + LEASE_SECONDS
+            while True:
+                try:
+                    self.store.finish(recording, owner, *answer)
+                    break
+                except BusyError:
+                    if time.monotonic() >= deadline:
+                        logger.warning("database busy saving recording %s; lease will expire",
+                                       recording)
+                        break
+                    time.sleep(0.25)
+        finally:
+            done.set()
+            worker.join()
+
+
+def make_server(library, token, port=43830):
+    if not token or not token.isascii() or any(c.isspace() for c in token):
+        raise ValueError("a nonempty ASCII library token without whitespace is required")
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
+        def log_message(self, *_):
+            pass
+
+        def respond(self, status, value):
+            payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            if status == 503:
+                self.send_header("Retry-After", "2")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def body(self):
+            sizes = self.headers.get_all("Content-Length", [])
+            if len(sizes) != 1 or not sizes[0].isascii() or not sizes[0].isdecimal():
+                raise ValueError("expected content length")
+            if len(sizes[0]) > 5 or not 0 < int(sizes[0]) <= MAX_BODY:
+                raise ValueError("invalid body length")
+            if (self.headers.get_content_type() != "application/json"
+                    or "Transfer-Encoding" in self.headers or "Content-Encoding" in self.headers):
+                raise ValueError("expected an unencoded JSON request")
+            value = json.loads(self.rfile.read(int(sizes[0])).decode("utf-8"))
+            if not isinstance(value, dict):
+                raise ValueError("expected a JSON object")
+            return value
+
+        def route(self):
+            auth = self.headers.get("Authorization", "")
+            if not auth.isascii() or not hmac.compare_digest(auth, "Bearer " + token):
+                return 401, {"error": "authentication required"}
+            if self.command == "POST" and self.path == "/v1/resolve":
+                return library.resolve(self.body())
+            job = JOB_PATH.fullmatch(self.path)
+            if self.command == "GET" and job:
+                return library.poll(job[1])
+            track = OFFSET_PATH.fullmatch(self.path)
+            if track:
+                if self.command == "PUT":
+                    return library.store.set_offset(track[1], self.body())
+                if self.command == "GET":
+                    return 200, library.store.get_offset(track[1])
+            return 404, {"error": "unknown route"}
+
+        def dispatch(self):
+            try:
+                code, answer = self.route()
+            except (ValueError, TypeError, RecursionError):
+                code, answer = 400, {"error": "invalid request"}
+            except KeyError:
+                code, answer = 404, {"error": "not found"}
+            except BusyError:
+                code, answer = 503, {"error": "library busy"}
+            except Exception:
+                logger.exception("library request failed")
+                code, answer = 500, {"error": "library error"}
+            self.respond(code, answer)
+
+        do_GET = do_POST = do_PUT = dispatch
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=43830)
+    args = parser.parse_args()
+    token = os.environ.get("LYRICA_LIBRARY_TOKEN", "")
+    if not token:
+        parser.error("set LYRICA_LIBRARY_TOKEN")
+    logging.basicConfig(level=logging.INFO)
+    library = Library(Store(args.db), video_cuts=(
+        os.environ.get("LYRICA_LIBRARY_VIDEO_CUTS") == "1" or bool(os.getenv("LYRICA_YOUTUBE_KEY"))
+    ))
+    try:
+        with make_server(library, token, args.port) as server:
+            logger.info("library listening on 127.0.0.1:%s", server.server_port)
+            server.serve_forever()
+    finally:
+        library.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -28,11 +28,12 @@ function pageFixture() {
   let wakes = 0;
   let now = 0;
   const events = new Map();
-  class Media {}
+  class Media { closest() { return null; } }
   const media = Object.assign(new Media(), { volume: 1, readyState: 4, duration: 30, currentTime: 0, playbackRate: 1 });
   const document = {
     title: "Title",
     elements: [media],
+    querySelector() { return null; },
     querySelectorAll() { return this.elements; },
     addEventListener(event, callback) { events.set(event, callback); }
   };
@@ -42,11 +43,12 @@ function pageFixture() {
     onMessage: { addListener(callback) { listener = callback; } },
     async sendMessage() { wakes++; return true; }
   };
+  const navigator = { mediaSession: {} };
   vm.runInNewContext(source("playback.js"), {
-    chrome: { runtime }, performance: { now: () => now }, navigator: {}, document, location, HTMLMediaElement: Media
+    chrome: { runtime }, performance: { now: () => now }, navigator, document, location, HTMLMediaElement: Media, URL
   });
   return {
-    media, document, location,
+    media, document, location, session: navigator.mediaSession,
     get wakes() { return wakes; },
     advance(ms, position) { now += ms; media.currentTime = position; },
     fire(event) { events.get(event)({ target: media }); },
@@ -82,6 +84,90 @@ test("playback needs one advancing element and resets on SPA navigation, seek, p
   p.media.muted = false;
   p.document.title = p.location.href;
   assert.equal(p.read(), null);
+});
+
+test("a changed YouTube URL cannot attach the next video ID to playback of the old stream", () => {
+  const first = "aaaaaaaaaaa", second = "bbbbbbbbbbb";
+  const p = pageFixture();
+  const watch = id => "https://www.youtube.com/watch?v=" + id;
+  p.location.href = watch(first);
+  let link = watch(first);
+  let ad = false;
+  p.media.closest = () => ({ matches: () => ad, querySelector: () => ({ href: link }) });
+  const artwork = id => [{ src: "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg" }];
+  p.session.metadata = { title: "Same title", artwork: artwork(first) };
+  p.read();
+  p.advance(250, 0.25); assert.equal(p.read().external_id, "");
+  assert.equal(p.read().external_id, "");
+  p.advance(250, 0.50); assert.equal(p.read().external_id, first);
+  p.location.href = watch(second);
+  assert.equal(p.read(), null);
+  p.advance(250, 0.75); assert.equal(p.read().external_id, "");
+  link = watch(second);
+  p.advance(250, 1); assert.equal(p.read().external_id, "");
+  p.session.metadata.artwork = artwork(second);
+  p.advance(250, 1.25); assert.equal(p.read().external_id, "");
+  p.advance(250, 1.50); assert.equal(p.read().external_id, second);
+  ad = true;
+  p.advance(250, 1.75); assert.equal(p.read().external_id, "");
+});
+
+test("Spotify confirms the current track widget even on a playlist, never the browsed path alone", () => {
+  const p = pageFixture();
+  const id = "a".repeat(22);
+  const link = { href: "https://open.spotify.com/track/" + id, textContent: "Old song" };
+  p.session.metadata = { title: "Song" };
+  p.location.href = "https://open.spotify.com/playlist/" + "b".repeat(22);
+  p.document.querySelector = selector => selector.includes("now-playing-widget") ? link : null;
+  p.read();
+  p.advance(250, 0.25); assert.equal(p.read().external_id, "");
+  link.textContent = "Song";
+  p.advance(250, 0.50); assert.equal(p.read().external_id, "");
+  p.advance(250, 0.75); assert.equal(p.read().external_id, id);
+  p.document.querySelector = () => null;
+  p.location.href = link.href;
+  assert.equal(p.read(), null);
+  p.advance(250, 1); assert.equal(p.read().external_id, "");
+  p.advance(250, 1.25); assert.equal(p.read().external_id, "");
+});
+
+test("SoundCloud only accepts a track ID bound directly to the measured stream", () => {
+  const p = pageFixture();
+  p.location.href = "https://soundcloud.com/artist/browsed-track";
+  p.media.currentSrc = "https://api.soundcloud.com/tracks/1234/stream?secret=redacted";
+  p.read(); p.advance(250, 0.25); p.read();
+  p.advance(250, 0.5); assert.equal(p.read().external_id, "1234");
+  p.media.currentSrc = "https://example.test/tracks/1234/stream";
+  assert.equal(p.read(), null);
+  p.advance(250, 0.75); assert.equal(p.read().external_id, "");
+});
+
+test("SoundCloud's numeric app link must describe the same track as the active player", () => {
+  const p = pageFixture();
+  p.location.href = "https://soundcloud.com/forss/flickermood";
+  const link = { href: p.location.href, querySelector: () => ({ textContent: "Flickermood" }) };
+  p.session.metadata = { title: "Flickermood" };
+  p.document.querySelector = selector => ({
+    "a.playbackSoundBadge__titleLink": link, 'link[rel="canonical"]': p.location,
+    'meta[property="al:ios:url"]': { content: "soundcloud://sounds:293" }
+  })[selector];
+  p.read(); p.advance(250, 0.25); p.read();
+  p.advance(250, 0.5); assert.equal(p.read().external_id, "293");
+  p.location.href = "https://soundcloud.com/forss/another-track";
+  assert.equal(p.read(), null);
+  p.advance(250, 0.75); p.read();
+  p.advance(250, 1); assert.equal(p.read().external_id, "");
+});
+
+test("an Instagram reel ID must also belong to the article containing the video", () => {
+  const p = pageFixture();
+  p.location.href = "https://www.instagram.com/reel/Dd1gQBsCWE8/";
+  const link = { href: p.location.href };
+  p.media.closest = () => ({ querySelector: () => ({ closest: () => link }) });
+  p.read(); p.advance(250, 0.25); p.read();
+  p.advance(250, 0.5); assert.equal(p.read().external_id, "Dd1gQBsCWE8");
+  link.href = "https://www.instagram.com/reel/somethingelse/";
+  p.advance(250, 0.75); assert.equal(p.read().external_id, "");
 });
 
 test("speed changes invalidate the reading until the clock advances again at normal speed", () => {
@@ -122,8 +208,10 @@ test("audible competitors, including muted tabs retained by Windows, prevent att
   const known = { id: 1, audible: true, status: "complete", url: "https://music.youtube.com/watch?v=private" };
   const unknown = { id: 2, audible: true };
   let audible = [known, unknown];
+  let reading = {};
   let sender;
   const posted = [];
+  let status = 204;
   const event = { addListener() {} };
   const tabs = {
     onUpdated: event, onRemoved: event, onReplaced: event,
@@ -132,7 +220,7 @@ test("audible competitors, including muted tabs retained by Windows, prevent att
       assert.equal(id, known.id);
       assert.equal(options.frameId, 0);
       assert.equal(message, "measure-playback");
-      return { title: "Title", artist: "Artist", position: 3, duration: 90 };
+      return { title: "Title", artist: "Artist", position: 3, duration: 90, ...reading };
     }
   };
   function worker() {
@@ -146,6 +234,7 @@ test("audible competitors, including muted tabs retained by Windows, prevent att
       async fetch(url, opts) {
         assert.equal(url, "http://127.0.0.1:43829/v1/tabs");
         posted.push(JSON.parse(opts.body));
+        return { status };
       }
     });
     vm.runInContext(source("worker.js"), ctx);
@@ -154,7 +243,8 @@ test("audible competitors, including muted tabs retained by Windows, prevent att
   const refresh = worker();
   await refresh();
   assert.equal(posted[0].uncertain, true);
-  assert.deepEqual(posted[0].tabs, [{ site: "YouTube Music", title: "Title", artist: "Artist", duration: 90, position: 3 }]);
+  assert.equal(posted[0].version, 2);
+  assert.deepEqual(posted[0].tabs, [{ site: "YouTube Music", title: "Title", artist: "Artist", duration: 90, position: 3, external_id: "" }]);
   unknown.mutedInfo = { muted: true };
   await refresh();
   assert.equal(posted[1].uncertain, true);
@@ -169,12 +259,29 @@ test("audible competitors, including muted tabs retained by Windows, prevent att
   const resumed = worker();
   known.mutedInfo = { muted: true };
   await resumed();
-  assert.deepEqual(posted[4], { client: posted[0].client, sequence: 5, tabs: [], uncertain: true });
+  assert.deepEqual(posted[4], { version: 2, client: posted[0].client, sequence: 5, tabs: [], uncertain: true });
   await resumed();
-  assert.deepEqual(posted[5], { client: posted[0].client, sequence: 6, tabs: [], uncertain: true });
+  assert.deepEqual(posted[5], { version: 2, client: posted[0].client, sequence: 6, tabs: [], uncertain: true });
   audible = [];
   await resumed();
-  assert.deepEqual(posted[6], { client: posted[0].client, sequence: 7, tabs: [], uncertain: false });
+  assert.deepEqual(posted[6], { version: 2, client: posted[0].client, sequence: 7, tabs: [], uncertain: false });
   await resumed();
   assert.equal(posted.length, 7);
+  status = 400;
+  audible = [known];
+  known.mutedInfo = { muted: false };
+  await resumed();
+  assert.equal(posted[7].version, 2);
+  assert.deepEqual(posted[8], { client: posted[0].client, sequence: 8, uncertain: false,
+    tabs: [{ site: "YouTube Music", title: "Title", artist: "Artist", duration: 90, position: 3 }] });
+  status = 204;
+  const updated = worker();
+  reading = { page: known.url, external_id: "aaaaaaaaaaa" };
+  await updated();
+  assert.equal(posted.at(-1).tabs[0].external_id, "aaaaaaaaaaa");
+  assert.equal(JSON.stringify(posted.at(-1)).includes(known.url), false);
+  reading.page = "https://music.youtube.com/watch?v=bbbbbbbbbbb";
+  await updated();
+  assert.deepEqual(posted.at(-1).tabs, []);
+  assert.equal(posted.at(-1).uncertain, true);
 });

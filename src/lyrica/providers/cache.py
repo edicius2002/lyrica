@@ -195,7 +195,11 @@ def _state_from_payload(payload: dict) -> ProviderState:
 
 
 def _read_unlocked(path: Path, identity: dict | None = None) -> CacheEntry | None:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    return entry_from_payload(json.loads(path.read_text(encoding="utf-8")), identity)
+
+
+def entry_from_payload(payload: dict, identity: dict | None = None) -> CacheEntry | None:
+    """Validate either a local cache file or its SQLite representation."""
     if not isinstance(payload, dict):
         raise ValueError("cache entry is not an object")
     version = payload.get("v")

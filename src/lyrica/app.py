@@ -19,6 +19,7 @@ import re
 import threading
 import time
 import tkinter as tk
+import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tkinter import font as tkfont
@@ -46,6 +47,8 @@ from lyrica import (
 )
 from lyrica import palette as palette_mod
 from lyrica.browser_source import BrowserSource, is_chrome_app
+from lyrica.library.client import Content, LibraryClient
+from lyrica.library.contract import playback_request, source_track_key
 from lyrica.lineview import LineView
 from lyrica.lyrics import (
     BACKING_CROSS_SOURCE_ALIGNED,
@@ -355,6 +358,10 @@ class Track:
     # after another one was already overdue inherited an expired one and went
     # up half-made.
     deadline: float = 0.0
+    library_request: dict | None = None
+    edit_session: str = ""
+    offset_edited: bool = False
+    bindable: bool = True
 
     @property
     def whole(self) -> bool:
@@ -497,6 +504,8 @@ def _font_for_single_row(text: str, font: tuple, available: float) -> tuple:
 
 
 class Overlay:
+    _library: LibraryClient | None = None
+
     def __init__(self):
         self.reader = create_reader(interval=0.5)
         self._browser_source = (
@@ -506,6 +515,10 @@ class Overlay:
         self._source_snapshot = None
         self._source_check_at = 0.0
         self._source_label = ""
+        self._library = LibraryClient.configured()
+        self._library_sample = None
+        self._library_check_at = 0.0
+        self._library_request = None
         self.hotkeys = hotkeys.create_listener()
         self.meter = meter_mod.create_meter()
         self.beam = None
@@ -516,7 +529,7 @@ class Overlay:
         self.track_key = ""
         self.fetch_gen = 0
         self._workers = TrackWorkers()
-        self.offset = config.saved_offset()
+        self.offset = 0.0 if self._library else config.saved_offset()
         self.line_index = -1
 
         self._views: dict[int, LineView] = {}
@@ -995,6 +1008,8 @@ class Overlay:
 
     def _seek_to_line_at(self, y: int) -> None:
         """Jump to whichever line was clicked, if the player will allow it."""
+        if self._library and self._shown is not self._loading:
+            return
         lyr = self.lyrics
         if lyr is None or not lyr.synced:
             return
@@ -1064,9 +1079,21 @@ class Overlay:
         self._set_offset(lyr.lines[0][0] - self._cuts.to_song(snap.live_position()))
 
     def _set_offset(self, seconds: float):
+        if self._library:
+            snap = self.reader.snapshot
+            if (not snap.ok or self._shown is not self._loading or not self._shown.library_request
+                    or snap.playback_key() != self._shown.snapshot.playback_key()
+                    or self._library_observation(snap) != self._shown.library_request):
+                return
         self.offset = max(-config.OFFSET_LIMIT_S,
                           min(config.OFFSET_LIMIT_S, seconds))
-        config.save_offset(self.offset, self.track_key)
+        if self._library:
+            track = self._shown
+            track.offset = self.offset
+            track.offset_edited = True
+            self._library.edit(track.library_request, track.edit_session, round(self.offset * 1000))
+        else:
+            config.save_offset(self.offset, self.track_key)
 
     # --- collapsing to the card ---
     def _card_span(self) -> int:
@@ -1513,6 +1540,28 @@ class Overlay:
 
     def _drain_worker_results(self) -> None:
         """Commit background answers on the only thread that renders them."""
+        if self._library:
+            for update in self._library.updates():
+                track = self._track_for_result(update.generation)
+                if track is None:
+                    continue
+                if not track.offset_edited:
+                    track.offset = update.offset_ms / 1000
+                    if track is self._shown:
+                        self.offset = track.offset
+                content = update.content
+                if content is not None:
+                    track.lyrics = content.lyrics
+                    track.lyrics_state = LYRICS_UNKNOWN if update.pending else lyrics_state(
+                        content.lyrics)
+                    track.identified = content.release
+                    track.cuts = content.cuts
+                    if track is self._shown:
+                        self._identified = content.release
+                        self._cuts_discontinuous |= track.cuts.spans != self._cuts.spans
+                        self._cuts, self._cuts_checked = track.cuts, None
+                        self._card_raw = None
+                    self._start_artwork(track, content)
         for result in self._workers.drain():
             track = self._track_for_result(result.gen)
             if track is None:
@@ -1578,7 +1627,7 @@ class Overlay:
             return []
         return snap.search_candidates()
 
-    def _start_fetch(self, snap: Snapshot):
+    def _start_fetch(self, snap: Snapshot, request: dict | None = None):
         """Begin assembling the track that is now playing.
 
         Nothing on screen changes here. Workers return generation-stamped
@@ -1606,13 +1655,39 @@ class Overlay:
         self._workers.new_track()
         self._pending_art = None
         self._shown.scene = SCENE_OUTGOING
+        previous = self._loading
         loading = Track(gen=self.fetch_gen, snapshot=snap,
-                        offset=config.saved_offset(snap.track_key()),
+                        offset=0.0 if self._library else config.saved_offset(snap.track_key()),
                         scene=SCENE_PREPARING)
         loading.deadline = time.monotonic() + REVEAL_WAIT_S
         self._loading = loading
 
         gen = loading.gen
+
+        if self._library:
+            loading.library_request = request
+            loading.edit_session = uuid.uuid4().hex
+            loading.bindable = not snap.session_ambiguous
+            if request is None:
+                loading.searched = True
+                loading.lyrics_state = LYRICS_ABSENT
+                return
+            same_session = previous.snapshot.playback_key() == snap.playback_key()
+            if (same_session and previous.library_request and not source_track_key(request)
+                    and source_track_key(previous.library_request)):
+                # Attribution was lost. An identical title may now be coming
+                # from another tab; retain subsequent unbound edits for review.
+                loading.bindable = False
+            if (previous.offset_edited and previous.bindable and previous.library_request
+                    and same_session
+                    and not source_track_key(previous.library_request)
+                    and source_track_key(request)):
+                self._library.bind(request, previous.edit_session)
+                loading.offset = previous.offset
+            self._library.select(gen, request)
+            self._workers.submit("library", lambda cancel: self._library.watch(gen, request,
+                                                                                cancel))
+            return
 
         def work(_cancelled):
             found = fetch_for_candidates(self._lookup_candidates(snap), snap.duration,
@@ -1653,7 +1728,7 @@ class Overlay:
 
         self._workers.submit("cuts", work)
 
-    def _start_artwork(self, loading: "Track") -> None:
+    def _start_artwork(self, loading: "Track", library_content: Content | None = None) -> None:
         """Fetch and prepare the cover off the render thread.
 
         Decoding an image takes long enough to drop frames if it happened
@@ -1686,7 +1761,8 @@ class Overlay:
             # screen. Showing the local thumbnail immediately was faster, but
             # the swap to the sharp one was visible — and a cover that changes
             # under you reads worse than one that arrives a moment late.
-            data = artwork.best_cover_for_candidates(candidates, album, size=wanted)
+            data = (library_content.cover if library_content is not None else
+                    artwork.best_cover_for_candidates(candidates, album, size=wanted))
             if not data and not cancelled.is_set():
                 data = read_artwork(snap)
                 # Chrome can publish the title before its Windows thumbnail, or
@@ -1705,7 +1781,8 @@ class Overlay:
             # After the cover, because the search both need has then run and its
             # answer is on disk. Kept even when no cover was found: a track can
             # be named by a catalogue that has no picture of it.
-            named = artwork.identify(candidates, album)
+            named = (library_content.release if library_content is not None else
+                     artwork.identify(candidates, album))
             if named:
                 logger.info("catalogue: %s - %s (%s)", named.artist, named.title,
                             named.album or "no album")
@@ -1983,6 +2060,8 @@ class Overlay:
         return queried if len(queried) == 2 and all(queried) else ()
 
     def _source_for_card(self, shown: Snapshot, current: Snapshot) -> str:
+        if self._library and self._shown is not self._loading:
+            return ""
         if (self._browser_source is None or not shown.ok or not is_chrome_app(shown.app)
                 or not current.ok or current.session_ambiguous
                 or current.playback_key() != shown.playback_key()):
@@ -3001,6 +3080,23 @@ class Overlay:
         self._fade_text_scene(1.0)
 
     # --- render ---
+    def _library_observation(self, snap: Snapshot) -> dict | None:
+        now = time.monotonic()
+        if self._library_sample is snap and now < self._library_check_at:
+            return self._library_request
+        previous = self._library_sample
+        self._library_sample = snap
+        self._library_check_at = now + 0.5
+        if (not snap.playing and not snap.session_ambiguous and previous and previous.ok
+                and snap.playback_key() == previous.playback_key()):
+            return self._library_request
+        identity = self._browser_source.identity_for(snap) if self._browser_source else None
+        try:
+            self._library_request = playback_request(snap, identity)
+        except ValueError:
+            self._library_request = None
+        return self._library_request
+
     def _tick(self):
         self._drain_actions()
         if self._closing:
@@ -3020,7 +3116,20 @@ class Overlay:
             return
 
         snap = self.reader.snapshot
-        if snap.ok and snap.playback_key() != self._fetching_key:
+        if self._library and snap.ok:
+            request = self._library_observation(snap)
+            if snap.session_ambiguous:
+                self._loading.bindable = False
+            if (snap.playback_key() != self._fetching_key
+                    or request != self._loading.library_request):
+                self._fetching_key = snap.playback_key()
+                self._start_fetch(snap, request)
+        elif self._library:
+            self._loading.bindable = False
+            self._fetching_key = ""
+            self._library_sample = None
+            self._library_request = None
+        elif snap.ok and snap.playback_key() != self._fetching_key:
             # Only starts the assembling. Nothing on screen moves until the new
             # song is whole, so the one playing keeps its thumbnail, its name
             # and its last line until there is a complete one to replace them.
@@ -3088,7 +3197,8 @@ class Overlay:
         # The old visual state may be held while the next track is assembling,
         # but it must never move to the next track's clock. The same gate stops
         # every time-based visual when playback is paused or the session drops.
-        live_transport = transport_is_live(self._shown, snap)
+        current_source = self._library is None or self._loading is self._shown
+        live_transport = current_source and transport_is_live(self._shown, snap)
         current_art_waiting = (self._pending_art is not None
                                and self._loading is self._shown)
         if live_transport or promoted or current_art_waiting:
@@ -3107,7 +3217,7 @@ class Overlay:
             self._place_thumb()
 
         paused_current = (
-            snap.ok and not snap.playing and self._shown.snapshot.ok
+            current_source and snap.ok and not snap.playing and self._shown.snapshot.ok
             and snap.playback_key() == self._shown.snapshot.playback_key())
         # A resize asks for exactly what a promotion asks for: the whole scene
         # built again, at the size and font it has now. Consumed whatever the
@@ -3492,6 +3602,8 @@ class Overlay:
             if self._browser_source is not None:
                 self._browser_source.stop()
             self._workers.close()
+            if self._library:
+                self._library.close()
             # Every exit, not only the one that goes through `_close`: the loop
             # can also end because the root was destroyed from under it, or
             # because it raised, and a size still owed to the disk must not

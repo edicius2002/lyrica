@@ -27,8 +27,10 @@ async function readTab(tab) {
       new Promise(resolve => { timer = setTimeout(() => resolve(null), 350); })
     ]);
     if (reading?.title) {
+      if (reading.page !== undefined && reading.page !== tab.url) return null;
       const { title, artist, duration, position } = reading;
-      return { site, title, artist, duration, position };
+      const external_id = reading.page === tab.url ? reading.external_id || "" : "";
+      return { site, title, artist, duration, position, external_id };
     }
   } catch {
     // Includes tabs opened before installation, or closed during measurement.
@@ -39,6 +41,7 @@ async function readTab(tab) {
 }
 
 let session;
+let legacyUntil = 0;
 async function publish(tabs, uncertain) {
   if (!session) {
     const saved = await chrome.storage.session.get("sender");
@@ -53,17 +56,26 @@ async function publish(tabs, uncertain) {
   const { client, sequence } = session;
   const controller = new AbortController();
   const cutoff = setTimeout(() => controller.abort(), 700);
+  const send = body => fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    credentials: "omit",
+    redirect: "error",
+    cache: "no-store",
+    referrerPolicy: "no-referrer",
+    signal: controller.signal
+  });
   try {
-    await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ client, sequence, tabs, uncertain }),
-      credentials: "omit",
-      redirect: "error",
-      cache: "no-store",
-      referrerPolicy: "no-referrer",
-      signal: controller.signal
-    });
+    if (performance.now() >= legacyUntil) {
+      const response = await send({ version: 2, client, sequence, tabs, uncertain });
+      if (response.status !== 400) return;
+      // Installed v1 overlays reject the new schema. Probe again after an upgrade.
+      legacyUntil = performance.now() + 60_000;
+    }
+    const legacyTabs = tabs.map(({ site, title, artist, duration, position }) =>
+      ({ site, title, artist, duration, position }));
+    await send({ client, sequence, tabs: legacyTabs, uncertain });
   } catch {
     // Lyrica may be closed. The next active snapshot is self-contained.
   } finally {

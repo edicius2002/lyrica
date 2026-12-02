@@ -651,7 +651,7 @@ def _stamp(result: Lyrics | None, artist: str, title: str) -> Lyrics | None:
 
 def fetch_lyrics(artist: str, title: str, duration: float = 0.0,
                  album: str = "", *, raw_title: str = "",
-                 artist_reading: ArtistReading | None = None) -> Lyrics | None:
+                 artist_reading: ArtistReading | None = None, cache=None) -> Lyrics | None:
     """Best answer any provider has for one artist/title pair, or None.
 
     The answer is cached, misses included: a track with no lyrics anywhere is
@@ -673,9 +673,10 @@ def fetch_lyrics(artist: str, title: str, duration: float = 0.0,
     if mode := artist_cache_mode(artist_reading):
         identity["artist_mode"] = mode
     entry: CacheEntry | None = None
-    if cpath.exists():
+    if cache is not None or cpath.exists():
         try:
-            entry = read_entry(cpath, identity)
+            entry = (read_entry(cpath, identity) if cache is None
+                     else cache.read_entry(cpath, identity))
         except (OSError, ValueError, KeyError, TypeError):
             # Keep the unreadable file until a complete replacement is ready;
             # deleting first turns a transient refresh failure into data loss.
@@ -726,7 +727,8 @@ def fetch_lyrics(artist: str, title: str, duration: float = 0.0,
     best = best if _better(best, cached) else cached
     _stamp(best, artist, title)
     try:
-        write_entry(cpath, CacheEntry(
+        writer = write_entry if cache is None else cache.write_entry
+        writer(cpath, CacheEntry(
             best,
             states,
             tuple(pending_names),
@@ -738,7 +740,7 @@ def fetch_lyrics(artist: str, title: str, duration: float = 0.0,
 
 
 def fetch_for_candidates(candidates: list[LookupCandidate | tuple], duration: float = 0.0,
-                         album: str = "") -> Lyrics | None:
+                         album: str = "", *, cache=None) -> Lyrics | None:
     """Best answer across every reading of the metadata.
 
     Browsers disagree about what their fields mean, so a payload can have
@@ -756,6 +758,8 @@ def fetch_for_candidates(candidates: list[LookupCandidate | tuple], duration: fl
             context["raw_title"] = candidate.raw_title
         if artist_cache_mode(candidate.artist):
             context["artist_reading"] = candidate.artist
+        if cache is not None:
+            context["cache"] = cache
         result = fetch_lyrics(artist, title, duration, album, **context)
         if _better(result, best):
             best = result
