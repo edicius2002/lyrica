@@ -2,6 +2,7 @@
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
@@ -98,6 +99,50 @@ def test_full_transition_schedule_for_early_on_time_and_late_results(
             assert _line(panel) == ("current line of B" if now >= reveal_at else None)
             if now == reveal_at:
                 assert panel._lyrics_fade_at == now
+
+
+@pytest.mark.parametrize("words_at", [0.0, 2.0], ids=["cached", "late"])
+def test_secondary_line_fades_in_only_once_on_song_change(panel, monkeypatch, words_at):
+    from lyrica import app as A
+
+    now = 0.0
+    monkeypatch.setattr(A, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(panel.root, "after", lambda *_: None)
+    monkeypatch.setattr(panel._workers, "submit", lambda *_: None)
+    monkeypatch.setattr(panel, "_start_cuts", lambda *_: None)
+    panel.reader.snapshot = _snap("Song B", "Artist B", "k|B")
+    panel.reader.snapshot.live_position = lambda: 6.0
+    panel._tick()
+    words = Lyrics(lines=[(0, "previous"), (5, "current"), (9, "upcoming"), (18, "later")],
+                  synced=True)
+    reveal_at = max(1.5, words_at)
+    contrasts = []
+    frames = {0, 100, 125, int(words_at * 100)}
+    frames.update(range(int(reveal_at * 100), int(reveal_at * 100) + 45))
+    for frame in sorted(frames):
+        now = frame / 100
+        if now == words_at:
+            queue_result(panel, A.WorkerResult(panel.fetch_gen, "lyrics", words))
+        panel._tick()
+        if now < reveal_at:
+            continue
+        assert panel._shown.snapshot.title == "Song B" and _line(panel) == "current"
+        preview = panel._views[2]
+        item = preview._items[0][2]
+        assert panel.canvas.itemcget(item, "state") != "hidden"
+        colour = panel.canvas.winfo_rgb(panel.canvas.itemcget(item, "fill"))
+        # Tk reports 16-bit colour channels; the palette stores 8-bit channels.
+        contrasts.append(sum(abs(c - b * 257)
+                             for c, b in zip(colour, preview.palette.backdrop, strict=True)))
+    assert contrasts[0] == 0 and contrasts[-1] > 0
+    assert any(0 < value < contrasts[-1] for value in contrasts)
+    assert all(b >= a for a, b in pairwise(contrasts)), contrasts
+
+    # A preview born on a normal line change still gets its own entrance.
+    now = 3.0
+    panel.reader.snapshot.live_position = lambda: 10.0
+    panel._tick()
+    assert _line(panel) == "upcoming" and 3 in panel._incoming_fades
 
 
 def test_nudging_while_old_words_fade_only_edits_the_incoming_observation(panel, monkeypatch):
