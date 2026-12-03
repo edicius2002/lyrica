@@ -574,6 +574,29 @@ def test_rapid_skips_reject_both_displayed_and_intermediate_sleeves(
     assert jobs["artwork"](cancel).value.cover == b"C"
 
 
+@pytest.mark.parametrize(("prior_source", "prior_id", "accepted"), [
+    ("", "", True), ("youtube", "", True), ("youtube", "bbbbbbbbbbb", False),
+    ("soundcloud", "", False),
+])
+def test_player_cover_is_read_again_when_the_browser_confirms_its_id(
+        panel, monkeypatch, prior_source, prior_id, accepted):
+    from lyrica import app as A
+
+    snap = Snapshot(app="Chrome", artist="Release - Topic", title="Die Welt Brennt",
+                    ok=True, playing=True, session_id="same-session")
+    request = {"source": "youtube", "external_id": "aaaaaaaaaaa"}
+    panel._loading = A.Track(snapshot=snap, library_request=request,
+                             previous_covers=((snap, prior_source, prior_id, b"image"),))
+    monkeypatch.setattr(panel.reader, "read_artwork", lambda _: b"image")
+    monkeypatch.setattr(panel, "_art_builder", lambda: lambda data: (data, None, None))
+    jobs = {}
+    monkeypatch.setattr(panel._workers, "submit", jobs.__setitem__)
+    panel._start_artwork(panel._loading, player_only=True)
+    result = jobs["artwork"](threading.Event()).value
+    assert result.cover == (b"image" if accepted else None)
+    assert result.from_player == accepted
+
+
 def test_reel_thumbnail_is_cleared_if_song_art_cannot_be_drawn_yet(panel, monkeypatch):
     from PIL import Image
 

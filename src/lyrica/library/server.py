@@ -1,6 +1,7 @@
 """Loopback service for a Raspberry Pi, reached through an SSH local forward."""
 
 import argparse
+import base64
 import hmac
 import json
 import logging
@@ -14,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from lyrica import artwork, providers, sponsorblock
-from lyrica.library.contract import normalize_request
+from lyrica.library.contract import MAX_PLAYER_COVER_BYTES, can_bind_player_cover, normalize_request
 from lyrica.library.store import LEASE_SECONDS, MAX_LOOKUPS, BusyError, ProviderCache, Store
 from lyrica.providers.base import OutcomeKind
 from lyrica.providers.cache import CONFIRMED_MISS_TTL_S, RETRY_BACKOFF_INITIAL_S, _lyrics_payload
@@ -22,6 +23,7 @@ from lyrica.sessions.base import Snapshot
 
 logger = logging.getLogger(__name__)
 MAX_BODY = 32 * 1024
+MAX_COVER_BODY = MAX_BODY + 4 * ((MAX_PLAYER_COVER_BYTES + 2) // 3)
 OFFSET_PATH = re.compile(r"/v1/source-tracks/([a-zA-Z0-9_-]{1,160})/offset")
 JOB_PATH = re.compile(r"/v1/jobs/([0-9a-f]{64})")
 
@@ -72,6 +74,30 @@ class Library:
 
     def close(self):
         self.pool.shutdown(wait=True)
+
+    def save_player_cover(self, body):
+        from io import BytesIO
+
+        from PIL import Image
+
+        request = normalize_request(body.get("request"))
+        if not can_bind_player_cover(request):
+            return 409, {"saved": False}
+        encoded = body.get("cover")
+        if not isinstance(encoded, str):
+            raise ValueError("missing player image")
+        data = base64.b64decode(encoded, validate=True)
+        if not 0 < len(data) <= MAX_PLAYER_COVER_BYTES:
+            raise ValueError("invalid player image size")
+        try:
+            with Image.open(BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as image:
+                if image.width * image.height > 4096**2:
+                    raise ValueError("oversized player image")
+                image.load()
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise ValueError("invalid player image") from exc
+        saved = self.store.save_player_cover(request, data)
+        return (200 if saved else 409), {"saved": saved}
 
     def resolve(self, request):
         request = normalize_request(request)
@@ -163,11 +189,11 @@ def make_server(library, token, port=43830):
             self.end_headers()
             self.wfile.write(payload)
 
-        def body(self):
+        def body(self, limit=MAX_BODY):
             sizes = self.headers.get_all("Content-Length", [])
             if len(sizes) != 1 or not sizes[0].isascii() or not sizes[0].isdecimal():
                 raise ValueError("expected content length")
-            if len(sizes[0]) > 5 or not 0 < int(sizes[0]) <= MAX_BODY:
+            if len(sizes[0]) > len(str(limit)) or not 0 < int(sizes[0]) <= limit:
                 raise ValueError("invalid body length")
             if (self.headers.get_content_type() != "application/json"
                     or "Transfer-Encoding" in self.headers or "Content-Encoding" in self.headers):
@@ -183,6 +209,8 @@ def make_server(library, token, port=43830):
                 return 401, {"error": "authentication required"}
             if self.command == "POST" and self.path == "/v1/resolve":
                 return library.resolve(self.body())
+            if self.command == "PUT" and self.path == "/v1/player-cover":
+                return library.save_player_cover(self.body(MAX_COVER_BODY))
             job = JOB_PATH.fullmatch(self.path)
             if self.command == "GET" and job:
                 return library.poll(job[1])

@@ -354,7 +354,7 @@ class Track:
     cuts: sponsorblock.Cuts = field(default_factory=sponsorblock.Cuts)
     cover: bytes | None = None
     # Keep the last known sleeve with its owner across intervening empty cards.
-    previous_covers: tuple[tuple[Snapshot, str, bytes], ...] = ()
+    previous_covers: tuple[tuple[Snapshot, str, str, bytes], ...] = ()
     retry_art_at: float | None = None
     art: tuple | None = None
     searched: bool = False
@@ -391,6 +391,7 @@ class ArtworkResult:
     identified: artwork.Release
     cover: bytes | None
     art: tuple | None
+    from_player: bool = False
 
 
 def transport_is_live(track: Track, snap: Snapshot) -> bool:
@@ -1634,6 +1635,9 @@ class Overlay:
                 answer = result.value
                 track.identified = answer.identified
                 track.cover = answer.cover
+                if (answer.from_player and answer.cover and self._library and track.bindable
+                        and track is self._loading and track.library_request):
+                    self._library.save_player_cover(track.library_request, answer.cover)
                 track.art = None
                 track.searched = True
                 if (answer.cover is None and track.snapshot.session_id
@@ -1712,7 +1716,8 @@ class Overlay:
         loading.library_request = request
         # A fast skip can have two different sleeves in flight: the one on
         # screen and the fetched one that has yet to be promoted.
-        prior_covers = [(track.snapshot, (track.library_request or {}).get("external_id", ""),
+        prior_covers = [(track.snapshot, (track.library_request or {}).get("source", ""),
+                         (track.library_request or {}).get("external_id", ""),
                          track.cover) for track in (previous, self._shown) if track.cover]
         for entry in (*prior_covers, *previous.previous_covers):
             if entry not in loading.previous_covers:
@@ -1829,13 +1834,19 @@ class Overlay:
         wanted = max(600, self._thumb_size * 4)
         read_artwork = self.reader.read_artwork
         stale_covers = []
-        for owner, owner_id, pixels in loading.previous_covers:
+        request = loading.library_request or {}
+        source, item = request.get("source", ""), request.get("external_id", "")
+        for owner, owner_source, owner_id, pixels in loading.previous_covers:
+            # The browser can supply the video ID after Windows supplies the
+            # metadata and artwork. Re-read it against the current session.
+            compatible_source = not owner_source or owner_source == source
             same_item = (owner.playback_key() == snap.playback_key()
-                         and owner_id == (loading.library_request or {}).get("external_id", ""))
+                         and compatible_source and (not owner_id or owner_id == item))
             shared_album = (snap.artist and snap.album and snap.artist.casefold()
                             == owner.artist.casefold() and snap.album.casefold()
                             == owner.album.casefold())
-            if owner.app == snap.app and not same_item and not shared_album:
+            conflicting_item = owner_id and (owner_id != item or not compatible_source)
+            if owner.app == snap.app and not same_item and (conflicting_item or not shared_album):
                 stale_covers.append(pixels)
         current_cover = loading.cover
         current_release = loading.identified
@@ -1848,6 +1859,7 @@ class Overlay:
             # the swap to the sharp one was visible — and a cover that changes
             # under you reads worse than one that arrives a moment late.
             data = None
+            from_player = False
             if library_content is not None:
                 data = library_content.cover or current_cover
             elif not player_only:
@@ -1864,6 +1876,7 @@ class Overlay:
                         data = read_artwork(snap)
                 if data in stale_covers:
                     data = None
+                from_player = bool(data)
             if cancelled.is_set():
                 return None
             # After the cover, because the search both need has then run and its
@@ -1885,7 +1898,7 @@ class Overlay:
             # the same as saying it found something, and conflating the two is
             # what let a track with no cover of its own keep the last one's for
             # as long as it played.
-            return WorkerResult(gen, "artwork", ArtworkResult(identified, data, art),
+            return WorkerResult(gen, "artwork", ArtworkResult(identified, data, art, from_player),
                                 shape_gen=shape_gen)
 
         self._workers.submit("artwork", work)
