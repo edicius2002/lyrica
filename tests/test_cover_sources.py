@@ -203,6 +203,15 @@ def test_same_song_on_a_different_release_cannot_supply_the_picture():
     assert _closest(results, "Artist", "Song", "Original album") is None
 
 
+def test_album_match_accepts_omitted_accents_but_keeps_edition_labels():
+    from lyrica.artwork import _closest
+
+    song = dict(artistName="Arcángel", trackName="Pa' Que La Pases Bien",
+                collectionName="El Fenómeno")
+    assert _closest([song], "Arcangel", song["trackName"], "El Fenomeno") == song
+    assert _closest([song], "Arcangel", song["trackName"], "El Fenomeno (Deluxe)") is None
+
+
 def test_player_without_album_does_not_pick_between_competing_releases():
     single = {"artistName": "Artist", "trackName": "Song", "collectionName": "Single"}
     album = dict(single, collectionName="Album")

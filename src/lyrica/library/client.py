@@ -1,6 +1,7 @@
 """Local read-through copy and durable offset outbox for the SSH library."""
 import base64
 import hashlib
+import io
 import json
 import logging
 import os
@@ -19,6 +20,8 @@ import requests
 
 from lyrica import artwork, config, sponsorblock
 from lyrica.library.contract import (
+    MAX_PLAYER_COVER_BYTES,
+    can_bind_player_cover,
     match_spotify_observation,
     recording_key,
     source_track_key,
@@ -91,6 +94,8 @@ class ClientStore:
                     session TEXT PRIMARY KEY, request TEXT NOT NULL, desired INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS spotify_aliases (
                     observation TEXT PRIMARY KEY, track TEXT);
+                CREATE TABLE IF NOT EXISTS pending_covers (
+                    key TEXT PRIMARY KEY, request TEXT NOT NULL, data BLOB NOT NULL);
             """)
         with self.db(write=True) as db:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(tracks)")}
@@ -167,6 +172,20 @@ class ClientStore:
         with self.db() as db:
             return db.execute("SELECT 1 FROM edits WHERE track=? AND delta IS NOT NULL",
                               (self._pending(request),)).fetchone() is not None
+
+    def queue_cover(self, request, data):
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as image:
+            if (image.format not in ("JPEG", "PNG", "WEBP") or len(data) > MAX_PLAYER_COVER_BYTES
+                    or image.width * image.height > 4096**2):
+                image.thumbnail((600, 600))
+                buf = io.BytesIO()
+                image.convert("RGB").save(buf, format="JPEG", quality=90)
+                data = buf.getvalue()
+        with self.db(write=True) as db:
+            db.execute("INSERT OR IGNORE INTO pending_covers VALUES(?,?,?)",
+                       (self.cache_key(request), json.dumps(request), data))
 
     def cached(self, request):
         with self.db() as db:
@@ -489,6 +508,10 @@ class LibraryClient:
         # song's cached lyrics. Selections and edits share the local FIFO.
         self._writes.put(("select", request, gen, 0))
 
+    def save_player_cover(self, request, data):
+        if can_bind_player_cover(request):
+            self._writes.put(("cover", request, None, data))
+
     def _persist(self):
         while True:
             item = self._writes.get()
@@ -502,6 +525,9 @@ class LibraryClient:
                                Content(None, artwork.Release(), None, sponsorblock.Cuts()))
                     self._updates.put(Update(identifier, self.store.offset(request), content,
                                              pending=_lyrics_pending(cached)))
+                elif action == "cover":
+                    self.store.queue_cover(request, value)
+                    self._wake.set()
                 elif action == "bind_nudge":
                     self.store.bind_nudge(request, identifier)
                     self._checked.pop(self.store.cache_key(request), None)
@@ -509,7 +535,7 @@ class LibraryClient:
                 else:
                     self.store.edit(request, identifier, value, bind=action == "bind")
                     self._wake.set()
-            except (sqlite3.Error, ValueError, KeyError, TypeError):
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
                 log.exception("Could not process local library command")
             finally:
                 self._writes.task_done()
@@ -520,7 +546,8 @@ class LibraryClient:
             response = http.request(method, self.url + path, json=payload, timeout=(2, 4),
                                     headers={"Authorization": f"Bearer {self.token}"},
                                     allow_redirects=False)
-            if response.status_code not in (200, 202, 404, 409):
+            if (response.status_code not in (200, 202, 404, 409)
+                    and not (path == "/v1/player-cover" and response.status_code == 400)):
                 raise OSError(f"library returned HTTP {response.status_code}")
             return response.status_code, response.json()
 
@@ -578,6 +605,25 @@ class LibraryClient:
                     self.store.acknowledge(request, op, reply, status == 409)
                     delay = 1
                     continue
+                with self.store.db() as db:
+                    cover = db.execute(
+                        "SELECT * FROM pending_covers ORDER BY rowid LIMIT 1").fetchone()
+                if cover:
+                    request = json.loads(cover["request"])
+                    status, _ = self._api("PUT", "/v1/player-cover", {
+                        "request": request,
+                        "cover": base64.b64encode(cover["data"]).decode("ascii"),
+                    })
+                    if status == 200:
+                        # Cache the Pi's choice, including any preferred catalogue art.
+                        if self._resolve(request, self._stop) is None:
+                            return
+                    elif status not in (400, 409):
+                        raise OSError("library did not accept player cover")
+                    with self.store.db(write=True) as db:
+                        db.execute("DELETE FROM pending_covers WHERE key=?", (cover["key"],))
+                    delay = 1
+                    continue
                 self._wake.wait(30)
             except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
                 log.debug("Library sync deferred: %s", type(exc).__name__)
@@ -596,7 +642,8 @@ class LibraryClient:
                 retry = float(cached.get("retry_at", 0)) if cached else 0
                 needs_binding = (_spotify_key(request) and not track
                                  and not (cached or {}).get("identity_ambiguous"))
-                old_cover = (cached and cached.get("cover")
+                old_cover = (cached and not cached.get("identity_ambiguous")
+                             and not cached.get("identity_pending")
                              and cached.get("cover_match_version") != artwork.COVER_MATCH_VERSION
                              and time.monotonic() - self._checked.get(key, -float("inf"))
                              >= _CHECK_REVISION_S)

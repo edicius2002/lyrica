@@ -49,6 +49,9 @@ CREATE TABLE IF NOT EXISTS tickets(
     id TEXT PRIMARY KEY, recording TEXT NOT NULL REFERENCES recordings(id),
     track_id TEXT REFERENCES source_tracks(id)
 );
+CREATE TABLE IF NOT EXISTS player_covers(
+    ticket TEXT PRIMARY KEY REFERENCES tickets(id), cover_hash TEXT NOT NULL REFERENCES covers(hash)
+);
 CREATE TABLE IF NOT EXISTS offset_operations(
     id TEXT PRIMARY KEY, track_id TEXT NOT NULL REFERENCES source_tracks(id),
     expected_revision INTEGER NOT NULL, offset_ms INTEGER NOT NULL, revision INTEGER NOT NULL
@@ -130,7 +133,7 @@ class Store:
             recording = hashlib.sha256(f"spotify-edition:{track}".encode()).hexdigest()
         return track, recording, observed
 
-    def register(self, request):
+    def register(self, request, *, for_cover=False):
         group = spotify_metadata_key(request)
         # Resolve and register in the same snapshot. Repeat selection under the write lock
         # on a miss so simultaneous first plays cannot create duplicate editions.
@@ -141,6 +144,14 @@ class Store:
                     return None
                 track, recording, observed = identities
                 ticket = hashlib.sha256(json.dumps([recording, track]).encode()).hexdigest()
+                if for_cover:
+                    # Offline images may arrive after this source item changed metadata.
+                    # Attach to its original ticket without rebinding the live source track.
+                    if db.execute("SELECT 1 FROM tickets WHERE id=?", (ticket,)).fetchone():
+                        return ticket
+                    if db.execute("SELECT 1 FROM source_tracks WHERE id=? AND recording!=?",
+                                  (track, recording)).fetchone():
+                        return None
                 if not write:
                     exists = db.execute("""
                         SELECT 1 FROM tickets t LEFT JOIN source_tracks s ON s.id=t.track_id
@@ -200,11 +211,17 @@ class Store:
                 expired = row["retry_at"] and row["retry_at"] <= now
                 saved = json.loads(row["result"]) if row["result"] is not None else {}
                 trusted_cover = saved.get("cover_match_version") == COVER_MATCH_VERSION
-                expired = expired or (row["cover_hash"] and not trusted_cover)
+                expired = expired or not trusted_cover
                 if row["result"] is not None and not (expired and (refresh or row["owner"])):
-                    if row["cover_hash"] and trusted_cover:
+                    if trusted_cover and row["cover_hash"]:
                         cover = db.execute("SELECT data FROM covers WHERE hash=?",
                                            (row["cover_hash"],)).fetchone()[0]
+                    else:
+                        fallback = db.execute("""SELECT c.data FROM player_covers p
+                            JOIN covers c ON c.hash=p.cover_hash WHERE p.ticket=?""",
+                                              (ticket,)).fetchone()
+                        if fallback:
+                            cover = fallback[0]
                     break
                 if row["lease_until"] > now:
                     return pending, None
@@ -219,10 +236,24 @@ class Store:
                            (now + LEASE_SECONDS, owner, row["id"]))
             return pending, (row["id"], owner, json.loads(row["observation"]))
         response = saved
+        if cover:
+            response["cover_match_version"] = COVER_MATCH_VERSION
         response.update(status="ready", track_id=row["track_id"], revision=row["revision"] or 0,
                         offset_ms=row["offset_ms"] or 0, retry_at=row["retry_at"],
                         cover=base64.b64encode(cover).decode("ascii") if cover else None)
         return response, None
+
+    def save_player_cover(self, request, data):
+        """Bind a player image to one source item and recording, outside shared catalogue art."""
+        ticket = self.register(request, for_cover=True)
+        if ticket is None:  # Compatible metadata matched multiple native Spotify editions.
+            return False
+        digest = hashlib.sha256(data).hexdigest()
+        with self.transaction() as db:
+            if not db.execute("SELECT 1 FROM player_covers WHERE ticket=?", (ticket,)).fetchone():
+                db.execute("INSERT OR IGNORE INTO covers VALUES(?,?)", (digest, data))
+                db.execute("INSERT INTO player_covers VALUES(?,?)", (ticket, digest))
+        return True
 
     def renew(self, recording, owner):
         with self.transaction() as db:

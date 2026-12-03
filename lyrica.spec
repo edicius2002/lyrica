@@ -17,6 +17,8 @@
 
 from PyInstaller.utils.hooks import collect_submodules
 
+app_icon = "src/lyrica/lyrica.ico"
+
 # winsdk resolves its projections at import time rather than through statements
 # PyInstaller can see, so the analysis finds nothing and the packaged app falls
 # back to "no media session support" — it starts, and then never notices a
@@ -27,7 +29,7 @@ analysis = Analysis(
     ["src/lyrica/__main__.py"],
     pathex=["src"],
     binaries=[],
-    datas=[],
+    datas=[(app_icon, "lyrica")],
     hiddenimports=hidden,
     hookspath=[],
     runtime_hooks=[],
@@ -54,6 +56,7 @@ exe = EXE(
     analysis.datas,
     [],
     name="Lyrica",
+    icon=app_icon,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

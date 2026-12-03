@@ -1,3 +1,4 @@
+import base64
 import json
 import secrets
 import sqlite3
@@ -390,6 +391,16 @@ def test_http_token_required_and_offset_zero_is_a_revision(tmp_path, simulated):
         ready(library, observation())
         status, result = call("GET", "/v1/jobs/" + pending["job_id"])
         assert status == 200
+        from test_artwork import encoded
+
+        upload = dict(request=observation(), cover=base64.b64encode(encoded(40, 40)).decode())
+        assert call("PUT", "/v1/player-cover", upload, auth="wrong")[0] == 401
+        assert call("PUT", "/v1/player-cover", dict(upload, cover="eA=="))[0] == 400
+        assert call("PUT", "/v1/player-cover",
+                    dict(upload, request=observation(external="")))[0] == 409
+        assert call("PUT", "/v1/player-cover", upload)[0] == 200
+        assert call("PUT", "/v1/player-cover", upload)[0] == 200
+        assert ready(library, observation())["cover"] == result["cover"]  # catalogue still wins
         path = "/v1/source-tracks/" + result["track_id"] + "/offset"
         assert call("GET", path) == (200, {"revision": 0, "offset_ms": 0})
         edit = dict(offset_ms=-250, expected_revision=0, operation_id="edit")
@@ -402,6 +413,21 @@ def test_http_token_required_and_offset_zero_is_a_revision(tmp_path, simulated):
         thread.join()
         httpd.server_close()
         library.close()
+
+
+def test_delayed_player_cover_does_not_rebind_updated_video_metadata(tmp_path):
+    from lyrica.library.contract import recording_key
+
+    store = Store(tmp_path / "pi.db")
+    first = observation(title="Old metadata")
+    current = observation(title="Corrected metadata")
+    store.register(first)
+    store.register(current)
+    assert store.save_player_cover(first, b"old image")
+    assert not store.save_player_cover(dict(first, title="Unknown observation"), b"unbound")
+    with store.transaction(write=False) as db:
+        assert db.execute("SELECT recording FROM source_tracks").fetchone()[0] == recording_key(
+            current)
 
 
 def test_http_readers_progress_while_an_independent_writer_holds_the_wal(tmp_path, simulated):

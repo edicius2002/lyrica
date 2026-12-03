@@ -31,12 +31,55 @@ def test_menu_identifiers_are_unique_and_never_zero():
     assert len(idents) == len(set(idents))
 
 
-def test_the_icon_can_be_drawn():
-    # Drawn from primitives rather than a glyph, so this does not depend on a
-    # font that happens to carry a musical note.
-    pytest.importorskip("PIL")
-    path = tray._icon_file()
-    assert path is not None and path.endswith(".ico")
+def test_the_shell_icon_contains_tray_and_window_sizes():
+    from PIL import Image
+
+    from lyrica import APP_ICON
+
+    with Image.open(APP_ICON) as icon:
+        assert {(16, 16), (32, 32), (48, 48)} <= icon.ico.sizes()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows shell icons")
+def test_window_keeps_its_shell_icons_when_restored_from_the_tray(overlay):
+    import ctypes
+    from ctypes import wintypes
+
+    from lyrica.chrome import window_handle
+
+    def icons():
+        hwnd = wintypes.HWND(window_handle(overlay.root))
+        # WM_GETICON, first ICON_SMALL (caption), then ICON_BIG (switcher).
+        return tuple(ctypes.windll.user32.SendMessageW(hwnd, 0x007F, size, 0)
+                     for size in (0, 1))
+
+    original = icons()
+    assert all(original)
+    for visible in (False, True):
+        overlay.tray._on_message(0, tray.WM_TRAY, 0, tray.WM_LBUTTONUP)
+        overlay._drain_actions()
+        assert bool(overlay.root.winfo_ismapped()) == visible
+    assert icons() == original
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows taskbar activation")
+def test_pinned_relaunch_restores_one_taskbar_window_and_repeated_click_keeps_it_open(overlay):
+    import ctypes
+    from ctypes import wintypes
+
+    from lyrica.chrome import window_handle
+
+    hwnd = wintypes.HWND(window_handle(overlay.root))
+    overlay._toggle_visible()
+    assert not overlay.root.winfo_ismapped()
+    for _ in range(2):
+        overlay.tray._on_message(0, tray.WM_SHOW_OVERLAY, 0, 0)
+        overlay._drain_actions()
+        assert overlay.root.winfo_ismapped()
+        assert window_handle(overlay.root) == hwnd.value
+        style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+        assert style & 0x40000  # WS_EX_APPWINDOW
+        assert not style & 0x80  # WS_EX_TOOLWINDOW
 
 
 # --- the listener contract --------------------------------------------------

@@ -21,6 +21,8 @@ import queue
 import sys
 import threading
 
+from lyrica import APP_ICON
+
 logger = logging.getLogger(__name__)
 
 WM_DESTROY = 0x0002
@@ -31,6 +33,7 @@ WM_RBUTTONUP = 0x0205
 # Anything from WM_APP up is ours to define; this is the one the icon reports
 # mouse activity on.
 WM_TRAY = 0x0400 + 1
+WM_SHOW_OVERLAY = 0x8001  # WM_APP + 1
 
 NIM_ADD = 0
 NIM_DELETE = 2
@@ -40,7 +43,8 @@ NIF_TIP = 0x04
 
 IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x0010
-LR_DEFAULTSIZE = 0x0040
+SM_CXSMICON = 49
+SM_CYSMICON = 50
 IDI_APPLICATION = 32512
 
 MF_STRING = 0x0000
@@ -113,40 +117,13 @@ MENU = (
 )
 
 
-def _icon_file() -> str | None:
-    """A small icon drawn on the spot, written where Windows can load it.
-
-    Drawn from primitives rather than a glyph: a font that happens to carry a
-    musical note is not something to depend on, and the shape is two ellipses
-    and two bars.
-    """
-    try:
-        from PIL import Image, ImageDraw
-
-        from lyrica import config
-    except ImportError:
-        return None
-    try:
-        size = 64
-        image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(image)
-        draw.rounded_rectangle((2, 2, size - 3, size - 3), radius=14,
-                               fill=(24, 26, 34, 255))
-        ink = (232, 236, 245, 255)
-        # Two note heads, their stems, and the beam across the top.
-        draw.ellipse((14, 38, 28, 50), fill=ink)
-        draw.ellipse((36, 32, 50, 44), fill=ink)
-        draw.rectangle((26, 16, 29, 44), fill=ink)
-        draw.rectangle((48, 12, 51, 38), fill=ink)
-        draw.polygon([(26, 16), (51, 12), (51, 20), (26, 24)], fill=ink)
-
-        path = config.cache_root() / "tray.ico"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        image.save(path, format="ICO", sizes=[(16, 16), (32, 32), (64, 64)])
-        return str(path)
-    except Exception:
-        logger.debug("could not draw a tray icon", exc_info=True)
-        return None
+def request_show() -> None:
+    """A launch from a hidden panel's pinned shortcut restores the same panel."""
+    if sys.platform == "win32":
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowExW(wintypes.HWND(HWND_MESSAGE), None, "LyricaTray", "Lyrica")
+        if hwnd:
+            user32.PostMessageW(wintypes.HWND(hwnd), WM_SHOW_OVERLAY, 0, 0)
 
 
 class NullTray:
@@ -273,11 +250,9 @@ class WindowsTray:
         if not self._hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
 
-        path = _icon_file()
-        hicon = 0
-        if path:
-            hicon = user32.LoadImageW(None, path, IMAGE_ICON, 0, 0,
-                                      LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        hicon = user32.LoadImageW(None, str(APP_ICON), IMAGE_ICON,
+                                  user32.GetSystemMetrics(SM_CXSMICON),
+                                  user32.GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE)
         if not hicon:
             hicon = user32.LoadIconW(None, wintypes.LPCWSTR(IDI_APPLICATION))
 
@@ -304,6 +279,9 @@ class WindowsTray:
 
     def _on_message(self, hwnd, message, wparam, lparam):
         user32 = ctypes.windll.user32
+        if message == WM_SHOW_OVERLAY:
+            self._events.put("show")
+            return 0
         if message == WM_TRAY:
             event = lparam & 0xFFFF
             if event == WM_LBUTTONUP:

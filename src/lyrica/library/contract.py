@@ -17,6 +17,7 @@ _IDS = {
 }
 _TEXT_FIELDS = ("source", "external_id", "app", "artist", "title", "album")
 SPOTIFY_DURATION_TOLERANCE_S = 1.0
+MAX_PLAYER_COVER_BYTES = 2 * 1024 * 1024
 
 
 def is_spotify_app(app: str) -> bool:
@@ -116,6 +117,12 @@ def source_track_key(request: dict) -> str | None:
     if request.get("track_number"):
         return _digest(*seed, request["track_number"])
     return _digest(*seed)
+
+
+def can_bind_player_cover(request: dict) -> bool:
+    """A browser thumbnail needs an item ID. Native Spotify uses a confirmed edition."""
+    return bool(request["external_id"] or (
+        "track_number" in request and request["duration"] > 0 and spotify_metadata_key(request)))
 
 
 def recording_key(request: dict) -> str:

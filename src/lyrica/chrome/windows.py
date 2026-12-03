@@ -296,6 +296,16 @@ def handle(root) -> int:
     return _hwnd_of(root)
 
 
+def show_in_taskbar(root) -> None:
+    """Register the borderless panel as an app window before its first show."""
+    hwnd = wintypes.HWND(_hwnd_of(root))
+    user32 = ctypes.windll.user32
+    style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+    # Tk creates override-redirect windows as tool windows. Explorer decides
+    # whether to add a taskbar button when the window first becomes visible.
+    user32.SetWindowLongW(hwnd, -20, (style | 0x40000) & ~0x80)
+
+
 def _set_accent(hwnd: int, state: int, tint: int) -> bool:
     try:
         fn = ctypes.windll.user32.SetWindowCompositionAttribute

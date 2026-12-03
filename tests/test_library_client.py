@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lyrica import app
+from lyrica import app, artwork
 from lyrica.library.client import ClientStore, LibraryClient
 from lyrica.library.contract import playback_request, source_track_key
 from lyrica.sessions import Snapshot
@@ -21,6 +21,7 @@ def song(source="youtube", external="a" * 11):
 def ready(req, offset=0, revision=0):
     return dict(status="ready", track_id=source_track_key(req), offset_ms=offset,
                 revision=revision, lyrics=None, cover=None, retry_at=0,
+                cover_match_version=artwork.COVER_MATCH_VERSION,
                 release=dict(artist="Singer", title="Song", album="Album"))
 
 
@@ -259,6 +260,54 @@ def test_real_loopback_service_shares_one_recording_and_recovers_three_offsets(t
             local.close()
             http.shutdown()
             server.join(1)
+            remote.close()
+
+
+def test_offline_player_cover_reaches_pi_and_stays_with_its_video_after_restart(tmp_path,
+                                                                               monkeypatch):
+    from test_artwork import encoded
+
+    from lyrica.library.client import Content
+    from lyrica.library.server import Library, make_server
+    from lyrica.library.store import Store
+
+    image = encoded(150, 83)
+    video = song()
+    other = song(external="b" * 11)
+    db = Store(tmp_path / "pi.db")
+    remote = Library(db, fetch=lambda *_: (None, {}, None, 0))
+    with make_server(remote, "sample", 0) as http:
+        url = f"http://127.0.0.1:{http.server_port}"
+        local = LibraryClient(url, "sample", tmp_path)
+        def disconnected(*_args):
+            raise OSError("offline")
+
+        monkeypatch.setattr(local, "_api", disconnected)
+        try:
+            local.save_player_cover(dict(video, external_id=""), image)
+            local.save_player_cover(video, image)
+            local._writes.join()
+            with local.store.db() as conn:
+                assert conn.execute("SELECT count(*) FROM pending_covers").fetchone()[0] == 1
+        finally:
+            local.close()
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        local = LibraryClient(url, "sample", tmp_path)
+        try:
+            deadline = time.monotonic() + 8
+            while not (local.store.cached(video) or {}).get("cover"):
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            assert Content.parse(local.store.cached(video)).cover == image
+            with Store(db.path).transaction(write=False) as conn:
+                assert conn.execute("SELECT data FROM covers").fetchone()[0] == image
+            update = wait_for_content(local, other, 1, lambda u: u.content and not u.pending)
+            assert update.content.cover is None
+        finally:
+            local.close()
+            http.shutdown()
+            thread.join()
             remote.close()
 
 

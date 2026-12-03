@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,7 +42,7 @@ HEADERS = {"User-Agent": "lyrica/0.2.7 (personal overlay)"}
 # The open fallback. Also keyless, but slower and patchier — good exactly where
 # a commercial catalogue is not.
 DISCOGS_URL = "https://api.discogs.com/database/search"
-COVER_MATCH_VERSION = 1
+COVER_MATCH_VERSION = 2
 
 # Downscaled brutally before blurring. A 30-pixel-wide image blurred and scaled
 # back up is both far faster and softer than blurring at full size, and detail
@@ -139,11 +140,11 @@ def _apple_match(artist: str, title: str, album: str = "", *,
         usedforsecurity=False).hexdigest() + ".json")
     try:
         cached = json.loads(path.read_text(encoding="utf-8"))
+        if cached == {} and time.time() - path.stat().st_mtime < MISS_TTL_S:
+            return None
     except (OSError, ValueError):
         pass
     else:
-        if cached == {}:
-            return None
         if isinstance(cached, dict):
             checked = _closest([cached], artist, title, album, **_artist_context(artist_reading))
             if checked is not None:
@@ -169,6 +170,12 @@ def _apple_match(artist: str, title: str, album: str = "", *,
     return best
 
 
+def _release_title_key(title: str) -> str:
+    # Spotify can omit accents (El Fenomeno). Keep edition labels and punctuation.
+    return "".join(c for c in unicodedata.normalize("NFD", title.strip().casefold())
+                   if not unicodedata.combining(c))
+
+
 def _closest(results: list, artist: str, title: str, album: str, *,
                 artist_reading: ArtistReading | None = None):
     """Pick the result that looks like the track, or nothing.
@@ -179,6 +186,7 @@ def _closest(results: list, artist: str, title: str, album: str, *,
     want_title = fold(title)
     if not want_title:
         return None
+    want_album = _release_title_key(album)
     exact, credited = [], []
     for item in results:
         if not isinstance(item, dict):
@@ -186,14 +194,14 @@ def _closest(results: list, artist: str, title: str, album: str, *,
         relation = release_artist_relation(artist_reading or artist, item.get("artistName") or "")
         if relation in ("mismatch", "unknown") or fold(item.get("trackName")) != want_title:
             continue
-        if album and (item.get("collectionName") or "").strip().casefold() != album.casefold():
+        if album and _release_title_key(item.get("collectionName") or "") != want_album:
             continue
         pool = exact if relation in ("exact", "channel_alias") else credited
         pool.append(item)
     matches = exact or credited
     if not matches:
         return None
-    releases = {(item.get("collectionName") or "").strip().casefold() for item in matches}
+    releases = {_release_title_key(item.get("collectionName") or "") for item in matches}
     if len(releases) > 1:
         return None
     return matches[0]
@@ -244,7 +252,7 @@ def fetch_cover_discogs(artist: str, title: str, album: str = "") -> bytes | Non
             continue
         credit, _, release = (item.get("title") or "").partition(" - ")
         if (not release or release_artist_relation(artist, credit) not in ("exact", "credit")
-                or release.strip().casefold() != (album or title).strip().casefold()):
+                or _release_title_key(release) != _release_title_key(album or title)):
             continue
         url = item.get("cover_image") or ""
         # Discogs serves a generic record icon when a release has no scan.

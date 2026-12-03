@@ -256,10 +256,10 @@ Windows files new tray icons under the notification-area chevron rather than
 showing them, so look behind the `^` and drag it out if you want it visible. The
 log says when it was added.
 
-There is only ever one icon, because there is only ever one overlay: starting
-Lyrica while it is already running leaves the running one alone and says so in
-the log. Worth knowing because the overlay only appears once something is
-playing, so a launch can look as though it did nothing.
+The taskbar button and the notification-area icon use the same musical note.
+Clicking the pinned shortcut opens Lyrica. If the overlay is hidden, clicking
+the shortcut again restores the existing window. The notification-area icon
+toggles its visibility with a single click.
 
 **If you see several icons**, they are leftovers rather than copies. Windows does
 not poll the icons it draws — it drops one when a message to the owning window

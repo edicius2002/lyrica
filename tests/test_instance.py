@@ -58,12 +58,15 @@ def test_a_second_launch_does_not_build_a_second_overlay(monkeypatch):
     from lyrica import app
 
     built = []
+    shown = []
     monkeypatch.setattr(app, "setup_logging", lambda: None)
     monkeypatch.setattr(app.config, "load", lambda: None)
     monkeypatch.setattr(app.instance, "claim", lambda: False)
+    monkeypatch.setattr(app.tray, "request_show", lambda: shown.append(True))
     monkeypatch.setattr(app, "Overlay", lambda: built.append(True))
     app.main()
     assert not built, "a second overlay was built beside the first"
+    assert shown == [True]
 
 
 @pytest.mark.parametrize(("configured", "expected"), [(None, "1"), ("4", "4")])
