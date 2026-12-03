@@ -8,6 +8,7 @@ import asyncio
 import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -588,6 +589,50 @@ def test_artwork_rechecks_identity_after_resolving_an_in_flight_session(monkeypa
     session.try_get_media_properties_async = changing_media
 
     assert asyncio.run(reader._artwork(snapshot)) is None
+
+
+@pytest.mark.parametrize("switch_during_read", [False, True])
+def test_artwork_uses_the_returned_buffer_only_while_its_owner_matches(
+        monkeypatch, switch_during_read):
+    streams = pytest.importorskip("winsdk.windows.storage.streams")
+    payload = b"published thumbnail"
+
+    class Stream:
+        size = len(payload)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        async def read_async(self, _provided, _size, _options):
+            if switch_during_read:
+                session.media.title = "New song"
+            with streams.DataWriter() as writer:
+                writer.write_bytes(payload)
+                return writer.detach_buffer()
+
+    async def open_stream():
+        return Stream()
+
+    session = FakeWindowsSession("Song")
+    session.media.thumbnail = SimpleNamespace(open_read_async=open_stream)
+    wire_windows_manager(monkeypatch, FakeWindowsManager([session]))
+    reader = WindowsSessionReader()
+    snap = asyncio.run(reader._read())
+    assert asyncio.run(reader._artwork(snap)) == (None if switch_during_read else payload)
+
+
+def test_pending_artwork_read_follows_only_its_own_spotify_confirmation(monkeypatch):
+    reader = WindowsSessionReader()
+    pending = Snapshot(title="Song", observation_id="first", library_pending=True)
+    confirmed = replace(pending, library_pending=False, session_id="confirmed")
+    monkeypatch.setattr(reader, "_action", lambda _slot, _method, snap: snap)
+    reader.snapshot = confirmed
+    assert reader.read_artwork(pending) is confirmed
+    reader.snapshot = replace(confirmed, observation_id="another")
+    assert reader.read_artwork(pending) is pending
 
 
 def test_slow_player_artwork_cannot_start_overlapping_requests(monkeypatch):

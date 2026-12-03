@@ -298,21 +298,21 @@ rather than assumed ones, so that absorbs itself.
 
 ## Album covers
 
-The player's own thumbnail appears immediately, then a higher-resolution one
-replaces it. Sources are tried in order:
+The overlay withdraws the outgoing picture as soon as it observes a track
+change. The incoming card and its cover slot appear together on the first
+frame after a 32 ms lyric fade, even when the outgoing song had no lyrics.
+If the cover is still missing, the card shows a musical note. A late picture
+replaces the note as soon as it is ready.
 
-| Source | Needs | Measured on this library |
-| --- | --- | --- |
-| Discogs | a token, optional | 5 of 5 tracks, 600 px, ~1.4 s |
-| Apple catalogue search | nothing | 3 of 5 tracks, 600 px, ~0.9 s |
+Lyrica first uses a cover cached under the current matching rules. On a miss,
+it checks Apple for the artist and full title, including the album when the
+player supplies one. Discogs can supply a matching release or single when a
+token is configured. In shared-library mode the server handles catalogue lookups.
 
-Discogs leads because it measured better, not because it is fancier: same
-resolution, wider coverage, and the two tracks Apple missed were both Latin
-releases. It is slower, but a cover is fetched once per track and kept, where a
-missing cover is permanent.
-
-Apple is the fallback and earns it — no token, so it is what works when none is
-configured.
+If the catalogue has no matching picture, Lyrica requests the selected player's
+thumbnail. Windows rechecks the track after reading the image. If the thumbnail
+is missing or still belongs to the previous song, the overlay retries while
+the same track is selected.
 
 ```powershell
 setx LYRICA_DISCOGS_TOKEN "your-token-here"

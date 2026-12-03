@@ -164,7 +164,7 @@ CUT_CORRECTION_FADE_S = 0.12
 # A timed-out lookup has two deliberate visual moves: the outgoing words sink
 # into the wash before the incoming card replaces them, and lyrics that answer
 # afterwards rise from that same wash already laid out at their current time.
-OUTGOING_FADE_S = 0.25
+OUTGOING_FADE_S = 0.032  # Two 60 Hz ticks leave an intermediate lyric frame.
 LYRICS_FADE_S = 0.16
 
 
@@ -252,11 +252,9 @@ SUSPEND_GLASS_WHILE_DRAGGING = True
 # Lyrics feel late when they land exactly on the beat: you read a line as it
 # begins, so it has to be there fractionally before the voice. better-lyrics
 # settled on the same correction, and those numbers are adopted, not guessed.
-# How long the card will wait for every part of itself before going up with
-# whatever it has. One second keeps the outgoing song from lingering while a
-# slow provider continues in the background; late results are revealed through
-# CARD_ONLY instead of holding the whole transition open.
-REVEAL_WAIT_S = 1.0
+# On startup there is no outgoing card. Let the first lookup settle briefly.
+FIRST_CARD_WAIT_S = 1.0
+PLAYER_ART_RETRY_S = 15.0
 # Let the new cover and credits settle before bringing in the words.
 CARD_BEFORE_LYRICS_S = 0.25
 
@@ -353,6 +351,9 @@ class Track:
     identified: artwork.Release = field(default_factory=artwork.Release)
     cuts: sponsorblock.Cuts = field(default_factory=sponsorblock.Cuts)
     cover: bytes | None = None
+    # Keep the last known sleeve with its owner across intervening empty cards.
+    previous_covers: tuple[tuple[Snapshot, str, bytes], ...] = ()
+    retry_art_at: float | None = None
     art: tuple | None = None
     searched: bool = False
     # How long this song may take before it goes up with whatever it has. Its
@@ -370,6 +371,11 @@ class Track:
     def whole(self) -> bool:
         """Whether this song is ready to be put up as one thing."""
         return self.searched and self.lyrics_state != LYRICS_UNKNOWN
+
+    @property
+    def card_at(self) -> float:
+        """Reserve the outgoing fade interval even when there are no rows to fade."""
+        return self.deadline + OUTGOING_FADE_S if self.lyrics_at else 0.0
 
     @property
     def visible_lyrics_state(self) -> str:
@@ -839,8 +845,8 @@ class Overlay:
         # contents change width from song to song.
         self._card_y = self.chrome.px(14)
         self._thumb_size = self.chrome.px(THUMB_SIZE)
-        self._thumb_item = self.canvas.create_rectangle(
-            0, 0, 0, 0, outline="", fill="")
+        self._thumb_item = self.canvas.create_text(
+            0, 0, text="♪", font=self.f_title, fill=self.palette.artist, state="hidden")
         self._title_item = self.canvas.create_text(
             0, 0, text="", anchor="w", font=self.f_title, fill=self.palette.title)
         self._artist_item = self.canvas.create_text(
@@ -904,8 +910,8 @@ class Overlay:
         left = max(self.chrome.px(12), self.width // 2 - block // 2)
         top = self._card_y
 
-        self.canvas.coords(self._thumb_item, left, top,
-                           left + self._thumb_size, top + self._thumb_size)
+        self.canvas.coords(self._thumb_item, left + self._thumb_size // 2,
+                           top + self._thumb_size // 2)
         # Placed from the number that was just computed, not read back out of
         # the canvas. Asking where the slot ended up is a round trip whose
         # answer can lag by a frame, which put the cover a step behind the box
@@ -1072,7 +1078,7 @@ class Overlay:
         if self._library and snap.ok and snap.library_pending:
             # Key events may precede the next display tick. Start this edit at
             # the new song's offset rather than adding to the outgoing song.
-            self._observe_library_track(snap)
+            self._observe_source_track(snap)
             self._set_offset(self._loading.offset + dt, track=self._loading)
             return
         self._set_offset(self.offset + dt)
@@ -1496,6 +1502,7 @@ class Overlay:
                                   self.chrome.px(chrome_mod.CORNER_RADIUS))
                 self.beam.place(x, y)
 
+        self.canvas.itemconfigure(self._thumb_item, font=self.f_title)
         self.canvas.itemconfigure(self._title_item, font=self.f_title)
         self.canvas.itemconfigure(self._artist_item, font=self.f_artist)
         # Both text caches, and the second one is not optional. The card is
@@ -1554,7 +1561,7 @@ class Overlay:
         build = self._art_builder()
 
         def work(_cancelled):
-            return WorkerResult(gen, "art", build(data), shape_gen)
+            return WorkerResult(gen, "art", (data, build(data)), shape_gen)
 
         self._workers.submit("art", work)
 
@@ -1608,31 +1615,38 @@ class Overlay:
                 answer = result.value
                 track.identified = answer.identified
                 track.cover = answer.cover
+                track.art = None
                 track.searched = True
+                if (answer.cover is None and track.snapshot.session_id
+                        and not track.snapshot.session_ambiguous):
+                    track.retry_art_at = time.monotonic() + PLAYER_ART_RETRY_S
                 if result.shape_gen == self._shape_gen and track is not self._shown:
                     track.art = answer.art
                 elif result.shape_gen != self._shape_gen and answer.cover:
                     # The fetch is still useful; only its raster dimensions are
                     # stale. Rebuild from the bytes rather than throwing the
                     # whole late answer away after a resize.
-                    track.art = None
                     self._queue_art_build(track, answer.cover)
 
                 if track is self._shown and result.gen == self.fetch_gen:
                     self._identified = answer.identified
                     self._card_raw = None
+                    self._pending_art = None
                     if result.shape_gen == self._shape_gen and answer.art is not None:
                         self._offer_art(result.gen, result.shape_gen, answer.art)
                     elif answer.cover is None:
-                        self._pending_art = None
-                        self._forget_cover()
+                        if self._thumb_image is not None or self._backdrop_item is not None:
+                            self._forget_cover()
                 continue
 
             if result.kind == "art" and result.shape_gen == self._shape_gen:
+                data, art = result.value
+                if data != track.cover:
+                    continue  # A library refresh replaced the bytes during this resize.
                 if track is self._shown and result.gen == self.fetch_gen:
-                    self._offer_art(result.gen, result.shape_gen, result.value)
+                    self._offer_art(result.gen, result.shape_gen, art)
                 else:
-                    track.art = result.value
+                    track.art = art
 
     @staticmethod
     def _is_unnamed_reel(snap: Snapshot) -> bool:
@@ -1650,16 +1664,15 @@ class Overlay:
     def _start_fetch(self, snap: Snapshot, request: dict | None = None):
         """Begin assembling the track that is now playing.
 
-        Nothing on screen changes here. Workers return generation-stamped
-        events, the Tk thread commits them to this track, and the tick puts it
-        up in one move once it is whole — which is what lets the outgoing song
-        keep its last line and makes a half-changed panel impossible rather
-        than unlikely.
+        Workers stamp their results with this track's generation. The tick
+        withdraws the outgoing picture immediately and lets the old lyric
+        rows finish their transition before promoting the new card.
         """
         # The fade belongs to the rows still on screen. A second skip or a
         # newly confirmed Spotify identity must not brighten them again.
+        detected_at = time.monotonic()
         faded = (self._outgoing_fade_at is not None and
-                 time.monotonic() >= self._outgoing_fade_at + OUTGOING_FADE_S)
+                 detected_at >= self._outgoing_fade_at + OUTGOING_FADE_S)
         if self._lyrics_reveal_pending or faded:
             self._clear_views()
             self.line_index = -1
@@ -1677,25 +1690,38 @@ class Overlay:
         loading = Track(gen=self.fetch_gen, snapshot=snap,
                         offset=0.0 if self._library else config.saved_offset(snap.track_key()),
                         scene=SCENE_PREPARING)
-        loading.deadline = time.monotonic() + REVEAL_WAIT_S
+        loading.library_request = request
+        # A fast skip can have two different sleeves in flight: the one on
+        # screen and the fetched one that has yet to be promoted.
+        prior_covers = [(track.snapshot, (track.library_request or {}).get("external_id", ""),
+                         track.cover) for track in (previous, self._shown) if track.cover]
+        for entry in (*prior_covers, *previous.previous_covers):
+            if entry not in loading.previous_covers:
+                loading.previous_covers += (entry,)
+                if len(loading.previous_covers) == 2:
+                    break
         if self._shown.snapshot.ok:
+            loading.deadline = detected_at
             loading.lyrics_at = loading.deadline + OUTGOING_FADE_S + CARD_BEFORE_LYRICS_S
+        else:
+            loading.deadline = detected_at + FIRST_CARD_WAIT_S
+        same_session = previous.snapshot.playback_key() == snap.playback_key()
+        prior_request = previous.library_request or {}
+        confirmed = previous.snapshot.library_pending and not snap.library_pending
+        same_source = request is not None and prior_request.get("source", "") in (
+            "", request["source"])
+        if (same_session and previous.snapshot.ok and not prior_request.get("external_id")
+                and (confirmed or same_source)):
+            # Confirmation can restart lookup, but the original change owns the reveal time.
+            loading.deadline = previous.deadline
+            loading.lyrics_at = previous.lyrics_at
         self._loading = loading
 
         gen = loading.gen
 
         if self._library:
-            loading.library_request = request
             loading.edit_session = snap.observation_id or uuid.uuid4().hex
             loading.bindable = not snap.session_ambiguous
-            same_session = previous.snapshot.playback_key() == snap.playback_key()
-            if (same_session and previous.library_request and request
-                    and not previous.library_request["external_id"]
-                    and previous.library_request["source"] in ("", request["source"])):
-                # Confirming the same playback starts a lookup generation,
-                # but the original song switch still owns its visual cues.
-                loading.deadline = previous.deadline
-                loading.lyrics_at = previous.lyrics_at
             if snap.library_pending:
                 if not self._shown.snapshot.ok:
                     self._promote(SCENE_CARD_ONLY)
@@ -1762,12 +1788,14 @@ class Overlay:
 
         self._workers.submit("cuts", work)
 
-    def _start_artwork(self, loading: "Track", library_content: Content | None = None) -> None:
+    def _start_artwork(self, loading: "Track", library_content: Content | None = None, *,
+                       player_only: bool = False) -> None:
         """Fetch and prepare the cover off the render thread.
 
         Decoding an image takes long enough to drop frames if it happened
         inline, and it only needs doing once a track.
         """
+        loading.retry_art_at = None
         if not artwork.available():
             loading.searched = True
             return
@@ -1781,13 +1809,18 @@ class Overlay:
         build = self._art_builder()
         wanted = max(600, self._thumb_size * 4)
         read_artwork = self.reader.read_artwork
-        previous_cover = None
-        retry_player = is_chrome_app(snap.app) and bool(snap.session_id)
-        # Across a reel/song switch the old pixels can outlive the old title.
-        # Two tracks on the same album, on the other hand, can share a sleeve.
-        if (retry_player and self._shown.cover
-                and self._is_unnamed_reel(self._shown.snapshot) != self._is_unnamed_reel(snap)):
-            previous_cover = self._shown.cover
+        stale_covers = []
+        for owner, owner_id, pixels in loading.previous_covers:
+            same_item = (owner.playback_key() == snap.playback_key()
+                         and owner_id == (loading.library_request or {}).get("external_id", ""))
+            shared_album = (snap.artist and snap.album and snap.artist.casefold()
+                            == owner.artist.casefold() and snap.album.casefold()
+                            == owner.album.casefold())
+            if owner.app == snap.app and not same_item and not shared_album:
+                stale_covers.append(pixels)
+        current_cover = loading.cover
+        current_release = loading.identified
+        retry_player = bool(snap.session_id) and not snap.session_ambiguous
 
         def work(cancelled):
             # One cover, shown once. Fetching the good one first and only
@@ -1795,29 +1828,34 @@ class Overlay:
             # screen. Showing the local thumbnail immediately was faster, but
             # the swap to the sharp one was visible — and a cover that changes
             # under you reads worse than one that arrives a moment late.
-            data = (library_content.cover if library_content is not None else
-                    artwork.best_cover_for_candidates(candidates, album, size=wanted))
+            data = None
+            if library_content is not None:
+                data = library_content.cover or current_cover
+            elif not player_only:
+                data = artwork.best_cover_for_candidates(candidates, album, size=wanted)
             if not data and not cancelled.is_set():
                 data = read_artwork(snap)
-                # Chrome can publish the title before its Windows thumbnail, or
-                # the previous reel's read can still occupy the reader slot.
-                if retry_player:
+                # The title and thumbnail are independent Windows publications.
+                if retry_player and not player_only:
                     for delay in (0.25, 0.75, 1.5):
-                        if data and data != previous_cover:
+                        if data and data not in stale_covers:
                             break
                         if cancelled.wait(delay):
                             return None
                         data = read_artwork(snap)
-                    if data == previous_cover:
-                        data = None
+                if data in stale_covers:
+                    data = None
             if cancelled.is_set():
                 return None
             # After the cover, because the search both need has then run and its
             # answer is on disk. Kept even when no cover was found: a track can
             # be named by a catalogue that has no picture of it.
-            named = (library_content.release if library_content is not None else
-                     artwork.identify(candidates, album))
-            if named:
+            named = current_release
+            if library_content is not None:
+                named = library_content.release
+            elif not player_only:
+                named = artwork.identify(candidates, album)
+            if named and not player_only:
                 logger.info("catalogue: %s - %s (%s)", named.artist, named.title,
                             named.album or "no album")
             identified = named or artwork.Release()
@@ -1945,6 +1983,7 @@ class Overlay:
         # switched over: it kept the outgoing song's tint after the new cover
         # had already repainted everything else.
         self._clear_backing()
+        self.canvas.itemconfigure(self._thumb_item, fill=pal.artist)
         self.canvas.itemconfigure(self._title_item, fill=pal.title)
         self.canvas.itemconfigure(self._artist_item, fill=pal.artist)
         for view in self._views.values():
@@ -1953,11 +1992,15 @@ class Overlay:
 
     def _place_thumb(self) -> None:
         """Move the cover image onto the slot the layout reserved for it."""
+        show_note = self._shown is self._loading and self._shown.snapshot.ok and (
+            self._thumb_image is None)
+        self.canvas.itemconfigure(self._thumb_item, state="normal" if show_note else "hidden")
         if self._thumb_image is None:
             return
         box = self.canvas.coords(self._thumb_item)
         if len(box) >= 2:
-            self.canvas.coords(self._thumb_image, box[0], box[1])
+            half = self._thumb_size // 2
+            self.canvas.coords(self._thumb_image, box[0] - half, box[1] - half)
 
     def _promote(self, scene: str | None = None, *, fade_lyrics: bool = False) -> None:
         """Put the assembled track up — all of it, in one assignment each.
@@ -3025,10 +3068,10 @@ class Overlay:
         """Advance one text-scene fade and return (still_moving, new_start)."""
         if started is None:
             return False, None
-        elapsed = time.monotonic() - started
-        done = elapsed >= duration
+        now = time.monotonic()
+        done = now >= started + duration
         progress = motion.cubic_bezier(
-            1.0 if done else elapsed / duration, motion.RESIZE_CURVE)
+            1.0 if done else (now - started) / duration, motion.RESIZE_CURVE)
         self._fade_text_scene(progress if appearing else 1.0 - progress)
         if done:
             return False, None
@@ -3040,7 +3083,8 @@ class Overlay:
             view.set_active(False)
         if self._echo is not None:
             self._echo.set_active(False)
-        self._outgoing_fade_at = time.monotonic()
+        self._outgoing_fade_at = (self._loading.deadline if self._loading.lyrics_at
+                                  else time.monotonic())
 
     def _advance_outgoing_fade(self) -> bool:
         moving, self._outgoing_fade_at = self._advance_fade(
@@ -3136,12 +3180,15 @@ class Overlay:
             self._library_request = None
         return self._library_request
 
-    def _observe_library_track(self, snap: Snapshot) -> None:
+    def _observe_source_track(self, snap: Snapshot) -> None:
         request = self._library_observation(snap)
+        if not self._library and request and not request["external_id"]:
+            request = None
         if snap.session_ambiguous:
             self._loading.bindable = False
         if (snap.playback_key() != self._fetching_key
                 or request != self._loading.library_request
+                or snap.session_ambiguous != self._loading.snapshot.session_ambiguous
                 or snap.library_pending != self._loading.snapshot.library_pending):
             self._fetching_key = snap.playback_key()
             self._start_fetch(snap, request)
@@ -3165,17 +3212,18 @@ class Overlay:
             return
 
         snap = self.reader.snapshot
-        if self._library and snap.ok:
-            self._observe_library_track(snap)
+        if snap.ok and (self._library or (self._browser_source and is_chrome_app(snap.app))):
+            self._observe_source_track(snap)
         elif self._library:
             self._loading.bindable = False
             self._fetching_key = ""
             self._library_sample = None
             self._library_request = None
-        elif snap.ok and snap.playback_key() != self._fetching_key:
-            # Only starts the assembling. Nothing on screen moves until the new
-            # song is whole, so the one playing keeps its thumbnail, its name
-            # and its last line until there is a complete one to replace them.
+        elif not snap.ok:
+            self._fetching_key = ""
+        elif (snap.playback_key() != self._fetching_key
+              or snap.library_pending != self._loading.snapshot.library_pending
+              or snap.session_ambiguous != self._loading.snapshot.session_ambiguous):
             self._fetching_key = snap.playback_key()
             self._start_fetch(snap)
         # After observing the session change. A result for the outgoing track
@@ -3183,14 +3231,19 @@ class Overlay:
         # generation first keeps that late answer from repainting the frame we
         # deliberately froze.
         self._drain_worker_results()
+        retry_art_at = self._loading.retry_art_at
+        if (retry_art_at is not None and time.monotonic() >= retry_art_at
+                and snap.ok and snap.playback_key() == self._loading.snapshot.playback_key()):
+            self._start_artwork(self._loading, player_only=True)
         interval = SLOW_TICK_MS
         promoted = False
         if self._loading is not self._shown:
             target_scene = self._promotion_scene()
+            card_due = target_scene is not None and time.monotonic() >= self._loading.card_at
             if self._outgoing_fade_at is not None:
                 if self._advance_outgoing_fade():
                     interval = FAST_TICK_MS
-                elif target_scene is not None:
+                elif card_due:
                     # A delayed frame still gives the new card time on screen
                     # before its words begin to appear.
                     if self._loading.lyrics_at:
@@ -3207,17 +3260,21 @@ class Overlay:
                     self._clear_views()
                     self.line_index = -1
             elif (target_scene is not None and (self._views or self._echo)
+                  and (not self._loading.lyrics_at or not card_due)
                   and (snap.playing or self._loading.visible_lyrics_state != LYRICS_PRESENT)):
                 # Freeze and dissolve the old rows before mounting the next
                 # song at its own playback position, even on a warm cache hit.
                 self._begin_outgoing_fade()
                 self._advance_outgoing_fade()
                 interval = FAST_TICK_MS
-            elif target_scene is not None:
+            elif card_due:
                 self._promote(target_scene, fade_lyrics=(
                     snap.playing and self._shown.snapshot.ok
                     and self._loading.lyrics_state == LYRICS_PRESENT))
                 promoted = True
+            elif target_scene is not None:
+                # Use the same frame cadence as a visible outgoing fade.
+                interval = FAST_TICK_MS
         # Read from the shown track rather than kept as a copy of it. A song put
         # up on the deadline goes up not knowing whether it has words, and its
         # answer lands in the same `Track` a moment later — copied at the
@@ -3248,13 +3305,15 @@ class Overlay:
         # every time-based visual when playback is paused or the session drops.
         current_source = self._library is None or self._loading is self._shown
         live_transport = current_source and transport_is_live(self._shown, snap)
-        current_art_waiting = (self._pending_art is not None
-                               and self._loading is self._shown)
-        if live_transport or promoted or current_art_waiting:
-            # A promotion owns a single, atomic visual change even when the
-            # newly selected track is paused. Otherwise artwork waits with the
-            # frozen frame instead of quietly changing beneath it.
-            self._apply_art()
+        if (snap.ok and not snap.session_ambiguous and not snap.library_pending
+                and self._shown is self._loading
+                and self._shown.snapshot.playback_key() == snap.playback_key()):
+            if self._pending_art is not None:
+                self._apply_art()
+        elif self._thumb_image is not None or self._backdrop_item is not None:
+            self._forget_cover()
+        elif self._shown is not self._loading:
+            self.canvas.itemconfigure(self._thumb_item, state="hidden")
         shown = self._shown.snapshot if self._shown.snapshot.ok else snap
         card = self._card_text
         if self._shown is self._loading or not self._shown.snapshot.ok or card is None:
@@ -3421,6 +3480,11 @@ class Overlay:
         if stable_lyrics_scene and self._present_incoming_preview():
             interval = FAST_TICK_MS
 
+        if self._shown is not self._loading and self._loading.lyrics_at:
+            # Tk schedules after this frame's work. Don't add a full tick when
+            # drawing or a second skip has already used most of the fade.
+            until_card_ms = math.ceil((self._loading.card_at - time.monotonic()) * 1000)
+            interval = min(interval, max(1, until_card_ms))
         self.root.after(interval, self._tick)
 
     def _present_incoming_preview(self) -> bool:

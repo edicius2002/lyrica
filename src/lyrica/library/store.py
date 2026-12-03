@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+from lyrica.artwork import COVER_MATCH_VERSION
 from lyrica.library.contract import (
     match_spotify_observation,
     recording_key,
@@ -197,8 +198,11 @@ class Store:
                 if row is None:
                     raise KeyError("unknown job")
                 expired = row["retry_at"] and row["retry_at"] <= now
+                saved = json.loads(row["result"]) if row["result"] is not None else {}
+                trusted_cover = saved.get("cover_match_version") == COVER_MATCH_VERSION
+                expired = expired or (row["cover_hash"] and not trusted_cover)
                 if row["result"] is not None and not (expired and (refresh or row["owner"])):
-                    if row["cover_hash"]:
+                    if row["cover_hash"] and trusted_cover:
                         cover = db.execute("SELECT data FROM covers WHERE hash=?",
                                            (row["cover_hash"],)).fetchone()[0]
                     break
@@ -214,7 +218,7 @@ class Store:
                 db.execute("UPDATE recordings SET lease_until=?, owner=? WHERE id=?",
                            (now + LEASE_SECONDS, owner, row["id"]))
             return pending, (row["id"], owner, json.loads(row["observation"]))
-        response = json.loads(row["result"])
+        response = saved
         response.update(status="ready", track_id=row["track_id"], revision=row["revision"] or 0,
                         offset_ms=row["offset_ms"] or 0, retry_at=row["retry_at"],
                         cover=base64.b64encode(cover).decode("ascii") if cover else None)
@@ -232,10 +236,14 @@ class Store:
         if row is None:
             return
         old = json.loads(row["result"]) if row["result"] else {}
-        result = {"lyrics": lyrics or old.get("lyrics"),
+        result = {"cover_match_version": COVER_MATCH_VERSION,
+                  "lyrics": lyrics or old.get("lyrics"),
                   "release": release if release.get("artist") else old.get("release", release)}
         payload = json.dumps(result, ensure_ascii=False)
-        cover_hash = hashlib.sha256(cover).hexdigest() if cover else row["cover_hash"]
+        cover_hash = (row["cover_hash"] if old.get("cover_match_version") == COVER_MATCH_VERSION
+                      else None)
+        if cover:
+            cover_hash = hashlib.sha256(cover).hexdigest()
         with self.transaction() as db:
             if not db.execute("SELECT 1 FROM recordings WHERE id=? AND owner=?",
                               (recording, owner)).fetchone():

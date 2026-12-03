@@ -69,6 +69,21 @@ def test_late_cuts_refresh_the_clock_and_mark_a_discontinuity():
     assert panel._cuts_discontinuous is True
 
 
+def test_late_resize_cannot_restore_replaced_art_at_the_same_size():
+    panel = _panel()
+    panel._shown.cover = b"old thumbnail"
+    panel._art_builder = lambda: lambda _: ("old pixels", None, None)
+    jobs = []
+    panel._workers.submit = lambda _, job: jobs.append(job)
+    panel._queue_art_build(panel._shown, panel._shown.cover)
+    fresh = ("new pixels", None, None)
+    queue_result(panel, WorkerResult(7, "artwork", ArtworkResult(
+        artwork.Release(), b"new thumbnail", fresh), shape_gen=4))
+    queue_result(panel, jobs[0](threading.Event()))
+    panel._drain_worker_results()
+    assert panel._pending_art is fresh
+
+
 def test_an_abandoned_generation_cannot_mutate_either_track():
     panel = _panel()
     before = panel._shown.lyrics
@@ -125,28 +140,32 @@ def test_a_cut_correction_fades_the_landed_scene_out_of_the_wash(monkeypatch):
     assert panel._cut_fade_at is None
 
 
-@pytest.mark.parametrize(("previous_title", "reads", "expected"), [
-    ("Instagram", [b"player-art"], b"player-art"),
-    ("Instagram", [None, b"player-art"], b"player-art"),
-    ("Instagram", [b"old-cover", b"player-art"], b"player-art"),
-    ("Instagram", [b"old-cover"] * 4, None),
-    ("Other song on the album", [b"old-cover"], b"old-cover"),
+@pytest.mark.parametrize(("player", "previous_title", "previous_album", "reads", "expected"), [
+    ("Chrome", "Instagram", "", [b"player-art"], b"player-art"),
+    ("Chrome", "Instagram", "", [None, b"player-art"], b"player-art"),
+    ("Chrome", "Instagram", "", [b"old-cover", b"player-art"], b"player-art"),
+    ("Chrome", "Instagram", "", [b"old-cover"] * 4, None),
+    ("Chrome", "Other song", "Album", [b"old-cover"], b"old-cover"),
+    ("Chrome", "Other song", "", [b"old-cover", b"player-art"], b"player-art"),
+    ("Spotify.exe", "Other song", "Earlier album", [None, b"player-art"], b"player-art"),
+    ("Spotify.exe", "Other song", "Earlier album", [b"old-cover", b"player-art"], b"player-art"),
 ])
-def test_player_artwork_is_requested_for_the_loading_snapshot(monkeypatch, previous_title,
-                                                              reads, expected):
+def test_player_artwork_is_requested_for_the_loading_snapshot(
+        monkeypatch, player, previous_title, previous_album, reads, expected):
     from lyrica import app
 
     snapshot = Snapshot(
-        app="Chrome.UserData.Profile3", artist="joost klein", title="Joost - Filthy Dog", ok=True,
+        app=player, artist="joost klein", title="Joost - Filthy Dog", album="Album", ok=True,
         session_id="bound-session")
-    loading = Track(gen=3, snapshot=snapshot)
-    panel = Overlay.__new__(Overlay)
+    panel = _panel()
     panel._browser_source = None
-    panel._shown = Track(snapshot=Snapshot(app=snapshot.app, title=previous_title, ok=True),
-                         cover=b"old-cover")
+    outgoing = Snapshot(app=player, title=previous_title, album=previous_album, ok=True,
+                        artist="" if previous_title == "Instagram" else snapshot.artist)
+    panel._shown = Track(snapshot=outgoing, cover=b"old-cover")
+    panel._outgoing_fade_at = panel._lyrics_fade_at = panel._cut_fade_at = None
+    panel._lyrics_reveal_pending = False
     panel._thumb_size = 58
     panel._shape_gen = 4
-    panel._workers = TrackWorkers()
     panel._shape_changed = threading.Event()
     panel._art_builder = lambda: lambda data: ("built", data)
     received = []
@@ -156,15 +175,17 @@ def test_player_artwork_is_requested_for_the_loading_snapshot(monkeypatch, previ
     monkeypatch.setattr(app.artwork, "best_cover_for_candidates", lambda *a, **k: None)
     monkeypatch.setattr(app.artwork, "identify", lambda *a, **k: None)
 
-    panel._start_artwork(loading)
+    monkeypatch.setattr(app.config, "saved_offset", lambda _: 0)
+    monkeypatch.setattr(app, "fetch_for_candidates", lambda *_: None)
+    panel._start_fetch(snapshot)
     deadline = time.monotonic() + 5
-    while not (results := panel._workers.drain()):
+    while not panel._loading.searched:
+        panel._drain_worker_results()
         assert time.monotonic() < deadline
         time.sleep(0.005)
-    result, = results
 
+    assert panel._loading.cover == expected
     assert received == [snapshot] * len(reads)
-    assert result.value.cover == expected
 
 
 def test_same_track_in_another_session_cannot_drive_visible_lyrics():

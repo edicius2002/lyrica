@@ -1,4 +1,5 @@
 """One song at a time: what is on screen is always one song's worth."""
+import threading
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -15,6 +16,7 @@ from lyrica.sessions import Snapshot
 def _snap(title, artist, key):
     return SimpleNamespace(
         app="Player.exe", ok=True, playing=True, position=1.0, duration=200.0,
+        session_id="", session_ambiguous=False, library_pending=False, observation_id="",
         updated_at=datetime.now(UTC), live_position=lambda: 1.0,
         track_key=lambda: key, playback_key=lambda: key,
         is_browser=False, artist=artist, title=title,
@@ -45,8 +47,9 @@ def _line(panel):
 
 
 @pytest.mark.parametrize(("cover_at", "words_at", "card_at"), [
-    (0, 0, 1.25), (1, 1.5, 1.25), (1.7, 2.4, 1.25), (0, 0, 1.75),
-], ids=["warm", "cold", "late-provider", "delayed-frame"])
+    (0, 0, 0.032), (0.016, 0.282, 0.032), (1.7, 2.4, 0.032), (0, 0, 0.16),
+    (None, 0, 0.032), (float("inf"), 0, 0.032),
+], ids=["warm", "cold", "late-provider", "delayed-frame", "confirmed-miss", "still-searching"])
 def test_full_transition_schedule_for_early_on_time_and_late_results(
         panel, monkeypatch, cover_at, words_at, card_at):
     from PIL import Image
@@ -62,7 +65,8 @@ def test_full_transition_schedule_for_early_on_time_and_late_results(
                         duration=200, playing=True, ok=True, updated_at=datetime.now(UTC))
     panel._shown.snapshot = panel.reader.snapshot = outgoing
     panel._fetching_key = outgoing.playback_key()
-    monkeypatch.setattr(panel, "_browser_source", SimpleNamespace(label_for=lambda _: "YouTube"))
+    monkeypatch.setattr(panel, "_browser_source", SimpleNamespace(
+        label_for=lambda _: "YouTube", identity_for=lambda _: None))
     panel._tick()
     panel._pending_art = (Image.new("RGB", (12, 12), "red"), None, None)
     panel._apply_art()
@@ -73,13 +77,18 @@ def test_full_transition_schedule_for_early_on_time_and_late_results(
     panel._tick()  # starts the lookup and the transition clock
     size = panel.width, panel.height
     reveal_at = max(card_at + 0.25, words_at)
-    for now in (0, 0.5, 0.99, 1, 1.1, 1.24, 1.25, 1.49, 1.5, 1.7, 1.75, 2, 2.4, 2.57):
-        if 1.25 <= now < card_at:
+    frames = {0, 0.016, 0.031, 0.032, 0.16, 0.281, 0.282, 0.41, 0.5, 1.7, 2.4, 2.57}
+    for now in sorted(frames | {reveal_at}):
+        if 0.032 <= now < card_at:
             continue  # Simulate a busy Tk loop missing the normal card-swap frame.
         if now == cover_at:
             result = A.ArtworkResult(A.artwork.Release("Artist B", "Song B", "Album"), b"B",
                                      (Image.new("RGB", (12, 12), "blue"), None, None))
             queue_result(panel, A.WorkerResult(panel.fetch_gen, "artwork", result,
+                                              shape_gen=panel._shape_gen))
+        elif cover_at is None and now == 0:
+            miss = A.ArtworkResult(A.artwork.Release(), None, None)
+            queue_result(panel, A.WorkerResult(panel.fetch_gen, "artwork", miss,
                                               shape_gen=panel._shape_gen))
         if now == words_at:
             words = Lyrics(lines=[(0, "intro of B"), (5, "current line of B")], synced=True)
@@ -89,16 +98,63 @@ def test_full_transition_schedule_for_early_on_time_and_late_results(
         if now < card_at:
             assert panel.canvas.itemcget(panel._title_item, "text") == "Traductor"
             assert panel.canvas.itemcget(panel._artist_item, "text") == "Tiago PZK · YouTube"
-            assert panel._thumb_photo is outgoing_cover and _line(panel) == "last of A"
-            assert panel._outgoing_fade_at == (1 if now >= 1 else None)
+            assert panel._thumb_photo is None and _line(panel) == "last of A"
+            assert panel.canvas.itemcget(panel._thumb_item, "state") == "hidden"
+            assert panel._outgoing_fade_at == 0
         else:
             assert panel.canvas.itemcget(panel._title_item, "text") == "Song B"
             assert panel.canvas.itemcget(panel._artist_item, "text") == "Artist B"
             assert panel._thumb_photo is not outgoing_cover
-            assert (panel._thumb_photo is not None) == (now >= cover_at)
+            has_picture = cover_at is not None and now >= cover_at
+            assert (panel._thumb_photo is not None) == has_picture
+            assert panel.canvas.itemcget(panel._thumb_item, "state") == (
+                "hidden" if has_picture else "normal")
             assert _line(panel) == ("current line of B" if now >= reveal_at else None)
             if now == reveal_at:
                 assert panel._lyrics_fade_at == now
+
+
+@pytest.mark.parametrize("cached", [True, False])
+@pytest.mark.parametrize("pending_identity", [False, True])
+def test_card_without_outgoing_lyrics_uses_the_same_cover_cue(
+        panel, monkeypatch, cached, pending_identity):
+    from PIL import Image
+
+    from lyrica import app as A
+
+    now = 10.0
+    monkeypatch.setattr(A, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(panel.root, "after", lambda *_: None)
+    monkeypatch.setattr(panel._workers, "submit", lambda *_: None)
+    panel._clear_views()
+    panel._shown.lyrics = None
+    panel._shown.lyrics_state = A.LYRICS_ABSENT
+    panel._forget_cover()
+    song = Snapshot(app="Spotify.exe", title="Song B", artist="Artist B", observation_id="B",
+                    session_id="confirmed", playing=True, ok=True)
+    panel.reader.snapshot = (replace(song, session_id="pending", library_pending=True)
+                             if pending_identity else song)
+    panel._tick()
+    if pending_identity:
+        now = 10.01
+        panel.reader.snapshot = song
+        panel._tick()
+    if cached:
+        art = (Image.new("RGB", (12, 12), "blue"), None, None)
+        queue_result(panel, A.WorkerResult(panel.fetch_gen, "artwork",
+                                          A.ArtworkResult(A.artwork.Release(), b"B", art),
+                                          panel._shape_gen))
+    for frame_time in (10.016, 10.031):
+        now = frame_time
+        panel._tick()
+        assert panel._shown is not panel._loading
+        assert panel._thumb_photo is None
+        assert panel.canvas.itemcget(panel._thumb_item, "state") == "hidden"
+    now = 10.032
+    panel._tick()
+    assert panel._shown is panel._loading
+    assert (panel._thumb_photo is not None) == cached
+    assert panel.canvas.itemcget(panel._thumb_item, "state") == ("hidden" if cached else "normal")
 
 
 @pytest.mark.parametrize("words_at", [0.0, 2.0], ids=["cached", "late"])
@@ -115,12 +171,11 @@ def test_secondary_line_fades_in_only_once_on_song_change(panel, monkeypatch, wo
     panel._tick()
     words = Lyrics(lines=[(0, "previous"), (5, "current"), (9, "upcoming"), (18, "later")],
                   synced=True)
-    reveal_at = max(1.5, words_at)
+    reveal_at = max(A.OUTGOING_FADE_S + A.CARD_BEFORE_LYRICS_S, words_at)
     contrasts = []
-    frames = {0, 100, 125, int(words_at * 100)}
-    frames.update(range(int(reveal_at * 100), int(reveal_at * 100) + 45))
-    for frame in sorted(frames):
-        now = frame / 100
+    frames = {0, A.OUTGOING_FADE_S, words_at}
+    frames.update(reveal_at + step / 100 for step in range(45))
+    for now in sorted(frames):
         if now == words_at:
             queue_result(panel, A.WorkerResult(panel.fetch_gen, "lyrics", words))
         panel._tick()
@@ -197,28 +252,28 @@ def test_spotify_transition_uses_cached_lyrics_before_resizing(panel, tmp_path, 
         panel._tick()
         assert not panel._compact and panel._collapse is None
         assert _line(panel) == "last of A"
-        assert panel._outgoing_fade_at is None
+        assert panel._outgoing_fade_at == now
         start = now
         if not confirmed_after_fade:
-            now = start + 0.4
+            now = start + 0.008
             panel.reader.snapshot = song
             panel._tick()
             client._writes.join()
-        now = start + 1
+        now = start + 0.016
         panel._tick()
-        assert panel._outgoing_fade_at == now and _line(panel) == "last of A"
-        now = start + 1.26
+        assert panel._outgoing_fade_at == start and _line(panel) == "last of A"
+        now = start + 0.033
         panel._tick()
         assert panel._shown.snapshot.title == "B"
         if confirmed_after_fade:
-            now = start + 1.3
+            now = start + 0.06
             panel.reader.snapshot = song
             panel._tick()
             client._writes.join()
             panel._tick()
         assert panel._lyrics_state == A.LYRICS_UNKNOWN and _line(panel) is None
         assert (panel.width, panel.height) == full and panel._collapse is None
-        now = start + 1.52
+        now = start + 0.29
         panel._tick()
         if has_lyrics:
             assert not panel._compact and panel._collapse is None
@@ -248,7 +303,7 @@ def test_browser_source_follows_the_displayed_session_and_expires(overlay, monke
     monkeypatch.setattr(overlay.reader, "snapshot", snap)
     monkeypatch.setattr(overlay.root, "after", lambda *_: None)
     labels = iter([site, ""])
-    receiver = SimpleNamespace(label_for=lambda _: next(labels))
+    receiver = SimpleNamespace(label_for=lambda _: next(labels), identity_for=lambda _: None)
     monkeypatch.setattr(overlay, "_browser_source", receiver)
     overlay._tick()
     expected_artist = f"SIX SEX · {display}" if display else "SIX SEX"
@@ -345,13 +400,15 @@ def test_a_new_song_loads_its_own_remembered_offset(panel, monkeypatch):
     assert panel._loading.offset == 0.75
     assert panel._shown.scene == A.SCENE_OUTGOING
     assert panel._loading.scene == A.SCENE_PREPARING
-    assert started_at + 1.0 <= panel._loading.deadline <= finished_at + 1.0
+    assert started_at <= panel._loading.deadline <= finished_at
 
 
 def test_a_rapid_second_skip_cancels_the_first_transition_deadline(panel, monkeypatch):
     from lyrica import app as A
 
-    panel._outgoing_fade_at = time.monotonic() - A.OUTGOING_FADE_S
+    now = 20.0
+    monkeypatch.setattr(A, "time", SimpleNamespace(monotonic=lambda: now))
+    panel._outgoing_fade_at = now - 2 * A.OUTGOING_FADE_S
     monkeypatch.setattr(A, "fetch_for_candidates", lambda *_args: None)
     monkeypatch.setattr(panel, "_start_artwork", lambda _track: None)
     monkeypatch.setattr(panel, "_start_cuts", lambda _track: None)
@@ -360,7 +417,7 @@ def test_a_rapid_second_skip_cancels_the_first_transition_deadline(panel, monkey
 
     assert panel._outgoing_fade_at is None
     assert panel._loading.snapshot.track_key() == "k|C"
-    assert panel._loading.deadline > time.monotonic()
+    assert panel._loading.card_at == now + A.OUTGOING_FADE_S
     assert panel._loading.scene == A.SCENE_PREPARING
 
 
@@ -379,9 +436,12 @@ def test_skipping_again_mid_fade_keeps_the_outgoing_rows_fading(panel, monkeypat
     panel.reader.snapshot = snap
     panel._tick()
     assert panel._outgoing_fade_at == fade and _line(panel) == "last of A"
-    now += A.OUTGOING_FADE_S
+    now = fade + A.OUTGOING_FADE_S
     panel._tick()
     assert not panel._views and panel._shown is not panel._loading
+    now = panel._loading.card_at
+    panel._tick()
+    assert not panel._views and panel._shown is panel._loading
     assert panel._collapse is None and not panel._compact
 
 
@@ -412,8 +472,106 @@ def test_a_song_with_no_cover_does_not_wear_the_last_one(panel):
     panel._promote()
     assert panel._backdrop_item is None
     assert panel._thumb_photo is None
+    assert panel.canvas.itemcget(panel._thumb_item, "state") == "normal"
+    assert panel.canvas.itemcget(panel._thumb_item, "text") == "♪"
     assert previous_sleeve not in panel.canvas.find_all()
     assert panel._shown.cover is None
+
+
+def test_missing_player_art_recovers_after_promotion_and_survives_library_refresh(
+        overlay, monkeypatch):
+    from test_artwork import encoded
+
+    from lyrica import app as A
+    from lyrica.library.client import Content, Update
+
+    snap = Snapshot(app="Spotify.exe", artist="Artist", title="Song", ok=True, session_id="song")
+    overlay.reader.snapshot = snap
+    overlay._fetching_key = snap.playback_key()
+    overlay._loading = A.Track(gen=overlay.fetch_gen, snapshot=snap)
+    overlay._promote()
+    release = A.artwork.Release("Artist", "Song", "Album")
+    queue_result(overlay, A.WorkerResult(overlay.fetch_gen, "artwork",
+                                         A.ArtworkResult(release, None, None), overlay._shape_gen))
+    now = time.monotonic()
+    monkeypatch.setattr(A, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(overlay.root, "after", lambda *_: None)
+    monkeypatch.setattr(overlay._workers, "submit", lambda _, job: queue_result(
+        overlay, job(threading.Event())))
+    cover = encoded(64, 64)
+    reads = []
+    monkeypatch.setattr(overlay.reader, "read_artwork", lambda snap: reads.append(snap) or cover)
+    monkeypatch.setattr(A.artwork, "best_cover_for_candidates", lambda *_a, **_kw: pytest.fail())
+    monkeypatch.setattr(A.artwork, "identify", lambda *_a: pytest.fail())
+    overlay._tick()
+    assert not reads and overlay._thumb_photo is None
+    now += A.PLAYER_ART_RETRY_S
+    overlay._tick()
+    overlay._tick()
+    assert reads == [snap] and overlay._shown.cover == cover
+    assert overlay._thumb_photo is not None
+
+    update = Update(overlay.fetch_gen, 0, Content(None, release, None, A.sponsorblock.Cuts()))
+    monkeypatch.setattr(overlay, "_library", SimpleNamespace(updates=lambda: [update]))
+    overlay._drain_worker_results()
+    overlay._apply_art()
+    assert reads == [snap] and overlay._shown.cover == cover
+    assert overlay._thumb_photo is not None
+
+
+def test_new_browser_item_with_identical_metadata_withdraws_the_shown_cover(panel, monkeypatch):
+    from PIL import Image
+
+    from lyrica.browser_source import BrowserIdentity
+
+    song = Snapshot(app="Chrome", artist="Artist", title="Song", duration=120,
+                    ok=True, playing=True, session_id="unchanged")
+    origin = BrowserIdentity("youtube", "aaaaaaaaaaa")
+    monkeypatch.setattr(panel, "_browser_source", SimpleNamespace(
+        identity_for=lambda _: origin, label_for=lambda _: origin.label))
+    monkeypatch.setattr(panel.root, "after", lambda *_: None)
+    monkeypatch.setattr(panel._workers, "submit", lambda *_: None)
+    panel.reader.snapshot = song
+    panel._tick()
+    panel._promote()
+    panel._pending_art = (Image.new("RGB", (12, 12), "red"), None, None)
+    panel._apply_art()
+    assert panel._thumb_photo is not None
+    gen = panel.fetch_gen
+    origin = BrowserIdentity("youtube", "bbbbbbbbbbb")
+    panel._library_check_at = 0
+    panel._tick()
+    assert panel.fetch_gen > gen
+    assert panel._thumb_photo is None
+
+
+@pytest.mark.parametrize("empty_middle_card", [True, False])
+def test_rapid_skips_reject_both_displayed_and_intermediate_sleeves(
+        panel, monkeypatch, empty_middle_card):
+    from lyrica import artwork
+
+    def song(title):
+        return Snapshot(app="Chrome", artist="Artist", title=title, ok=True, session_id=title)
+
+    jobs = {}
+    monkeypatch.setattr(panel._workers, "submit", jobs.__setitem__)
+    monkeypatch.setattr(artwork, "best_cover_for_candidates", lambda *a, **k: None)
+    monkeypatch.setattr(artwork, "identify", lambda *_: None)
+    monkeypatch.setattr(panel, "_art_builder", lambda: lambda data: (data, None, None))
+    panel._shown.snapshot = song("A")
+    panel._shown.cover = b"A"
+    panel._start_fetch(song("B"))
+    reads = [b"A", b"C"]
+    if empty_middle_card:
+        panel._promote()
+    else:
+        panel._loading.cover = b"B"
+        reads.insert(0, b"B")
+    answers = iter(reads)
+    monkeypatch.setattr(panel.reader, "read_artwork", lambda _: next(answers))
+    panel._start_fetch(song("C"))
+    cancel = SimpleNamespace(is_set=lambda: False, wait=lambda _: False)
+    assert jobs["artwork"](cancel).value.cover == b"C"
 
 
 def test_reel_thumbnail_is_cleared_if_song_art_cannot_be_drawn_yet(panel, monkeypatch):
@@ -436,6 +594,7 @@ def test_reel_thumbnail_is_cleared_if_song_art_cannot_be_drawn_yet(panel, monkey
     monkeypatch.setattr(panel, "_dragging", False)
     panel._apply_art()
     assert panel._thumb_image in panel.canvas.find_all()
+    assert panel.canvas.itemcget(panel._thumb_item, "state") == "hidden"
 
 
 def test_cached_query_cannot_restore_the_repeated_video_credit(overlay):
