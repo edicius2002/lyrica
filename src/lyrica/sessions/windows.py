@@ -109,6 +109,8 @@ class WindowsSessionReader(SessionReader):
     async def _seek(self, seconds: float, snapshot: Snapshot | None = None,
                     check=None) -> bool:
         expected = snapshot or self.snapshot
+        if expected.library_pending:
+            return False
         session = await self._resolve_session(expected, check)
         if session is None:
             return False
@@ -458,8 +460,9 @@ class WindowsSessionReader(SessionReader):
     def _current_observation(self, snapshot: Snapshot) -> bool:
         if not snapshot.observation_id:
             return True
-        return (not snapshot.library_pending and self._spotify_session is not None
+        return (self._spotify_session is not None
                 and self._spotify is not None
+                and not self._spotify.awaiting_media
                 and self._spotify.observation_id == snapshot.observation_id)
 
     async def _matching_media(self, session, snapshot: Snapshot, check=None):

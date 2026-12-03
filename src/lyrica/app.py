@@ -1636,7 +1636,8 @@ class Overlay:
                 track.identified = answer.identified
                 track.cover = answer.cover
                 if (answer.from_player and answer.cover and self._library and track.bindable
-                        and track is self._loading and track.library_request):
+                        and track is self._loading and track.library_request
+                        and not track.snapshot.library_pending):
                     self._library.save_player_cover(track.library_request, answer.cover)
                 track.art = None
                 track.searched = True
@@ -1747,6 +1748,8 @@ class Overlay:
             loading.edit_session = snap.observation_id or uuid.uuid4().hex
             loading.bindable = not snap.session_ambiguous
             if snap.library_pending:
+                if snap.session_id and loading.bindable:
+                    self._start_artwork(loading, player_only=True)
                 if not self._shown.snapshot.ok:
                     self._promote(SCENE_CARD_ONLY)
                 return
@@ -1825,6 +1828,7 @@ class Overlay:
             return
 
         snap = loading.snapshot
+        player_only = player_only or snap.library_pending
         candidates = self._lookup_candidates(snap)
         album = snap.album
         shape_gen = self._shape_gen
@@ -3337,7 +3341,7 @@ class Overlay:
         # every time-based visual when playback is paused or the session drops.
         current_source = self._library is None or self._loading is self._shown
         live_transport = current_source and transport_is_live(self._shown, snap)
-        if (snap.ok and not snap.session_ambiguous and not snap.library_pending
+        if (snap.ok and not snap.session_ambiguous
                 and self._shown is self._loading
                 and self._shown.snapshot.playback_key() == snap.playback_key()):
             if self._pending_art is not None:
