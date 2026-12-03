@@ -10,6 +10,7 @@ everywhere for the platform selection to run at all.
 import asyncio
 import hashlib
 import logging
+import os
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC
 
+from lyrica.browser_source import is_chrome_app
 from lyrica.library.contract import is_spotify_app
 from lyrica.sessions.base import SessionReader, Snapshot
 from lyrica.sessions.notifications import WindowsSessionNotifications
@@ -82,6 +84,7 @@ class WindowsSessionReader(SessionReader):
         self._artwork_slot = threading.Lock()
         self._seek_slot = threading.Lock()
         self._selector = StableSessionSelector()
+        self._prefer_chrome = os.getenv("LYRICA_PREFER_CHROME", "").strip() == "1"
         self._previous_sessions: list[Snapshot] = []
         self._spotify: SpotifyObservation | None = None
         self._spotify_session = None
@@ -271,6 +274,10 @@ class WindowsSessionReader(SessionReader):
             cache = None
         records = await self._records(sessions, cache)
         self._retain_continuation([snapshot for _, snapshot, _ in records])
+        if self._prefer_chrome:
+            chrome = [row for row in records if row[1].playing and is_chrome_app(row[1].app)]
+            if chrome:
+                records = chrome
         if not records:
             self._selector.choose([])
             self._spotify_session = None

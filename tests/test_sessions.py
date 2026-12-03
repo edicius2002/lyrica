@@ -340,6 +340,20 @@ def test_two_playing_windows_sessions_do_not_flip_when_enumeration_reorders(monk
     assert first.session_id == second.session_id
 
 
+def test_preferred_chrome_takes_over_only_while_playing(monkeypatch):
+    chrome = FakeWindowsSession("Blessings", app="Chrome.UserData.Profile3", status="PAUSED")
+    spotify = FakeWindowsSession("Me Voy Enamorando", app="Spotify.exe")
+    manager = FakeWindowsManager([chrome, spotify])
+    wire_windows_manager(monkeypatch, manager)
+    monkeypatch.setenv("LYRICA_PREFER_CHROME", "1")
+    reader = WindowsSessionReader()
+    assert asyncio.run(reader._read()).title == spotify.media.title
+    chrome.status = "PLAYING"
+    assert asyncio.run(reader._read()).title == chrome.media.title
+    chrome.status = "PAUSED"
+    assert asyncio.run(reader._read()).title == spotify.media.title
+
+
 @pytest.mark.parametrize("current_title", ["A", "B"])
 def test_windows_current_breaks_playing_tie_then_selection_sticks(monkeypatch, current_title):
     manager = FakeWindowsManager([FakeWindowsSession("A"), FakeWindowsSession("B")])

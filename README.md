@@ -40,6 +40,10 @@ primary cover source and needs no key.
 
 Play something and the overlay appears at the bottom center of the screen.
 
+On Windows, set `LYRICA_PREFER_CHROME=1` to follow Chrome when it and another
+player both report playback. When Chrome pauses, Lyrica follows the remaining
+playing session. You can set this for one launch or in Lyrica's `.env`.
+
 | Action | Control |
 |---|---|
 | Move the overlay | Drag with the mouse |
