@@ -16,6 +16,7 @@ import logging.handlers
 import math
 import os
 import re
+import sys
 import threading
 import time
 import tkinter as tk
@@ -26,6 +27,7 @@ from tkinter import font as tkfont
 from typing import ClassVar
 
 from lyrica import (
+    APP_ICON,
     artwork,
     autostart,
     config,
@@ -630,8 +632,12 @@ class Overlay:
         scale_hint = self._dpi_scale * self._size
 
         self.root = tk.Tk()
+        if sys.platform == "win32":
+            self.root.withdraw()
         self.root.title("Lyrica")
         self.root.overrideredirect(True)
+        if sys.platform == "win32":
+            self.root.iconbitmap(str(APP_ICON))
         self.root.attributes("-topmost", True)
 
         # Chrome decides how the window composites, and everything visual
@@ -692,6 +698,11 @@ class Overlay:
                                 highlightthickness=0, borderwidth=0)
         self.canvas.pack(fill="both", expand=True)
 
+        if sys.platform == "win32":
+            from lyrica.chrome import windows
+            windows.show_in_taskbar(self.root)
+            self.root.deiconify()
+
         # Only now that the window is its final size: the region is in device
         # pixels and clips whatever it was applied to.
         self.root.update_idletasks()
@@ -749,6 +760,7 @@ class Overlay:
 
     ACTIONS: ClassVar[dict] = {
         "toggle": lambda self: self._toggle_visible(),
+        "show": lambda self: self._show_from_launcher(),
         "quit": lambda self: self._close(),
         "autostart": lambda self: self._toggle_autostart(),
         # Named with nothing to call. This table is also the list of actions the
@@ -1312,6 +1324,13 @@ class Overlay:
             self._restyle()
 
     # --- showing and hiding ---
+    def _show_from_launcher(self) -> None:
+        if self._hidden:
+            self._toggle_visible()
+        else:
+            self.root.deiconify()
+        self.root.lift()
+
     def _toggle_visible(self) -> None:
         """Put the overlay away, or bring it back.
 
@@ -3764,7 +3783,8 @@ def main():
     # Before the window, because a second overlay is a second always-on-top
     # panel over the same lyrics and a second icon in the notification area.
     if not instance.claim():
-        logger.info("Lyrica is already running; leaving the overlay to it")
+        tray.request_show()
+        logger.info("Lyrica is already running; requested its overlay")
         return
     try:
         # Before anything reads a token: the .env is the fallback for values that
