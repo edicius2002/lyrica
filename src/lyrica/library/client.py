@@ -66,6 +66,7 @@ class Update:
     offset_ms: int
     content: Content | None  # None means only the offset changed.
     pending: bool = False
+    partial: str | None = None
 
 
 def _lyrics_pending(reply):
@@ -297,7 +298,7 @@ class ClientStore:
                        (_nudged(offset, row["delta"]), revision, pending))
         db.execute("UPDATE edits SET track=?,basis=NULL WHERE track=?", (key, pending))
 
-    def remember(self, request, reply, *, content=False, checked_track=None):
+    def remember(self, request, reply, *, content=False, partial=False, checked_track=None):
         revision, offset = reply["revision"], reply["offset_ms"]
         if type(revision) is not int or revision < 0 or type(offset) is not int:
             raise ValueError("invalid library offset")
@@ -305,7 +306,7 @@ class ClientStore:
             key = source_track_key(request)
             metadata = _spotify_key(request)
             cache_key = self.cache_key(request)
-            if content:
+            if content or partial:
                 if metadata:
                     key = reply["track_id"]
                     if key is None and reply.get("identity_ambiguous") is not True:
@@ -318,8 +319,9 @@ class ClientStore:
                         cache_key = "spotify/" + key
                 elif reply["track_id"] != key:
                     raise ValueError("library returned a different source track")
-                db.execute("INSERT OR REPLACE INTO answers VALUES (?,?)",
-                           (cache_key, json.dumps(reply, separators=(",", ":"))))
+                if content:
+                    db.execute("INSERT OR REPLACE INTO answers VALUES (?,?)",
+                               (cache_key, json.dumps(reply, separators=(",", ":"))))
             elif metadata:
                 alias = self._alias(db, request)
                 key = alias[0] if alias else None
@@ -551,16 +553,21 @@ class LibraryClient:
                 raise OSError(f"library returned HTTP {response.status_code}")
             return response.status_code, response.json()
 
-    def _resolve(self, request, cancelled):
+    def _resolve(self, request, cancelled, on_partial=None):
         if _spotify_key(request) and "track_number" not in request:
             # Persisted observations from older desktops predate metadata matching.
             request = dict(request, track_number=0)
         status, reply = self._api("POST", "/v1/resolve", request)
         while status == 202 and not self._stop.is_set():
+            if on_partial and reply.get("partial") and not cancelled.is_set():
+                self.store.remember(request, reply, partial=True)
+                on_partial(reply["partial"])
+                on_partial = None  # Only the first asset precedes the final response.
             if cancelled.wait(0.4):
                 return None
             job = quote(reply["job_id"], safe="")
-            status, reply = self._api("GET", "/v1/jobs/" + job)
+            query = "?progress=1" if on_partial and reply.get("progress") else ""
+            status, reply = self._api("GET", "/v1/jobs/" + job + query)
         if status != 200:
             raise OSError("library lookup did not complete")
         content = Content.parse(reply)
@@ -636,6 +643,13 @@ class LibraryClient:
         cached = self.store.cached(request)
         key = self.store.cache_key(request)
         delay = 1
+
+        def preview(fields):
+            kind = "lyrics" if "lyrics" in fields else "artwork"
+            data = {"lyrics": None, "release": {}, "cover": None} | fields
+            self._updates.put(Update(gen, self.store.offset(request), Content.parse(data),
+                                     pending=kind == "artwork", partial=kind))
+
         while not cancelled.is_set() and not self._stop.is_set():
             try:
                 track = self.store.remote_track(request)
@@ -649,7 +663,7 @@ class LibraryClient:
                              >= _CHECK_REVISION_S)
                 if (not cached or needs_binding or old_cover or self.store.pending_nudge(request)
                         or (retry and time.time() >= retry)):
-                    resolved = self._resolve(request, cancelled)
+                    resolved = self._resolve(request, cancelled, preview)
                     if resolved is None:
                         return
                     cached, content = resolved

@@ -36,6 +36,126 @@ def hit():
     return ProviderOutcome.hit(Lyrics(lines=[(1.0, "first")], synced=True, source="test"))
 
 
+@pytest.mark.parametrize("first", ["lyrics", "cover"])
+def test_client_receives_first_asset_while_other_is_blocked(tmp_path, monkeypatch, first):
+    from lyrica.library.client import LibraryClient
+
+    gate = threading.Event()
+    started = threading.Event()
+
+    def asset(kind, result):
+        if kind != first:
+            started.set()
+            gate.wait(8)
+        return result
+
+    monkeypatch.setattr(providers, "fetch_for_candidates",
+                        lambda *a, **kw: asset("lyrics", hit().lyrics))
+    monkeypatch.setattr(artwork, "best_cover_for_candidates",
+                        lambda *a, **kw: asset("cover", b"sleeve"))
+    monkeypatch.setattr(artwork, "identify", lambda *a: artwork.Release("Artist", "Song"))
+    monkeypatch.setattr(sponsorblock, "cuts_for", lambda _: sponsorblock.Cuts(((0, 2),)))
+    service = Library(Store(tmp_path / "remote.sqlite"), video_cuts=True)
+    request = observation()
+    service.store.register(request)
+    service.store.set_offset(source_track_key(request), dict(
+        expected_revision=0, offset_ms=750, operation_id="saved"))
+    with make_server(service, "test", 0) as http:
+        server = threading.Thread(target=http.serve_forever, daemon=True)
+        server.start()
+        client = LibraryClient(f"http://127.0.0.1:{http.server_port}", "test", tmp_path)
+        cancel = threading.Event()
+        watch = threading.Thread(target=client.watch, args=(1, request, cancel))
+        watch.start()
+        try:
+            assert started.wait(2)
+            deadline = time.monotonic() + 2
+            while True:
+                early = next(client.updates(), None)
+                if early:
+                    break
+                assert time.monotonic() < deadline, "first asset waited for the other lookup"
+                time.sleep(0.01)
+            if first == "lyrics":
+                assert early.content.lyrics.lines == [(1, "first")]
+                assert early.content.cuts.spans == ((0, 2),)
+            else:
+                assert early.content.cover == b"sleeve" and early.pending
+            assert early.offset_ms == 750
+            assert client.store.cached(request) is None
+            status, job = service.resolve(request)
+            assert status == 202
+            status, legacy = service.poll(job["job_id"])
+            assert status == 202 and "partial" not in legacy
+            gate.set()
+            deadline = time.monotonic() + 2
+            while not (final := client.store.cached(request)):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert final["lyrics"]["lines"] == [[1, "first"]]
+            assert base64.b64decode(final["cover"]) == b"sleeve"
+        finally:
+            gate.set()
+            cancel.set()
+            watch.join(3)
+            client.close()
+            http.shutdown()
+            server.join()
+            service.close()
+
+
+def test_cover_outage_backs_off_across_restart_then_recovers(tmp_path, monkeypatch):
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(providers, "fetch_for_candidates", lambda *a, **kw: hit().lyrics)
+    monkeypatch.setattr(artwork, "identify", lambda *a: artwork.Release())
+    monkeypatch.setattr(artwork, "fetch_cover_discogs", lambda *a: None)
+    calls = []
+
+    def apple(*a, **kw):
+        calls.append(1)
+        if len(calls) <= 2:
+            raise artwork.Unreachable
+        return b"back online"
+
+    monkeypatch.setattr(artwork, "fetch_cover", apple)
+    clock = time.time()
+    monkeypatch.setattr(time, "time", lambda: clock)
+    for delay in (30, 60, 0):
+        service = Library(Store(tmp_path / "pi.db"))
+        try:
+            reply = ready(service, observation())
+            assert reply["lyrics"]["lines"] == [[1, "first"]]
+            if delay:
+                assert reply["retry_at"] == clock + delay
+                assert ready(service, observation()) == reply
+                clock += delay + 1
+            else:
+                assert reply["retry_at"] == 0
+                assert base64.b64decode(reply["cover"]) == b"back online"
+        finally:
+            service.close()
+    assert len(calls) == 3
+
+
+def test_lyric_refresh_respects_confirmed_cover_miss(tmp_path, simulated, monkeypatch):
+    calls = []
+    monkeypatch.setattr(artwork, "best_cover_for_candidates", lambda *a, **kw: calls.append(1))
+    simulated.outcome = ProviderOutcome.unavailable(retry_after=90)
+    clock = time.time()
+    monkeypatch.setattr(time, "time", lambda: clock)
+    monkeypatch.setattr(providers, "_wall_time", lambda: clock)
+    service = Library(Store(tmp_path / "pi.db"))
+    try:
+        assert ready(service, observation())["retry_at"] == clock + 90
+        due = clock + artwork.MISS_TTL_S
+        clock += 91
+        simulated.outcome = hit()
+        recovered = ready(service, observation())
+        assert recovered["lyrics"] and recovered["retry_at"] == due and calls == [1]
+    finally:
+        service.close()
+
+
 def test_legacy_cover_is_withheld_and_rechecked_on_resolve(tmp_path, simulated, monkeypatch):
     from lyrica.library.client import Content
 
@@ -47,7 +167,7 @@ def test_legacy_cover_is_withheld_and_rechecked_on_resolve(tmp_path, simulated, 
         assert offline.lyrics and offline.cover is None
         with lib.store.transaction() as db:
             db.execute("UPDATE recordings SET result=json_remove(result,'$.cover_match_version')")
-        monkeypatch.setattr(artwork, "best_cover_for_candidates", lambda *_: None)
+        monkeypatch.setattr(artwork, "best_cover_for_candidates", lambda *a, **kw: None)
         updated = ready(lib, observation())
         assert updated["cover"] is None and updated["lyrics"] == first["lyrics"]
     finally:
@@ -70,7 +190,7 @@ def simulated(monkeypatch):
     provider = Provider()
     provider.outcome = hit()
     monkeypatch.setattr(providers, "PROVIDERS", [provider])
-    monkeypatch.setattr(artwork, "best_cover_for_candidates", lambda *a: b"cover")
+    monkeypatch.setattr(artwork, "best_cover_for_candidates", lambda *a, **kw: b"cover")
     monkeypatch.setattr(artwork, "identify", lambda *a: artwork.Release("Artist", "Song", "Album"))
     return provider
 

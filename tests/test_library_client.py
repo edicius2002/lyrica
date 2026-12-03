@@ -63,6 +63,26 @@ def test_default_local_mode_requires_no_library_url_or_token(monkeypatch):
     assert LibraryClient.configured() is None
 
 
+def test_previous_pi_service_can_finish_a_new_clients_watch(tmp_path, monkeypatch):
+    req = song()
+    paths = []
+
+    def api(self, method, path, payload=None):
+        paths.append(path)
+        if method == "POST":
+            return 202, {"status": "pending", "job_id": "a" * 64}
+        return 200, ready(req)
+
+    monkeypatch.setattr(LibraryClient, "_api", api)
+    client = LibraryClient("http://127.0.0.1", "test", tmp_path)
+    try:
+        update = wait_for_content(client, req, 1, lambda u: u.content and not u.pending)
+        assert update.content.release.album == "Album"
+        assert paths == ["/v1/resolve", "/v1/jobs/" + "a" * 64]
+    finally:
+        client.close()
+
+
 @pytest.mark.parametrize(("url", "token"), [
     ("http://127.0.0.1:43830", ""), ("http://localhost", "bad\x00token"),
     ("http://example.com:43830", "test"), ("http://@127.0.0.1", "test"),

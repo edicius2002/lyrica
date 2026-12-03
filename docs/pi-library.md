@@ -22,6 +22,10 @@ El puerto 43829 recibe las lecturas de la extensión. El puerto 43830 es el extr
 
 ## Datos y recuperación
 
+En una primera reproducción, la Pi busca la letra y la portada de catálogo en paralelo. Windows puede mostrar la primera que llegue mientras espera la otra. La letra usa el ajuste de la pista y, cuando están habilitados, los cortes del vídeo. La respuesta completa queda guardada en Windows para la siguiente reproducción. Si solo se ha actualizado uno de los dos equipos, la biblioteca sigue entregando la respuesta completa.
+
+Si falla la conexión con el catálogo de portadas, la Pi programa un nuevo intento a partir de los 30 segundos. Las caídas consecutivas duplican la espera hasta un máximo de 30 minutos. Una búsqueda completada sin coincidencias conserva su plazo de 14 días. Los reintentos se hacen mientras se escucha la pista o cuando vuelve a reproducirse.
+
 - **Pi.** La base principal es `data/library.sqlite3`. Guarda grabaciones, registros por fuente, resultados de letras, estados de los proveedores, portadas asociadas, ajustes y sus revisiones. Las búsquedas de catálogo y sus archivos auxiliares viven en `data/runtime/`.
 - **Windows.** La copia local y la cola de ajustes están bajo `%LOCALAPPDATA%\Lyrica\library\` por defecto. El ajuste se aplica en el PC. El cliente reintenta al recuperar la conexión y conserva las dos versiones de un ajuste en conflicto hasta la siguiente edición explícita. Al poner un ajuste a cero, ese cambio también se sincroniza.
 - **Identidad.** La etiqueta visible puede omitir paréntesis o un canal repetido. Para el catálogo se usan los datos originales, la duración y los calificadores de versión. Si Chrome solo confirma la plataforma, se usa una clave provisional con metadatos suficientes. Con fuente incierta el ajuste permanece sin atribuir.

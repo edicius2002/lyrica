@@ -9,7 +9,7 @@ import os
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,7 +18,12 @@ from lyrica import artwork, providers, sponsorblock
 from lyrica.library.contract import MAX_PLAYER_COVER_BYTES, can_bind_player_cover, normalize_request
 from lyrica.library.store import LEASE_SECONDS, MAX_LOOKUPS, BusyError, ProviderCache, Store
 from lyrica.providers.base import OutcomeKind
-from lyrica.providers.cache import CONFIRMED_MISS_TTL_S, RETRY_BACKOFF_INITIAL_S, _lyrics_payload
+from lyrica.providers.cache import (
+    CONFIRMED_MISS_TTL_S,
+    RETRY_BACKOFF_INITIAL_S,
+    RETRY_BACKOFF_MAX_S,
+    _lyrics_payload,
+)
 from lyrica.sessions.base import Snapshot
 
 logger = logging.getLogger(__name__)
@@ -47,7 +52,36 @@ def _next_lyrics_retry(entries, now):
     return max(now + 1, min(deadlines)) if deadlines else 0
 
 
-def lookup(request, cache):
+def _lookup_lyrics(candidates, snap, cache):
+    try:
+        lyrics = providers.fetch_for_candidates(candidates, snap.duration, snap.album, cache=cache)
+        return _lyrics_payload(lyrics) if lyrics else None, _next_lyrics_retry(
+            cache.entries.values(), time.time())
+    except Exception:
+        logger.exception("library lyrics lookup failed")
+        return None, time.time() + RETRY_BACKOFF_INITIAL_S
+
+
+def _lookup_artwork(candidates, album, saved):
+    trusted = saved.get("cover_match_version") == artwork.COVER_MATCH_VERSION
+    retry_at = saved.get("cover_retry_at", 0) if trusted else 0
+    backoff = saved.get("cover_backoff", 0) if trusted else 0
+    release = asdict(artwork.Release())
+    if retry_at > time.time():
+        return release, None, retry_at, backoff
+    try:
+        release = asdict(artwork.identify(candidates, album))
+        cover = artwork.best_cover_for_candidates(candidates, album, raise_on_unreachable=True)
+        return release, cover, 0 if cover else time.time() + artwork.MISS_TTL_S, 0
+    except artwork.Unreachable:
+        pass
+    except Exception:
+        logger.exception("library artwork lookup failed")
+    backoff = min(RETRY_BACKOFF_MAX_S, max(RETRY_BACKOFF_INITIAL_S, backoff * 2))
+    return release, None, time.time() + backoff, backoff
+
+
+def lookup(request, cache, saved, publish):
     snap = Snapshot(**{k: request[k] for k in ("app", "artist", "title", "duration", "album")})
     candidates = snap.search_candidates()
     if (snap.title.casefold() == "instagram" and not snap.artist and not snap.album
@@ -55,21 +89,34 @@ def lookup(request, cache):
         candidates = []
     if not candidates:
         return None, asdict(artwork.Release()), None, 0
-    lyrics = providers.fetch_for_candidates(candidates, snap.duration, snap.album, cache=cache)
-    retry_at = _next_lyrics_retry(cache.entries.values(), time.time())
-    release = artwork.identify(candidates, snap.album)
-    cover = artwork.best_cover_for_candidates(candidates, snap.album)
-    if candidates and not cover:
-        check_cover = time.time() + artwork.MISS_TTL_S
-        retry_at = min(retry_at, check_cover) if retry_at else check_cover
-    return _lyrics_payload(lyrics) if lyrics else None, asdict(release), cover, retry_at
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="asset") as pool:
+        words = pool.submit(_lookup_lyrics, candidates, snap, cache)
+        art = pool.submit(_lookup_artwork, candidates, snap.album, saved)
+        done, pending = wait((words, art), return_when=FIRST_COMPLETED)
+        if pending and words in done:
+            lyrics, _ = words.result()
+            if lyrics:
+                publish({"lyrics": lyrics})
+        elif pending:
+            release, cover, _, _ = art.result()
+            if cover:
+                if not release.get("artist"):
+                    release = saved.get("release", release)
+                publish({"cover": base64.b64encode(cover).decode("ascii"), "release": release,
+                         "cover_match_version": artwork.COVER_MATCH_VERSION})
+        lyrics, lyrics_retry = words.result()
+        release, cover, cover_retry, backoff = art.result()
+    retry_at = min((d for d in (lyrics_retry, cover_retry) if d), default=0)
+    return lyrics, release, cover, retry_at, cover_retry, backoff
 
 
 class Library:
-    def __init__(self, store, *, fetch=lookup, video_cuts=False):
+    def __init__(self, store, *, fetch=None, video_cuts=False):
         self.store = store
         self.fetch = fetch
         self.video_cuts = video_cuts
+        self._previews = {}
+        self._preview_lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=MAX_LOOKUPS, thread_name_prefix="library")
 
     def close(self):
@@ -110,8 +157,8 @@ class Library:
                              cover=None, cuts=[], retry_at=0)
         return self.poll(ticket, refresh=True)
 
-    def poll(self, ticket, *, refresh=False):
-        response, job = self.store.poll(ticket, refresh=refresh)
+    def poll(self, ticket, *, refresh=False, progress=False):
+        response, job = self.store.poll(ticket, refresh=refresh, progress=progress)
         if job:
             logger.info("lookup started for recording %s", job[0])
             self.pool.submit(self._run, *job)
@@ -120,19 +167,36 @@ class Library:
                         "cache hit" if response["status"] == "ready" else "coalesced lookup",
                         ticket)
         if response["status"] == "pending":
+            owner = response.pop("_owner", None)
+            response["progress"] = True
+            with self._preview_lock:
+                partial = self._previews.get(owner)
+            if partial:
+                fields = partial.copy()
+                if "lyrics" in fields:
+                    self._add_cuts(ticket, fields)
+                response["partial"] = fields
             return 202, response
+        self._add_cuts(ticket, response)
+        return 200, response
+
+    def _add_cuts(self, ticket, response):
         response["cuts"] = []
         if self.video_cuts:
             video = self.store.video_for_ticket(ticket)
             if video:
                 cuts = sponsorblock.cuts_for(video)
                 response["cuts"] = list(cuts.spans) if cuts else []
-                expiry = time.time() + sponsorblock.TTL_S
-                response["retry_at"] = min(response["retry_at"] or expiry, expiry)
-        return 200, response
+                if "retry_at" in response:
+                    expiry = time.time() + sponsorblock.TTL_S
+                    response["retry_at"] = min(response["retry_at"] or expiry, expiry)
 
-    def _run(self, recording, owner, request):
+    def _run(self, recording, owner, request, saved):
         done = threading.Event()
+
+        def publish(partial):
+            with self._preview_lock:
+                self._previews[owner] = partial
 
         def heartbeat():
             while not done.wait(LEASE_SECONDS / 3):
@@ -147,7 +211,10 @@ class Library:
         worker.start()
         try:
             cache = ProviderCache(self.store, recording, owner)
-            answer = self.fetch(request, cache)
+            if self.fetch is None:
+                answer = lookup(request, cache, saved, publish)
+            else:
+                answer = self.fetch(request, cache)
         except Exception:
             logger.exception("lookup failed for recording %s", recording)
             answer = None, asdict(artwork.Release()), None, time.time() + RETRY_BACKOFF_INITIAL_S
@@ -164,6 +231,8 @@ class Library:
                         break
                     time.sleep(0.25)
         finally:
+            with self._preview_lock:
+                self._previews.pop(owner, None)
             done.set()
             worker.join()
 
@@ -211,9 +280,10 @@ def make_server(library, token, port=43830):
                 return library.resolve(self.body())
             if self.command == "PUT" and self.path == "/v1/player-cover":
                 return library.save_player_cover(self.body(MAX_COVER_BODY))
-            job = JOB_PATH.fullmatch(self.path)
-            if self.command == "GET" and job:
-                return library.poll(job[1])
+            path, _, query = self.path.partition("?")
+            job = JOB_PATH.fullmatch(path)
+            if self.command == "GET" and job and query in ("", "progress=1"):
+                return library.poll(job[1], progress=query == "progress=1")
             track = OFFSET_PATH.fullmatch(self.path)
             if track:
                 if self.command == "PUT":
