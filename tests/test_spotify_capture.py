@@ -238,3 +238,52 @@ def test_timeline_only_cannot_bind_an_edition_but_a_media_publication_can():
             reader._release_manager()
 
     asyncio.run(run())
+
+
+def test_media_notice_with_outgoing_title_cannot_claim_the_incoming_clock():
+    async def run():
+        p = NotifyingPlayer()
+        reader = WindowsSessionReader()
+        reader._owner_loop = asyncio.get_running_loop()
+        reader._manager = Manager(p)
+        try:
+            await reader._read()
+            outgoing = await reader._read()
+            p.publish(181.545, 0, 2)
+            p.emit("timeline_properties_changed")
+            p.emit("media_properties_changed")  # Getter still returns A.
+            assert (await reader._read()).library_pending
+            mixed = await reader._read()
+            assert mixed.library_pending
+            assert await reader._resolve_session(mixed) is None
+
+            p.media.title = "B"
+            p.emit("media_properties_changed")
+            assert (await reader._read()).library_pending
+            current = await reader._read()
+            assert not current.library_pending and current.duration == 181.545
+            assert await reader._resolve_session(current) is p
+            assert await reader._resolve_session(outgoing) is None
+        finally:
+            reader._release_manager()
+
+    asyncio.run(run())
+
+
+def test_pending_title_can_read_its_own_picture_without_authorizing_a_seek(monkeypatch):
+    p, reader, read, outgoing = capture()
+    p.media.title = "Me Porto Bonito"
+    pending = read()
+    assert pending.library_pending
+
+    async def picture(session, expected, check):
+        assert session is p and expected.title == p.media.title
+        return b"Un Verano Sin Ti"
+
+    monkeypatch.setattr(reader, "_read_session_artwork", picture)
+    assert asyncio.run(reader._artwork(pending)) == b"Un Verano Sin Ti"
+    assert not asyncio.run(reader._seek(1, pending))
+    assert asyncio.run(reader._artwork(outgoing)) is None
+    p.media.title = "Next"
+    read()
+    assert asyncio.run(reader._artwork(pending)) is None

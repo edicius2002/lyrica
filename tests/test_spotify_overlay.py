@@ -3,6 +3,7 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 
+from conftest import queue_result
 from test_library_client import wait_for_content
 from test_library_service import ready
 
@@ -10,6 +11,30 @@ from lyrica.library.client import LibraryClient
 from lyrica.library.server import Library, make_server
 from lyrica.library.store import Store
 from lyrica.sessions.base import Snapshot
+
+
+def test_spotify_displays_player_cover_while_library_identity_is_pending(overlay, monkeypatch):
+    from test_artwork import encoded
+
+    writes = []
+    library = SimpleNamespace(updates=lambda: (), save_player_cover=lambda *a: writes.append(a))
+    monkeypatch.setattr(overlay, "_library", library)
+    monkeypatch.setattr(overlay.root, "after", lambda *_: None)
+    picture = encoded(64, 64)
+    snap = Snapshot(app="Spotify.exe", artist="Bad Bunny", title="Me Porto Bonito",
+                    album="Un Verano Sin Ti", session_id="spotify", observation_id="incoming",
+                    library_pending=True, ok=True, playing=True)
+    monkeypatch.setattr(overlay.reader, "snapshot", snap)
+    def read_picture(expected):
+        assert expected == snap
+        return picture
+
+    monkeypatch.setattr(overlay.reader, "read_artwork", read_picture)
+    monkeypatch.setattr(overlay._workers, "submit", lambda _, job: queue_result(
+        overlay, job(threading.Event())))
+    overlay._tick()
+    assert overlay._shown.cover == picture and overlay._thumb_photo is not None
+    assert writes == []
 
 
 def test_native_spotify_holds_edits_until_same_observation_is_confirmed(overlay, monkeypatch):

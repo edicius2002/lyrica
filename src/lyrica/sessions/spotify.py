@@ -64,9 +64,10 @@ class SpotifyObservation:
                                                sample.duration)
         if duration_changed and (previous.confirmed_duration or previous.awaiting_media
                                  or (last.duration > 0 and previous.has_timeline(last))):
-            # A fresh metadata getter can still return the outgoing title. Only
-            # a metadata publication can corroborate an unchanged title here.
-            return cls(sample, last, not media_event, uuid4().hex)
+            # Windows can batch an outgoing media notice with the incoming
+            # clock. Only a subsequent media publication can corroborate an
+            # unchanged title against this new duration.
+            return cls(sample, last, True, uuid4().hex)
 
         if restarted:
             # Reopening the same song needs a new occurrence for user edits.
