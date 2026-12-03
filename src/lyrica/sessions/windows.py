@@ -20,6 +20,7 @@ from dataclasses import replace
 from datetime import UTC
 
 from lyrica.library.contract import is_spotify_app
+from lyrica.sessions.audio import audible_processes, audio_identity
 from lyrica.sessions.base import SessionReader, Snapshot
 from lyrica.sessions.notifications import WindowsSessionNotifications
 from lyrica.sessions.selection import SessionCandidate, StableSessionSelector
@@ -32,6 +33,8 @@ logger = logging.getLogger(__name__)
 READ_TIMEOUT_S = 5.0
 CURRENT_HINT_TIMEOUT_S = 0.25  # The playing records are already ready to display.
 FALLBACK_POLL_S = 5.0
+AUDIO_SAMPLE_S = 0.5
+AUDIO_HOLD_S = 1.5  # A short break between notes should not hand the widget to another player.
 RETRY_INITIAL_S = 1.0
 RETRY_MAX_S = 30.0
 
@@ -82,6 +85,9 @@ class WindowsSessionReader(SessionReader):
         self._artwork_slot = threading.Lock()
         self._seek_slot = threading.Lock()
         self._selector = StableSessionSelector()
+        self._competing_audio = False
+        self._next_audio_sample = 0.0
+        self._last_audible: dict[str, float] = {}
         self._previous_sessions: list[Snapshot] = []
         self._spotify: SpotifyObservation | None = None
         self._spotify_session = None
@@ -250,13 +256,37 @@ class WindowsSessionReader(SessionReader):
                             await read
 
                 delay = RETRY_INITIAL_S
+                retry = self.interval if self.snapshot.library_pending else None
+                if self._competing_audio:
+                    retry = min(retry or AUDIO_SAMPLE_S, AUDIO_SAMPLE_S)
                 await self._notifications.wait(
-                    max(FALLBACK_POLL_S, self.interval),
-                    retry_in=self.interval if self.snapshot.library_pending else None)
+                    max(FALLBACK_POLL_S, self.interval), retry_in=retry)
         finally:
             self._owner_loop = None
             self._main_task = None
             self._release_manager()
+
+    async def _audible_candidates(self, records):
+        playing = {audio_identity(s.app) for _, s, _ in records if s.playing}
+        self._competing_audio = len(playing) > 1
+        if not self._competing_audio:
+            self._last_audible.clear()
+            self._next_audio_sample = 0.0
+            return records
+        now = time.monotonic()
+        if now >= self._next_audio_sample:
+            heard = await asyncio.to_thread(audible_processes)
+            self._next_audio_sample = now + AUDIO_SAMPLE_S
+            recent = {app: stamp for app, stamp in self._last_audible.items()
+                      if app in playing and now - stamp < AUDIO_HOLD_S}
+            recent.update(dict.fromkeys(heard & playing, now))
+            if len(recent) == 1 and recent.keys() != self._last_audible.keys():
+                logger.info("Playback mixer identifies %s among competing players",
+                            next(iter(recent)))
+            self._last_audible = recent
+        audible = [row for row in records
+                   if row[1].playing and audio_identity(row[1].app) in self._last_audible]
+        return audible or records
 
     async def _read(self) -> Snapshot:
         if self._manager is None:
@@ -271,6 +301,7 @@ class WindowsSessionReader(SessionReader):
             cache = None
         records = await self._records(sessions, cache)
         self._retain_continuation([snapshot for _, snapshot, _ in records])
+        records = await self._audible_candidates(records)
         if not records:
             self._selector.choose([])
             self._spotify_session = None

@@ -40,6 +40,12 @@ primary cover source and needs no key.
 
 Play something and the overlay appears at the bottom center of the screen.
 
+When several Windows apps report playback, Lyrica checks their audio levels
+across active outputs and follows the player producing sound. Short gaps in
+the music keep the current selection stable. If both players are audible or the
+mixer gives no clear signal, Lyrica keeps the selected playing session. Windows
+helps choose one when playback starts.
+
 | Action | Control |
 |---|---|
 | Move the overlay | Drag with the mouse |

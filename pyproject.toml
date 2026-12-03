@@ -23,6 +23,7 @@ dependencies = [
     # Windows only: it has no wheels elsewhere, and installing it unconditionally
     # is what would stop the package installing on a Mac at all.
     "winsdk>=1.0.0b10; sys_platform == 'win32'",
+    "pycaw>=20260927; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
