@@ -519,6 +519,38 @@ def test_missing_player_art_recovers_after_promotion_and_survives_library_refres
     assert overlay._thumb_photo is not None
 
 
+def test_library_preview_updates_only_its_asset_on_the_visible_card(panel, monkeypatch):
+    from test_artwork import encoded
+
+    from lyrica import app as A
+    from lyrica.library.client import Content, Update
+
+    track = panel._shown
+    monkeypatch.setattr(panel, "fetch_gen", track.gen)
+    updates = []
+    monkeypatch.setattr(panel, "_library", SimpleNamespace(updates=lambda: iter(updates)))
+    monkeypatch.setattr(panel._workers, "submit", lambda _, job: queue_result(
+        panel, job(threading.Event())))
+    release = A.artwork.Release("Artist", "Song", "Album")
+    cover = encoded(64, 64)
+    previous = track.lyrics
+    updates.append(Update(track.gen, 0, Content(None, release, cover, A.sponsorblock.Cuts()),
+                          pending=True, partial="artwork"))
+    panel._drain_worker_results()
+    panel._apply_art()
+    image = panel._thumb_photo
+    assert image and track.cover == cover
+    assert track.lyrics is previous and track.lyrics_state == A.LYRICS_PRESENT
+
+    lyrics = Lyrics(lines=[(1.0, "new lyrics")], synced=True)
+    cuts = A.sponsorblock.Cuts(((0, 2),))
+    updates[:] = [Update(track.gen, 750, Content(lyrics, A.artwork.Release(), None, cuts),
+                         partial="lyrics")]
+    panel._drain_worker_results()
+    assert track.lyrics is lyrics and panel._cuts == cuts and panel.offset == 0.75
+    assert track.identified == release and panel._thumb_photo is image
+
+
 def test_new_browser_item_with_identical_metadata_withdraws_the_shown_cover(panel, monkeypatch):
     from PIL import Image
 

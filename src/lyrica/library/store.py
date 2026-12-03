@@ -192,7 +192,7 @@ class Store:
         """, (track, request["source"], request["external_id"], recording,
               observation, initial, int(initial != 0), group))
 
-    def poll(self, ticket, *, refresh=False):
+    def poll(self, ticket, *, refresh=False, progress=False):
         """Return (public response, optional newly claimed job); commit before network I/O."""
         cover = None
         pending = {"status": "pending", "job_id": ticket}
@@ -224,6 +224,10 @@ class Store:
                             cover = fallback[0]
                     break
                 if row["lease_until"] > now:
+                    if progress:
+                        pending.update(_owner=row["owner"], track_id=row["track_id"],
+                                       offset_ms=row["offset_ms"] or 0,
+                                       revision=row["revision"] or 0)
                     return pending, None
                 if not claim:
                     continue
@@ -234,8 +238,10 @@ class Store:
                 owner = uuid.uuid4().hex
                 db.execute("UPDATE recordings SET lease_until=?, owner=? WHERE id=?",
                            (now + LEASE_SECONDS, owner, row["id"]))
-            return pending, (row["id"], owner, json.loads(row["observation"]))
+            return pending, (row["id"], owner, json.loads(row["observation"]), saved)
         response = saved
+        response.pop("cover_retry_at", None)
+        response.pop("cover_backoff", None)
         if cover:
             response["cover_match_version"] = COVER_MATCH_VERSION
         response.update(status="ready", track_id=row["track_id"], revision=row["revision"] or 0,
@@ -260,7 +266,8 @@ class Store:
             return db.execute("UPDATE recordings SET lease_until=? WHERE id=? AND owner=?",
                               (time.time() + LEASE_SECONDS, recording, owner)).rowcount == 1
 
-    def finish(self, recording, owner, lyrics, release, cover, retry_at):
+    def finish(self, recording, owner, lyrics, release, cover, retry_at,
+               cover_retry_at=0, cover_backoff=0):
         with self.transaction(write=False) as db:
             row = db.execute("SELECT result, cover_hash FROM recordings WHERE id=? AND owner=?",
                              (recording, owner)).fetchone()
@@ -268,6 +275,7 @@ class Store:
             return
         old = json.loads(row["result"]) if row["result"] else {}
         result = {"cover_match_version": COVER_MATCH_VERSION,
+                  "cover_retry_at": cover_retry_at, "cover_backoff": cover_backoff,
                   "lyrics": lyrics or old.get("lyrics"),
                   "release": release if release.get("artist") else old.get("release", release)}
         payload = json.dumps(result, ensure_ascii=False)

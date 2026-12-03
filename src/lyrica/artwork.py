@@ -109,6 +109,8 @@ def fetch_cover(artist: str, title: str, album: str = "", size: int = 600, *,
     try:
         image = requests.get(url, headers=HEADERS, timeout=10)
         image.raise_for_status()
+        if not image.content:
+            raise Unreachable
         return image.content
     except requests.RequestException:
         logger.debug("cover download failed", exc_info=True)
@@ -247,6 +249,7 @@ def fetch_cover_discogs(artist: str, title: str, album: str = "") -> bytes | Non
         logger.debug("discogs search failed")
         raise Unreachable from None
 
+    unreachable = False
     for item in results:
         if not isinstance(item, dict):
             continue
@@ -262,8 +265,12 @@ def fetch_cover_discogs(artist: str, title: str, album: str = "") -> bytes | Non
             image = requests.get(url, headers=HEADERS, timeout=10)
             if image.status_code == 200 and image.content:
                 return image.content
+            if image.status_code not in (404, 410):
+                unreachable = True
         except requests.RequestException:
-            continue
+            unreachable = True
+    if unreachable:
+        raise Unreachable
     return None
 
 
@@ -368,7 +375,8 @@ def store_cover(artist: str, title: str, album: str, data: bytes | None, *,
 
 
 def best_cover(artist: str, title: str, album: str = "", size: int = 600, *,
-                artist_reading: ArtistReading | None = None) -> bytes | None:
+                artist_reading: ArtistReading | None = None,
+                raise_on_unreachable: bool = False) -> bytes | None:
     """The best cover any configured source has, or None.
 
     Disk first, so a track played before appears instantly rather than after a
@@ -410,6 +418,8 @@ def best_cover(artist: str, title: str, album: str = "", size: int = 600, *,
             break
     if data or not unreachable:
         store_cover(artist, title, album, data, **_artist_context(artist_reading))
+    elif raise_on_unreachable:
+        raise Unreachable
     return data
 
 
@@ -459,8 +469,9 @@ def identify(candidates: list, album: str = "") -> Release:
     return Release()
 
 
-def best_cover_for_candidates(candidates: list, album: str = "",
-                              size: int = 600) -> bytes | None:
+def best_cover_for_candidates(
+    candidates: list, album: str = "", size: int = 600, *, raise_on_unreachable: bool = False,
+) -> bytes | None:
     """The best cover for the first reading of the metadata that has one.
 
     The same ranked readings the lyrics are looked up with, for the same reason.
@@ -469,14 +480,25 @@ def best_cover_for_candidates(candidates: list, album: str = "",
     channel name, so asking only the first reading left every video from a label
     channel wearing the video's own letterboxed thumbnail. Measured on one:
     the first reading found nothing in 482 ms, the second found 38 KB.
+
+    The Pi requests Unreachable when at least one lookup failed and none found
+    an image. A later candidate with a cover still wins over an earlier outage.
     """
+    unreachable = False
     for value in candidates:
         candidate = as_candidate(value)
         artist_reading = candidate.artist
         artist, title = candidate.artist.name, _catalogue_title(candidate)
-        data = best_cover(artist, title, album, size=size, **_artist_context(artist_reading))
+        try:
+            data = best_cover(artist, title, album, size=size, raise_on_unreachable=True,
+                              **_artist_context(artist_reading))
+        except Unreachable:
+            unreachable = True
+            continue
         if data:
             return data
+    if unreachable and raise_on_unreachable:
+        raise Unreachable
     return None
 
 

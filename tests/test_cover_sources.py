@@ -157,6 +157,24 @@ def test_a_network_failure_says_so_rather_than_answering(monkeypatch):
         fetch_cover_discogs("A", "B")
 
 
+def test_discogs_image_outage_does_not_create_a_negative_cover_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("LYRICA_DISCOGS_TOKEN", "t")
+    monkeypatch.setattr(artwork, "cover_dir", lambda: tmp_path)
+    monkeypatch.setattr(artwork, "fetch_cover", lambda *a, **kw: None)
+    image = FakeResponse(status=503)
+
+    def get(url, **kwargs):
+        if url == artwork.DISCOGS_URL:
+            return FakeResponse({"results": [{"title": "A - B", "cover_image": "https://x/img"}]})
+        return image
+
+    monkeypatch.setattr(artwork.requests, "get", get)
+    with pytest.raises(artwork.Unreachable):
+        artwork.best_cover_for_candidates([("A", "B")], raise_on_unreachable=True)
+    image = FakeResponse(content=b"scan")
+    assert artwork.best_cover_for_candidates([("A", "B")]) == b"scan"
+
+
 # --- the order the sources are asked in -------------------------------------
 
 @pytest.fixture

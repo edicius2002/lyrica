@@ -1598,17 +1598,22 @@ class Overlay:
                         self.offset = track.offset
                 content = update.content
                 if content is not None:
-                    track.lyrics = content.lyrics
-                    track.lyrics_state = LYRICS_UNKNOWN if update.pending else lyrics_state(
-                        content.lyrics)
+                    if update.partial != "artwork":
+                        track.lyrics = content.lyrics
+                        track.lyrics_state = LYRICS_UNKNOWN if update.pending else lyrics_state(
+                            content.lyrics)
+                        track.cuts = content.cuts
+                        if track is self._shown:
+                            self._cuts_discontinuous |= track.cuts.spans != self._cuts.spans
+                            self._cuts, self._cuts_checked = track.cuts, None
+                    if update.partial == "lyrics":
+                        continue
                     track.identified = content.release
-                    track.cuts = content.cuts
                     if track is self._shown:
                         self._identified = content.release
-                        self._cuts_discontinuous |= track.cuts.spans != self._cuts.spans
-                        self._cuts, self._cuts_checked = track.cuts, None
                         self._card_raw = None
-                    self._start_artwork(track, content)
+                    if not content.cover or track.cover != content.cover:
+                        self._start_artwork(track, content)
         for result in self._workers.drain():
             track = self._track_for_result(result.gen)
             if track is None:
