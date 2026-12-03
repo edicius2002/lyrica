@@ -40,9 +40,11 @@ primary cover source and needs no key.
 
 Play something and the overlay appears at the bottom center of the screen.
 
-On Windows, set `LYRICA_PREFER_CHROME=1` to follow Chrome when it and another
-player both report playback. When Chrome pauses, Lyrica follows the remaining
-playing session. You can set this for one launch or in Lyrica's `.env`.
+When several Windows apps report playback, Lyrica checks their audio levels
+across active outputs and follows the player producing sound. Short gaps in
+the music keep the current selection stable. If both players are audible or the
+mixer gives no clear signal, Lyrica keeps the selected playing session. Windows
+helps choose one when playback starts.
 
 | Action | Control |
 |---|---|

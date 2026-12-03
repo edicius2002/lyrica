@@ -323,6 +323,7 @@ def wire_windows_manager(monkeypatch, manager):
             return manager
 
     monkeypatch.setattr(windows, "_session_manager_class", lambda: ManagerClass)
+    monkeypatch.setattr(windows, "audible_processes", set, raising=False)
 
 
 def test_two_playing_windows_sessions_do_not_flip_when_enumeration_reorders(monkeypatch):
@@ -340,18 +341,68 @@ def test_two_playing_windows_sessions_do_not_flip_when_enumeration_reorders(monk
     assert first.session_id == second.session_id
 
 
-def test_preferred_chrome_takes_over_only_while_playing(monkeypatch):
-    chrome = FakeWindowsSession("Blessings", app="Chrome.UserData.Profile3", status="PAUSED")
+def test_actual_audio_changes_source_while_both_players_still_report_playing(monkeypatch):
+    chrome = FakeWindowsSession("Blessings", app="Chrome.UserData.Profile3")
     spotify = FakeWindowsSession("Me Voy Enamorando", app="Spotify.exe")
     manager = FakeWindowsManager([chrome, spotify])
     wire_windows_manager(monkeypatch, manager)
-    monkeypatch.setenv("LYRICA_PREFER_CHROME", "1")
+    sounding = {"spotify.exe"}
+    monkeypatch.setattr(windows, "audible_processes", sounding.copy, raising=False)
     reader = WindowsSessionReader()
     assert asyncio.run(reader._read()).title == spotify.media.title
-    chrome.status = "PLAYING"
-    assert asyncio.run(reader._read()).title == chrome.media.title
-    chrome.status = "PAUSED"
+    sounding.clear()
+    sounding.add("chrome.exe")
+    # Give Spotify's meter time to distinguish a brief gap from stopped audio.
+    now = time.monotonic()
+    monkeypatch.setattr(windows, "time", SimpleNamespace(monotonic=lambda: now))
+    now += 0.6
     assert asyncio.run(reader._read()).title == spotify.media.title
+    now += 3
+    assert asyncio.run(reader._read()).title == chrome.media.title
+    sounding.add("spotify.exe")
+    now += 3
+    assert asyncio.run(reader._read()).title == chrome.media.title
+    sounding.clear()
+    now += 3
+    assert asyncio.run(reader._read()).title == chrome.media.title
+    sounding.add("spotify.exe")
+    now += 3
+    assert asyncio.run(reader._read()).title == spotify.media.title
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows mixer interfaces")
+@pytest.mark.parametrize(("endpoint_muted", "volume", "muted", "peak", "heard"), [
+    (False, 1.0, False, 0.2, True),
+    (False, 1.0, False, 0.0, False),
+    (False, 1.0, True, 0.2, False),
+    (False, 0.0, False, 0.2, False),
+    (True, 1.0, False, 0.2, False),
+])
+def test_mixer_checks_mute_volume_and_peak(endpoint_muted, volume, muted, peak, heard, monkeypatch):
+    import os
+
+    from pycaw.api.audiopolicy import (
+        IAudioSessionControl2,
+        IAudioSessionManager2,
+        ISimpleAudioVolume,
+    )
+    from pycaw.api.endpointvolume import IAudioEndpointVolume, IAudioMeterInformation
+
+    from lyrica.sessions import audio
+
+    interfaces = {
+        IAudioSessionControl2: SimpleNamespace(GetProcessId=os.getpid),
+        ISimpleAudioVolume: SimpleNamespace(GetMute=lambda: muted, GetMasterVolume=lambda: volume),
+        IAudioMeterInformation: SimpleNamespace(GetPeakValue=lambda: peak),
+        IAudioEndpointVolume: SimpleNamespace(GetMute=lambda: endpoint_muted,
+                                              GetMasterVolumeLevelScalar=lambda: 1.0),
+    }
+    session = SimpleNamespace(GetState=lambda: 1, QueryInterface=interfaces.__getitem__)
+    sessions = SimpleNamespace(GetCount=lambda: 1, GetSession=lambda _: session)
+    interfaces[IAudioSessionManager2] = SimpleNamespace(GetSessionEnumerator=lambda: sessions)
+    device = SimpleNamespace(Activate=lambda *_: session)
+    monkeypatch.setattr(audio, "_packaged_id", lambda _: "music!app")
+    assert ("music!app" in audio._endpoint_sources(device)) == heard
 
 
 @pytest.mark.parametrize("current_title", ["A", "B"])
