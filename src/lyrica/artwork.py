@@ -21,8 +21,14 @@ from pathlib import Path
 import requests
 
 from lyrica import config
-from lyrica.artist_names import ArtistReading, artist_cache_mode, artist_relation, resolved_name
-from lyrica.metadata import as_candidate
+from lyrica.artist_names import (
+    ArtistReading,
+    artist_cache_mode,
+    release_artist_relation,
+    resolved_name,
+)
+from lyrica.metadata import LookupCandidate, as_candidate
+from lyrica.providers.identity import version_qualifiers
 from lyrica.textmatch import fold
 
 logger = logging.getLogger(__name__)
@@ -35,6 +41,7 @@ HEADERS = {"User-Agent": "lyrica/0.2.7 (personal overlay)"}
 # The open fallback. Also keyless, but slower and patchier — good exactly where
 # a commercial catalogue is not.
 DISCOGS_URL = "https://api.discogs.com/database/search"
+COVER_MATCH_VERSION = 1
 
 # Downscaled brutally before blurring. A 30-pixel-wide image blurred and scaled
 # back up is both far faster and softer than blurring at full size, and detail
@@ -86,8 +93,8 @@ def fetch_cover(artist: str, title: str, album: str = "", size: int = 600, *,
     dimensions are part of the path, so asking for a larger one is a string
     substitution rather than an upscale.
 
-    Returns None on anything unexpected: a missing cover is a cosmetic loss,
-    and the session's own thumbnail is already on screen by the time this runs.
+    Returns None when the catalogue has no matching sleeve. A failed download
+    raises Unreachable so it can be retried on a later lookup.
     """
     best = _apple_match(artist, title, album, **_artist_context(artist_reading))
     if best is None:
@@ -108,7 +115,9 @@ def fetch_cover(artist: str, title: str, album: str = "", size: int = 600, *,
 
 
 def _match_dir() -> Path:
-    path = config.cache_root() / "matches"
+    # A legacy entry only retained the winning result. Its discarded siblings
+    # can no longer tell us whether several different releases matched.
+    path = config.cache_root() / "matches" / f"v{COVER_MATCH_VERSION}"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -167,32 +176,27 @@ def _closest(results: list, artist: str, title: str, album: str, *,
     A search always answers with something; showing a stranger's cover over
     someone's lyrics is worse than showing the small one the player gave us.
     """
-    want_title, want_album = fold(title), fold(album)
-    best, best_score = None, 0.0
+    want_title = fold(title)
+    if not want_title:
+        return None
+    exact, credited = [], []
     for item in results:
         if not isinstance(item, dict):
             continue
-        relation = artist_relation(artist_reading or artist, item.get("artistName") or "")
-        if relation == 'mismatch':
+        relation = release_artist_relation(artist_reading or artist, item.get("artistName") or "")
+        if relation in ("mismatch", "unknown") or fold(item.get("trackName")) != want_title:
             continue
-        got_title = fold(item.get("trackName", ""))
-        score = 0.0
-        if relation != 'unknown':
-            score += 2
-        if want_title and (want_title == got_title):
-            score += 2
-        elif want_title and (want_title in got_title or got_title in want_title):
-            score += 1
-        if want_album and fold(item.get("collectionName", "")) == want_album:
-            score += 1
-        if score > best_score:
-            best, best_score = item, score
-    if best_score < 3:
+        if album and (item.get("collectionName") or "").strip().casefold() != album.casefold():
+            continue
+        pool = exact if relation in ("exact", "channel_alias") else credited
+        pool.append(item)
+    matches = exact or credited
+    if not matches:
         return None
-    # Kept on the item so a caller with a stricter bar than "which picture"
-    # can apply it, and so it survives the cache alongside the entry.
-    best["_score"] = best_score
-    return best
+    releases = {(item.get("collectionName") or "").strip().casefold() for item in matches}
+    if len(releases) > 1:
+        return None
+    return matches[0]
 
 
 def discogs_token() -> str:
@@ -236,6 +240,12 @@ def fetch_cover_discogs(artist: str, title: str, album: str = "") -> bytes | Non
         raise Unreachable from None
 
     for item in results:
+        if not isinstance(item, dict):
+            continue
+        credit, _, release = (item.get("title") or "").partition(" - ")
+        if (not release or release_artist_relation(artist, credit) not in ("exact", "credit")
+                or release.strip().casefold() != (album or title).strip().casefold()):
+            continue
         url = item.get("cover_image") or ""
         # Discogs serves a generic record icon when a release has no scan.
         if not url or "spacer.gif" in url:
@@ -255,7 +265,8 @@ def cover_dir() -> Path:
     return path
 
 
-def _digest(key: str) -> Path:
+def _digest(*parts: str) -> Path:
+    key = json.dumps([COVER_MATCH_VERSION, *parts], ensure_ascii=False)
     return cover_dir() / (
         hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest() + ".img")
 
@@ -263,8 +274,8 @@ def _digest(key: str) -> Path:
 def _cover_path(artist: str, title: str, album: str, *,
                 artist_reading: ArtistReading | None = None) -> Path:
     """The per-track key. Every track gets one; it is the fallback."""
-    return _digest(f"{artist.lower()}|{title.lower()}|{album.lower()}"
-                   + _artist_cache_suffix(artist_reading))
+    return _digest("track", artist.lower(), title.lower(), album.lower(),
+                   artist_cache_mode(artist_reading))
 
 
 def _album_path(artist: str, album: str, *,
@@ -277,10 +288,9 @@ def _album_path(artist: str, album: str, *,
     one of them written six times — 18 fetches of roughly a second each that a
     release-shaped key would have answered from disk.
     """
-    if not album or not (artist or album):
+    if not album or not resolved_name(artist, album):
         return None
-    return _digest(f"album|{artist.lower()}|{album.lower()}"
-                   + _artist_cache_suffix(artist_reading))
+    return _digest("album", artist.lower(), album.lower(), artist_cache_mode(artist_reading))
 
 
 # How long a recorded miss is believed. Misses have to be recorded or a track
@@ -313,9 +323,8 @@ def cached_cover(artist: str, title: str, album: str = "", *,
                 artist_reading: ArtistReading | None = None) -> bytes | None:
     """A cover already on disk, or None.
 
-    The album key is tried first and the track key second, so entries written
-    before covers were keyed by release still answer instead of forcing one
-    refetch each.
+    Both keys use the current matching rules. Older image bytes contain no
+    catalogue metadata with which to recheck the match.
     """
     context = _artist_context(artist_reading)
     for path in (_album_path(artist, album, **context),
@@ -396,13 +405,11 @@ def best_cover(artist: str, title: str, album: str = "", size: int = 600, *,
     return data
 
 
-# The bar for renaming the song on screen, above the bar for choosing a picture.
-# Showing the wrong sleeve is a cosmetic loss; showing the wrong name tells
-# somebody something false about what they are listening to. Four takes the
-# artist matching *and* the title matching exactly, where three takes a partial
-# title — enough to pick between three search results, not enough to contradict
-# what the player says the song is called.
-IDENTIFY_SCORE = 4.0
+def _catalogue_title(candidate: LookupCandidate) -> str:
+    """Keep edition evidence that display cleanup removes, including remaster years."""
+    if version_qualifiers(candidate.raw_title) != version_qualifiers(candidate.title):
+        return candidate.raw_title
+    return candidate.title
 
 
 @dataclass(frozen=True)
@@ -432,13 +439,12 @@ def identify(candidates: list, album: str = "") -> Release:
     for value in candidates:
         candidate = as_candidate(value)
         artist_reading = candidate.artist
-        artist, title = candidate.artist.name, candidate.title
+        artist, title = candidate.artist.name, _catalogue_title(candidate)
         try:
             item = _apple_match(artist, title, album, **_artist_context(artist_reading))
         except Unreachable:
             continue
-        if (item and item.get("_score", 0.0) >= IDENTIFY_SCORE
-                and resolved_name(item.get("artistName") or "", item.get("trackName") or "")):
+        if item and resolved_name(item.get("artistName") or "", item.get("trackName") or ""):
             return Release(artist=(item.get("artistName") or "").strip(),
                            title=(item.get("trackName") or "").strip(),
                            album=(item.get("collectionName") or "").strip())
@@ -459,7 +465,7 @@ def best_cover_for_candidates(candidates: list, album: str = "",
     for value in candidates:
         candidate = as_candidate(value)
         artist_reading = candidate.artist
-        artist, title = candidate.artist.name, candidate.title
+        artist, title = candidate.artist.name, _catalogue_title(candidate)
         data = best_cover(artist, title, album, size=size, **_artist_context(artist_reading))
         if data:
             return data

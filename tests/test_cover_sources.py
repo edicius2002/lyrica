@@ -131,14 +131,14 @@ def wired(monkeypatch):
 
 
 def test_a_release_with_a_scan_returns_its_image(wired):
-    wired["results"] = [{"cover_image": "https://example.invalid/cover.jpg"}]
+    wired["results"] = [{"title": "A - B", "cover_image": "https://example.invalid/cover.jpg"}]
     assert fetch_cover_discogs("A", "B") == b"binary-image-data"
 
 
 def test_the_placeholder_icon_is_skipped(wired):
     # Discogs serves a generic record icon when a release has no scan at all.
-    wired["results"] = [{"cover_image": "https://example.invalid/spacer.gif"},
-                        {"cover_image": "https://example.invalid/real.jpg"}]
+    wired["results"] = [{"title": "A - B", "cover_image": "https://example.invalid/spacer.gif"},
+                        {"title": "A - B", "cover_image": "https://example.invalid/real.jpg"}]
     assert fetch_cover_discogs("A", "B") == b"binary-image-data"
 
 
@@ -192,16 +192,42 @@ def test_the_slower_source_covers_what_the_quicker_one_misses(isolated_cache,
 
 # --- naming the track from the catalogue ------------------------------------
 
-def test_a_partial_title_picks_a_picture_but_does_not_rename_the_song(monkeypatch):
-    # Three is enough to choose between search results; contradicting what the
-    # player calls the song takes more than a title that merely overlaps.
+def test_a_partial_title_cannot_supply_a_different_recordings_picture():
     results = [{"artistName": "The Weeknd", "trackName": "Blinding Lights (Remix)"}]
     match = artwork._closest(results, "The Weeknd", "Blinding Lights", "")
-    assert match is not None, "still good enough for a cover"
-    assert match["_score"] < artwork.IDENTIFY_SCORE
+    assert match is None
 
-    monkeypatch.setattr(artwork, "_apple_match", lambda *a, **k: match)
-    assert not artwork.identify([("The Weeknd", "Blinding Lights")])
+
+def test_same_song_on_a_different_release_cannot_supply_the_picture():
+    results = [{"artistName": "Artist", "trackName": "Song", "collectionName": "Compilation"}]
+    assert _closest(results, "Artist", "Song", "Original album") is None
+
+
+def test_player_without_album_does_not_pick_between_competing_releases():
+    single = {"artistName": "Artist", "trackName": "Song", "collectionName": "Single"}
+    album = dict(single, collectionName="Album")
+    assert _closest([single, album], "Artist", "Song", "") is None
+    assert _closest([single, album], "Artist", "Song", "Album") is album
+
+
+def test_a_shared_guest_cannot_supply_another_artists_cover():
+    results = [{"artistName": "Other feat. Guest", "trackName": "Song"}]
+    assert _closest(results, "Artist feat. Guest", "Song", "") is None
+
+
+def test_cover_search_keeps_the_remaster_year_removed_from_the_card(monkeypatch):
+    from lyrica.sessions import Snapshot
+
+    calls = []
+    monkeypatch.setattr(artwork, "best_cover", lambda a, t, *args, **kw: calls.append(t))
+    song = Snapshot(artist="Artist", title="Song (2011 Remaster)")
+    artwork.best_cover_for_candidates(song.search_candidates())
+    assert calls == ["Song (2011 Remaster)"]
+
+
+def test_discogs_rejects_an_unrelated_release(wired):
+    wired["results"] = [{"title": "A - B remix", "cover_image": "https://x/wrong"}]
+    assert fetch_cover_discogs("A", "B") is None
 
 
 def test_an_exact_match_renames_the_song(monkeypatch):

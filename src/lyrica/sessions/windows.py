@@ -122,7 +122,14 @@ class WindowsSessionReader(SessionReader):
         Read on demand rather than with every poll: it is tens of kilobytes and
         changes once per track, where the position changes constantly.
         """
-        return self._action(self._artwork_slot, self._artwork, snapshot or self.snapshot)
+        expected = snapshot or self.snapshot
+        if expected.library_pending and expected.observation_id:
+            # Spotify can confirm the same occurrence while the catalogue or
+            # the first thumbnail read is still pending.
+            current = self.snapshot
+            if current.playback_key() == expected.playback_key():
+                expected = current
+        return self._action(self._artwork_slot, self._artwork, expected)
 
     def _action(self, slot, method, *args):
         """Keep one slot until native completion, even if the caller has left."""
@@ -160,7 +167,10 @@ class WindowsSessionReader(SessionReader):
         session = await self._resolve_session(expected, check)
         if session is None:
             return None
-        return await self._read_session_artwork(session, expected, check)
+        data = await self._read_session_artwork(session, expected, check)
+        if data and await self._matching_media(session, expected, check) is not None:
+            return data
+        return None
 
     async def _read_session_artwork(
             self, session, expected: Snapshot, check=None) -> bytes | None:
@@ -182,9 +192,8 @@ class WindowsSessionReader(SessionReader):
             size = stream.size
             if not size:
                 return None
-            buffer = Buffer(size)
-            await _winrt_call(stream.read_async, buffer, size, InputStreamOptions.READ_AHEAD,
-                              check=check)
+            buffer = await _winrt_call(stream.read_async, Buffer(size), size,
+                                       InputStreamOptions.READ_AHEAD, check=check)
             if check is not None:
                 check()
             with DataReader.from_buffer(buffer) as reader:

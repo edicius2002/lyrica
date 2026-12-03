@@ -35,6 +35,24 @@ def hit():
     return ProviderOutcome.hit(Lyrics(lines=[(1.0, "first")], synced=True, source="test"))
 
 
+def test_legacy_cover_is_withheld_and_rechecked_on_resolve(tmp_path, simulated, monkeypatch):
+    from lyrica.library.client import Content
+
+    lib = Library(Store(tmp_path / "old.db"))
+    try:
+        first = ready(lib, observation())
+        first.pop("cover_match_version")
+        offline = Content.parse(first)
+        assert offline.lyrics and offline.cover is None
+        with lib.store.transaction() as db:
+            db.execute("UPDATE recordings SET result=json_remove(result,'$.cover_match_version')")
+        monkeypatch.setattr(artwork, "best_cover_for_candidates", lambda *_: None)
+        updated = ready(lib, observation())
+        assert updated["cover"] is None and updated["lyrics"] == first["lyrics"]
+    finally:
+        lib.close()
+
+
 @pytest.fixture
 def simulated(monkeypatch):
     class Provider:

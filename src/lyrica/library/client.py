@@ -52,7 +52,8 @@ class Content:
         lyric = data["lyrics"]
         return cls(_lyrics_from_payload(lyric) if lyric is not None else None,
                    artwork.Release(**data["release"]),
-                   base64.b64decode(data["cover"], validate=True) if data["cover"] else None,
+                   base64.b64decode(data["cover"], validate=True) if data["cover"]
+                   and data.get("cover_match_version") == artwork.COVER_MATCH_VERSION else None,
                    sponsorblock.Cuts(tuple(tuple(span) for span in data.get("cuts", []))))
 
 
@@ -595,7 +596,11 @@ class LibraryClient:
                 retry = float(cached.get("retry_at", 0)) if cached else 0
                 needs_binding = (_spotify_key(request) and not track
                                  and not (cached or {}).get("identity_ambiguous"))
-                if (not cached or needs_binding or self.store.pending_nudge(request)
+                old_cover = (cached and cached.get("cover")
+                             and cached.get("cover_match_version") != artwork.COVER_MATCH_VERSION
+                             and time.monotonic() - self._checked.get(key, -float("inf"))
+                             >= _CHECK_REVISION_S)
+                if (not cached or needs_binding or old_cover or self.store.pending_nudge(request)
                         or (retry and time.time() >= retry)):
                     resolved = self._resolve(request, cancelled)
                     if resolved is None:

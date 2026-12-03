@@ -597,6 +597,14 @@ That budget is currently met at the default scale and missed above it — measur
 | 9.13 | The level moves how much light there is and nothing else. Hue and saturation do not move with it. | The ramp climbed to `palette.sung`, which is white by design at chroma 8, so saturation fell from 0.29 to 0.07 across the level range — and since most music sits above 0.6, the border was white nearly all the time. The cover's colour was being spent exactly when the music asked for it. Loud now means more light. This collapses `_ramp`, `_along`, `COLOUR_STOP` and `GRADIENT_STEPS` into one colour and a number, and it costs the border its old top end: the brightest the light can be is the cover colour's own luminance rather than white, which is part of why 9.12's core exists. |
 | 9.14 | Every strip is repainted in the frame that needs it. There is no cap. | `PER_CALL` allowed one strip a call, round-robin, while the gradient rotates every frame — so three of the four edges were always at least a frame behind. On a level that jumped it was plain: measured 139 of 255 between the brightest strip and the dimmest for three frames running, against 57 for the gradient's own swing. A bright bar chasing its way round the panel on every beat, which is the same artefact 9.10 had already found in a resize and answered by making that one case an exception. The cap also bought almost nothing — measured against one strip a call over a kick: +0.4 ms a frame at scale 1.25, +2.5 at 1.5, +2.0 at 2.0 — because a frame's real cost is handing bitmaps to Tk and drawing the companion, and both are paid per pixel of edge band rather than per strip. The change detection stays: a level that has not moved a band leaves every strip alone and the call costs nothing. Guarded by `test_no_frame_leaves_an_edge_showing_the_frame_before`, which is the only test in the suite that paints the way the app does. |
 
+### Track cover transitions (2026-12-02)
+
+Withdraw the outgoing cover when playback changes. Give the outgoing lyrics
+a 32 ms fade, then show the new card with its matched cover or a musical note.
+Nine simulated Windows switches took 63–91 ms to present the card across cached,
+late and missing artwork. Catalogue matches must identify the artist and release.
+Older cached image bytes carry insufficient evidence and are looked up again.
+
 ### Ad-lib layout contract (2026-09-07)
 
 Backing metadata reserves vertical space before the response is painted. The reservation

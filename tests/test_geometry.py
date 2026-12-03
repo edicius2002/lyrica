@@ -1738,7 +1738,7 @@ def test_the_card_slides_to_the_middle_as_the_panel_opens():
                                      A.glass.PANEL)
         _thumb_size = 78
         _card_y = 20
-        _thumb_image = None
+        _thumb_image = "cover"
 
         def __init__(self, width):
             self.width = width
@@ -1747,8 +1747,8 @@ def test_the_card_slides_to_the_middle_as_the_panel_opens():
             self._card_measured = None
             self._card_width = 0
 
-        def coords(self, _item, *box):
-            if self.placed is None:
+        def coords(self, item, *box):
+            if item == self._thumb_image:
                 self.placed = box[0]
 
     def at(width):

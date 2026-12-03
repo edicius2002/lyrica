@@ -82,6 +82,18 @@ def artist_cache_mode(reading: ArtistReading | None) -> str:
     return "vevo" if reading is not None and reading.rule == "vevo" else ""
 
 
+def release_artist_relation(requested: ArtistReading | str, returned: str) -> ArtistRelation:
+    """A shared guest alone cannot identify the release artist."""
+    relation = artist_relation(requested, returned)
+    if relation == "credit":
+        wanted = requested.name if isinstance(requested, ArtistReading) else requested
+        first = _CREDIT_SEPARATOR.split(clean_artist(wanted), maxsplit=1)[0]
+        other = _CREDIT_SEPARATOR.split(clean_artist(returned), maxsplit=1)[0]
+        if _key(first) != _key(other):
+            return "mismatch"
+    return relation
+
+
 def resolved_name(artist: str, title: str) -> tuple:
     """Only a complete, non-collective catalogue credit can name the card."""
     if title.strip() and artist_relation(artist, artist) == "exact":

@@ -59,11 +59,13 @@ def test_the_same_album_name_under_another_artist_is_not_answered():
     assert cached_cover("Someone Else", "Roygbiv", "Greatest Hits") is None
 
 
-def test_an_entry_written_under_the_old_track_key_still_answers():
-    # Written the way the cache used to be, so upgrading does not silently
-    # refetch every cover already on disk.
-    artwork._cover_path("Aphex Twin", "Xtal", "SAW 85-92").write_bytes(b"legacy")
-    assert cached_cover("Aphex Twin", "Xtal", "SAW 85-92") == b"legacy"
+@pytest.mark.parametrize("old_key", ["aphex twin|xtal|saw 85-92", "album|aphex twin|saw 85-92"])
+def test_unverified_legacy_bytes_cannot_supply_a_cover(old_key):
+    import hashlib
+
+    name = hashlib.sha1(old_key.encode(), usedforsecurity=False).hexdigest() + ".img"
+    (artwork.cover_dir() / name).write_bytes(b"wrong edition")
+    assert cached_cover("Aphex Twin", "Xtal", "SAW 85-92") is None
 
 
 def test_a_cover_fetched_for_one_track_answers_for_its_album(monkeypatch):
