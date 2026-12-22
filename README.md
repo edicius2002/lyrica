@@ -4,9 +4,10 @@ Real-time synced lyrics overlay for Windows. Shows line-by-line lyrics for
 whatever is playing — Spotify desktop app, or Chrome/Edge with YouTube,
 YouTube Music or SoundCloud — in a floating, always-on-top transparent window.
 
-Lyrics come from [LRCLIB](https://lrclib.net): free, keyless and without rate
-limits. Track detection uses the Windows global media session (SMTC), so any
-player that responds to media keys works out of the box.
+Lyrica checks multiple lyric providers, including [LRCLIB](https://lrclib.net),
+and prefers word timings when available. It detects playback through Windows
+media sessions (SMTC). You can run lookups locally or use a
+[private Raspberry Pi library](docs/pi-library.md).
 
 ## Install & run
 
@@ -29,9 +30,8 @@ pip install -e .[dev]
 pyinstaller lyrica.spec
 ```
 
-`dist/Lyrica.exe` is one file, about 30 MB, and needs nothing installed on the
-machine it is copied to — no Python, no packages. It reads and writes the same
-cache under `%LOCALAPPDATA%\Lyrica`.
+`dist/Lyrica.exe` includes Python and the required packages. It uses the same
+cache under `%LOCALAPPDATA%\Lyrica` as the source installation.
 
 The Discogs token is deliberately **not** bundled: it would put a credential
 inside a file meant to be handed around. The executable reads one from a `.env`
@@ -236,18 +236,15 @@ all, and 0.82 the most translucent that clears it with margin — both turned ou
 to be more see-through than anyone wanted to look at. The default puts 25 of a
 white desktop through the panel where 0.82 put 46.
 
-## Songs with no lyrics
+## Delayed or missing lyrics
 
-When a search comes back empty the panel shrinks to just the cover, the title
-and the artist, and grows again for the next track that has words. The width
-follows the title, so a short name gets a small panel rather than a wide one
-with space nobody is using.
+When a search finishes without synced lyrics, the panel shrinks to a card
+with the cover, title and artist. Its width follows the title.
 
-It waits for a definite answer before moving. A search takes a second or two,
-and "still asking" is deliberately not the same state as "nobody has any" —
-collapsing on the first would shrink and grow the panel on every track change.
-Lyrics that exist but carry no timings count as absent, because they are never
-drawn.
+While a search is pending, the panel keeps its current size for up to three
+seconds after the new card appears. It then shrinks even if playback is
+paused. The search continues in the background. If synced lyrics arrive for
+the current track, the panel opens at the current playback position.
 
 ## Notification area
 
@@ -330,9 +327,6 @@ in the URL, since a URL ends up in logs and proxies and a header does not.
 
 ### Show which site is playing in Chrome (Windows)
 
-To keep synced lyrics, artwork and **per-source sync adjustments** on a Raspberry
-Pi and reuse previously fetched songs offline, see the [private library setup](docs/pi-library.md).
-
 The optional Chrome companion can show the confirmed music service beside the
 artist on the track card, for example **Artist · YouTube Music**.
 It checks Instagram, YouTube, YouTube Music, Spotify Web
@@ -388,18 +382,20 @@ a longer edit than the record — Thriller's extended dance break is the clear
 case — cannot be held in sync by any single correction, because its song is not
 the one the lyrics were written against.
 
-## Sharing the cache between machines
+## Local cache and shared library
 
-Lookups are cached under `%LOCALAPPDATA%\Lyrica\cache`. Set `LYRICA_CACHE_DIR` to move that
-somewhere synchronised and the cache follows you:
+Local lookups use `%LOCALAPPDATA%\Lyrica\cache`. To move the cache root,
+set `LYRICA_CACHE_DIR` and restart Lyrica.
 
 ```powershell
-setx LYRICA_CACHE_DIR "$env:OneDrive\Lyrica\cache"
+setx LYRICA_CACHE_DIR "D:\LyricaData"
 ```
 
-Plain folder sync is enough. Every entry is written once, named by a hash of the track, and never
-modified — two machines can add different files but can never disagree about one. A shared
-database would be worse here, not better, since concurrent writers are what corrupt one.
+For a shared library, follow the
+[Raspberry Pi setup guide](docs/pi-library.md) and keep each Windows client's
+SQLite files local. The service shares lyrics, artwork and per-source sync
+offsets over SSH. The [optional Tailscale route](docs/pi-library.md#connect-windows)
+can reach the same server away from home.
 
 ## Architecture
 

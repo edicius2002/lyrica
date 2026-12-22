@@ -710,6 +710,51 @@ def test_an_unreadable_cover_removes_the_previous_songs_backdrop(panel):
     assert panel._backdrop_photo is None
 
 
+@pytest.mark.parametrize("playing", [True, False])
+def test_uncached_song_compacts_while_offline_and_reopens_for_late_lyrics(
+        panel, monkeypatch, tmp_path, playing):
+    from lyrica import app as A
+    from lyrica.library.client import Content, LibraryClient, Update
+
+    now = 10.0
+    monkeypatch.setattr(A, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(panel.root, "after", lambda *_: None)
+    monkeypatch.setattr(panel, "_start_artwork", lambda *_: None)
+    client = LibraryClient("http://127.0.0.1:43830", "test", tmp_path)
+    monkeypatch.setattr(panel, "_library", client)
+    monkeypatch.setattr(client, "watch", lambda *_: None)
+    song = Snapshot(app="Spotify.exe", artist="Singer", title="Live", duration=240,
+                    playing=playing, ok=True, observation_id="incoming")
+    try:
+        panel.reader.snapshot = song
+        panel._tick()
+        client._writes.join()
+        now += 0.04
+        panel._tick()
+        assert panel._shown.snapshot.title == "Live" and not panel._views
+        assert not panel._compact
+        now += A.LYRICS_GRACE_S - 0.01
+        panel._tick()
+        assert not panel._compact
+        now += 0.02
+        panel._tick()
+        now += 1
+        panel._tick()
+        assert panel._compact and panel._collapse is None
+        assert panel._shown.scene == A.SCENE_CARD_ONLY
+
+        words = Lyrics(lines=[(0, "reconnected")], synced=True)
+        client._updates.put(Update(panel.fetch_gen, 0, Content(
+            words, A.artwork.Release(), None, A.sponsorblock.Cuts())))
+        panel._tick()
+        now += 1
+        panel._tick()
+        assert not panel._compact and panel._collapse is None
+        assert _line(panel) == "reconnected"
+    finally:
+        client.close()
+
+
 def test_an_answer_that_lands_after_the_song_went_up_is_still_heard(panel):
     # A song put up on the deadline goes up not knowing whether it has words,
     # and its answer arrives in the same Track a moment later. Copied at the

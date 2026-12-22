@@ -259,6 +259,8 @@ FIRST_CARD_WAIT_S = 1.0
 PLAYER_ART_RETRY_S = 15.0
 # Let the new cover and credits settle before bringing in the words.
 CARD_BEFORE_LYRICS_S = 0.25
+# Reserve the lyric column through normal lookups, even on a cold cache.
+LYRICS_GRACE_S = 3.0
 
 LINE_LEAD_S = 0.115
 WORD_LEAD_S = 0.150
@@ -364,6 +366,7 @@ class Track:
     # up half-made.
     deadline: float = 0.0
     lyrics_at: float = 0.0  # Earliest reveal on a song change; zero for startup.
+    compact_at: float = float("inf")
     library_request: dict | None = None
     edit_session: str = ""
     offset_edited: bool = False
@@ -1160,10 +1163,12 @@ class Overlay:
                 height)
 
     def _want_compact(self) -> bool:
-        # Only on a definite answer. While a fetch is still out the panel keeps
-        # whatever size it has, so a track change does not flicker through a
-        # collapse on its way to lyrics that were coming all along — nor back
-        # out of one on its way to another track that has none either.
+        # An offline library may keep retrying for the entire song. Release
+        # the empty space without marking the lookup complete: CARD_ONLY
+        # still needs to reveal any lyrics that arrive after reconnection.
+        if (self._lyrics_state == LYRICS_UNKNOWN and self._shown.scene == SCENE_CARD_ONLY
+                and time.monotonic() >= self._shown.compact_at):
+            return True
         return compact_target(self._lyrics_state, self._compact)
 
     def _retarget_size(self, animate: bool = True) -> None:
@@ -2054,6 +2059,8 @@ class Overlay:
         track = self._loading
         state = track.visible_lyrics_state
         track.scene = SCENE_CARD_ONLY if state == LYRICS_UNKNOWN else (scene or SCENE_READY)
+        if track.scene == SCENE_CARD_ONLY:
+            track.compact_at = time.monotonic() + LYRICS_GRACE_S
         self._shown = track
         self.track_key = track.snapshot.track_key()
         self.offset = track.offset
@@ -3382,7 +3389,8 @@ class Overlay:
         rescaled = self._static_mount_pending and not gliding
         if not gliding:
             self._static_mount_pending = False
-        static_mounted = (scene_changed or rescaled) and paused_current
+        static_mounted = paused_current and (
+            scene_changed or rescaled or self._want_compact() != self._compact)
         if static_mounted:
             self._mount_static_lyrics(snap)
         elif live_transport:
