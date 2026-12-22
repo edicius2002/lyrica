@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Shrink an empty lyric panel after three seconds of waiting, including while
+  paused. Late synced lyrics reopen the panel at the current playback position.
+- Add an optional `-TailscaleHost` to the Windows library tunnel. It tries the
+  Tailscale name first and falls back to the original SSH address.
 - Reduce three border styles to one. `comet` sent a bright head round an
   otherwise dark ring; `aurora` rotated neighbouring cover hues. Both are gone,
   and in the end for the same reason: a head is a place, and aurora's brightest
