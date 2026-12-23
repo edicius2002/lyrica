@@ -16,7 +16,7 @@ function badge(tabId, text, title) {
 async function stopListening(active, reason = "") {
   if (!active || active !== binding) return;
   binding = null;
-  badge(active.id, reason ? "!" : "", reason || "Identificar canciones de este video con Shazam");
+  badge(active.id, reason ? "!" : "", reason || "Identify tracks in this video with Shazam");
   await chrome.offscreen.closeDocument().catch(() => {});
   invalidate();
 }
@@ -51,7 +51,7 @@ function attachRecognition(tab, data) {
 async function toggle(tab) {
   const video = videoOf(tab);
   if (!video) {
-    badge(tab.id, "?", "Abre un video de YouTube para identificar la canción");
+    badge(tab.id, "?", "Open a YouTube video to identify the track");
     return;
   }
   const previous = binding;
@@ -66,7 +66,7 @@ async function toggle(tab) {
     if (contexts.length) await chrome.offscreen.closeDocument();
     await chrome.offscreen.createDocument({
       url: "listen.html", reasons: ["USER_MEDIA"],
-      justification: "Crear huellas locales del video elegido y mantener su reproducción."
+      justification: "Generate audio fingerprints locally while the selected video continues to play."
     });
     if (binding !== active) return;
     const current = await chrome.tabs.get(tab.id);
@@ -76,10 +76,10 @@ async function toggle(tab) {
     const ok = await chrome.runtime.sendMessage({to: "listener", token: active.token, streamId});
     if (!ok) throw Error("stream");
     if (binding !== active) return;
-    badge(tab.id, "DJ", "Identificando con Shazam · pulsa para detener");
+    badge(tab.id, "DJ", "Identifying tracks with Shazam · click to stop");
     invalidate();
   } catch {
-    await stopListening(active, "No se pudo iniciar. Recarga la pestaña de YouTube y vuelve a pulsar.");
+    await stopListening(active, "Recognition could not start. Reload the YouTube tab and try again.");
   }
 }
 
@@ -121,10 +121,10 @@ async function checkpoint(message) {
       active.result = result;
       const hit = typeof result === "object" && !result.candidate;
       const error = result === "error";
-      const status = result === "listening" || result.candidate ? "Verificando..." : "Sin coincidencia";
+      const status = result === "listening" || result.candidate ? "Verifying..." : "No match";
       badge(tab.id, hit ? "OK" : error ? "!" : "DJ",
-        (hit ? result.artist + " — " + result.title : error ? "Shazam no disponible" : status) +
-          " · pulsa para detener");
+        (hit ? result.artist + " — " + result.title : error ? "Shazam unavailable" : status) +
+          " · click to stop");
       invalidate();
     }
   }

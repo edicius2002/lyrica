@@ -1,101 +1,100 @@
-# Sets de DJ en YouTube
+# YouTube DJ sets
 
-La canción ocupa la primera línea. El nombre del set y el reloj de YouTube quedan debajo. **Según la lista** marca una estimación por tiempo. **Confirmada por audio** indica que dos huellas coinciden. La tarjeta se expande hacia arriba cuando hay letra sincronizada y vuelve al formato compacto para un tema sin letra. Lyrica busca en segundo plano las letras de la canción activa y de las dos siguientes. Las canciones repetidas guardan ajustes independientes.
+Lyrica displays the current track above the set title and video clock. The panel expands for synchronized lyrics and returns to a compact card when the next track has no timing data. The video remains the playback session throughout the set.
 
-## Prueba rápida
+## Getting started
 
-Haz clic en la cabecera de Lyrica y pulsa **Ctrl+D**. La demo de 22 segundos presenta una búsqueda, la tarjeta compacta de *Reparations* y una canción ficticia con letra sincronizada. Vuelve a pulsar **Ctrl+D** para salir antes. La demo no cambia la reproducción de YouTube. Con Lyrica cerrada también puedes iniciar el ejecutable con `--demo-dj`.
+1. Set up the [Chrome companion](configuration.md#chrome-companion) on Windows. Use Chrome 116 or later.
+2. Play a YouTube set at normal speed in one audible tab. Expand the description if YouTube has truncated the tracklist.
+3. Check the source label on the card. Lyrica can identify a track from a list without capturing audio. For missing or uncertain entries, [enable audio recognition](#audio-recognition) for that video.
 
-Para probar el reloj real abre [Boiler Room London en 1:04:24](https://www.youtube.com/watch?v=j6QqIbRPQ34&t=3864s). En esta rama la lista local sitúa *Reparations* de Yak entre 1:04:20 y 1:09:10 siguiendo [MixMachina](https://www.mixmachina.com/set/marlon-hoffstadt-b2b-malugi-boiler-room-london-club-heart-br-j6QqIbRPQ34/). Otras listas pueden discrepar. El nombre de la canción es una sugerencia hasta que se confirme por audio.
+For an example, open [Boiler Room London at 1:04:24](https://www.youtube.com/watch?v=j6QqIbRPQ34&t=3864s). The bundled [MixMachina listing](https://www.mixmachina.com/set/marlon-hoffstadt-b2b-malugi-boiler-room-london-club-heart-br-j6QqIbRPQ34/) places *Reparations* by Yak between 1:04:20 and 1:09:10. Published timestamps can vary.
 
-## Activación en Chrome para Windows
+For a local demonstration, focus Lyrica and press `Ctrl` + `D`. The 22-second sequence shows a search, a tracklist match, and a fictional track with synchronized lyrics. Press the shortcut again to exit early. The demonstration leaves playback and saved offsets unchanged. With Lyrica closed, run `Lyrica.exe --demo-dj` for the same sequence.
 
-1. Ejecuta la versión de Lyrica que contiene estos cambios con `LYRICA_BROWSER_SOURCE=1`.
-2. Carga [browser/chrome](../browser/chrome) como extensión desempaquetada. Si ya la tenías, pulsa **Recargar** en `chrome://extensions`. Abre de nuevo la pestaña del video.
-3. Reproduce un set en una sola pestaña audible a velocidad normal. Los cambios de tempo que hizo el DJ dentro del audio sí se pueden compensar.
-4. Si el video carece de capítulos accesibles, copia la lista con tiempos y presiona **Ctrl+V** con el panel de Lyrica enfocado. Solo se lee el portapapeles al pulsar el atajo sobre un video identificado.
+## Reading the card
 
-La extensión 1.5.0 usa los capítulos de la sesión multimedia y las pistas de capítulos del reproductor. Si faltan créditos, busca filas con tiempos y artista en la descripción del video actual. Solo comunica las filas con marcas de tiempo a Lyrica en tu equipo. Omite enlaces, comentarios y subtítulos. Si YouTube recorta la descripción, expándela. Con `LYRICA_YOUTUBE_KEY` también se puede consultar la descripción mediante la [API de YouTube](https://developers.google.com/youtube/v3/docs/videos/list).
+| Label | Interpretation |
+| --- | --- |
+| From tracklist | A published or imported timestamp identifies the probable track. |
+| Tracklist · Verifying | The listed track remains visible while Lyrica checks an audio candidate. |
+| Audio confirmed | Two compatible audio matches identify the recording. |
+| Saved match | A previous confirmation covers the current interval. |
+| Unidentified | The current interval has no reliable track credit. |
+| DJ set · No tracklist | Lyrica recognized a set but could not obtain a usable listing. |
 
-Lyrica reconoce señales como B2B, live at, DJ set y sesiones de radio. Para un video de título genérico de al menos 15 minutos exige tres artistas y tres temas diferentes, con al menos tres tramos de entre 30 segundos y 15 minutos. Omite títulos que indican entrevistas, tutoriales o podcasts. Las listas importadas manualmente siguen teniendo prioridad.
+Lyrica prepares lyrics for the current track and the next two entries. It prepares the current and next available covers independently. When available, the recording's album and duration guide the lyric search. The length of a segment in a mix can differ from the release duration. The cover search checks the artist and edition. If the primary catalog lacks a match, Lyrica can query Deezer by artist and title and prefers the single. A music note indicates that no cover could be verified.
 
-Esta rama incluye listas de ejemplo para Boiler Room London, Malugi en Awakenings MCR-T en Hungry4 y Six Sex con MCR-T en Ibiza. En Chrome, si falta el ID y coinciden exactamente el título y el canal y la duración difiere a lo sumo un segundo, Lyrica permite mostrar estos sets y guardar ajustes locales. Los saltos en el video requieren un ID confirmado.
+**Finding lyrics...** indicates a pending search. **Untimed lyrics** indicates text without synchronized lines. **Lyrics unavailable** means the providers returned no compatible lyrics. **Instrumental** requires an explicit flag on an exact match.
 
-En sets probables de al menos 20 minutos, si faltan los capítulos y la API no devuelve una descripción, Lyrica consulta la página pública de YouTube. Verifica el ID y la duración antes de usar la lista. Admite intervalos con inicio y fin como los de [MCR-T en Medellín](https://www.youtube.com/watch?v=ihSEfhrt_Dg). Si varios temas acreditan al artista del set a la derecha y ninguno a la izquierda, interpreta la lista en orden de tema y artista. Los huecos quedan sin identificar.
+## Audio recognition
 
-Si sigue faltando una lista utilizable, Lyrica consulta [WhatsTheID](https://whatstheid.com/) con el ID y [SetDigger](https://www.setdigger.com/) con el título público verificado de YouTube. Las consultas se ejecutan en paralelo y cada sitio recibe tu dirección IP. La lista con más temas identificados se completa con marcas de la otra fuente donde hay huecos. Para desactivar las consultas de páginas públicas usa `LYRICA_DJ_PUBLIC_LISTS=0`. Usa `LYRICA_DJ_SETS=0` para desactivar el modo DJ.
+Select **Extensions → Lyrica** during playback. Activation applies only to the selected video. Select the extension again to stop. Closing or reloading the tab, switching videos, or starting recognition in another tab also stops the session.
 
-Consulta [Búsqueda proactiva](dj-busqueda-proactiva.md) para conocer la precarga, el historial de confirmaciones y sus opciones de privacidad. Para impedir la lectura y escritura del historial usa `LYRICA_DJ_HISTORY=0`.
+| Extension badge | Status |
+| --- | --- |
+| DJ | Recognition is active. |
+| OK | A track has been confirmed. |
+| ! | Recognition encountered an error. Hover over the icon for details. |
+| ? | Open a supported YouTube video before activating recognition. |
 
-## Reconocer canciones por audio
+Chrome processes ten-second windows of tab audio in memory. The extension uses shazamio-core to generate fingerprints locally and sends them to an unofficial Shazam endpoint. The service receives a fingerprint, duration, timestamp, and connection IP address. It can identify the recording. The extension does not capture microphone input or send raw audio to Shazam.
 
-En Chrome 116 o posterior, recarga la extensión **Lyrica 1.5.0** y después la pestaña de YouTube. Reproduce el video a velocidad normal y pulsa **Extensiones → Lyrica**. El indicador **DJ** confirma que la escucha está activa. La primera identificación tarda unos 20 a 30 segundos si coinciden las dos primeras muestras. **OK** indica que se confirmó una canción. **!** indica un fallo. Pasa el puntero por el icono para consultar el estado.
+When the first two windows agree, identification typically requires about 20–30 seconds. Cuts, loops, tempo changes, and endpoint availability can affect recognition. Without a match, the panel can continue to display a listed track. See [recognition and storage](dj-recognition.md) for provider requests, retention periods, and opt-out settings.
 
-La extensión toma ventanas de 10 segundos del audio de esa pestaña. Calcula la huella localmente con shazamio-core y consulta un servicio no oficial de Shazam. El servicio recibe la huella, su duración, la hora y la dirección IP de la conexión, y puede reconocer la canción. El audio original se procesa en memoria dentro de Chrome. No se usa el micrófono. Dos resultados consecutivos deben coincidir en artista, título y avance del tiempo. La posición estimada en la grabación sirve para sincronizar la letra. Los cortes, bucles y cambios de tempo pueden impedir la coincidencia.
+## Synchronization and seeking
 
-Pulsa otra vez para detener la escucha. También se detiene al cerrar o recargar la pestaña, cambiar de video o iniciar el reconocimiento en otra pestaña. Si no hay coincidencia, Lyrica usa los capítulos disponibles. Una letra sincronizada depende de que algún proveedor la tenga.
+Focus Lyrica to adjust a track with synchronized lyrics. Press `+` or `-` on the main keyboard or numeric keypad for 0.25-second increments. Hold `Ctrl` with the main keyboard keys for one-second increments. The lower-right corner shows the signed offset to two decimal places. The limit is ±30 seconds. Returning to zero removes the correction.
 
-## Ajuste por canción y portadas
+Lyrica stores each occurrence separately by video and start position. When lyrics are unavailable, untimed, or loading, the offset remains hidden and cannot be changed. A previous correction remains intact.
 
-En un set, el desfase solo aparece y se puede editar cuando la canción tiene letra sincronizada. Si la letra falta o sigue cargando, Lyrica conserva el ajuste anterior sin mostrarlo ni modificarlo.
+Press `Enter` to align the first line with the current position. Selecting a line converts its timestamp to video time. Lyrica rejects destinations outside the current occurrence and selects the closest valid position in a loop. Without timing evidence, it assumes normal speed and a recording start at the listed timestamp. A DJ may introduce a track partway through the recording.
 
-Con Lyrica enfocada, usa las teclas **+** y **−** para adelantar o retrasar la letra en pasos de 0,25 s. También funcionan las del teclado numérico. Con **Ctrl** y los signos del teclado principal ajustas un segundo. El desfase aparece en la parte inferior derecha de la tarjeta con dos decimales y se guarda en el equipo por video y aparición de la canción, con un límite de ±30 segundos. Volver a cero borra la corrección. Las pruebas con **Ctrl+D** solo afectan a la demo.
+## Manual tracklists
 
-Lyrica prepara la portada del tema actual y la del siguiente tema identificado en la lista. Al cambiar de canción, la tarjeta muestra la portada preparada junto al título. Si la descarga sigue en curso, la imagen aparece al terminar.
+Copy a timed list and press `Ctrl` + `V` with the overlay focused on an identified video. Lyrica reads the clipboard on that command and keeps the pasted list in memory.
 
-La tarjeta separa el origen de la identificación del estado de la letra. **Según la lista** identifica una marca publicada. **Confirmada por audio** requiere dos muestras compatibles. **Audio guardado** indica una coincidencia anterior en ese intervalo.
-
-Si el catálogo devuelve una grabación compatible, Lyrica usa su duración y álbum para buscar la letra. La duración de la mezcla puede ser distinta. **Letra no encontrada** significa que los proveedores no devolvieron una letra compatible. **Instrumental** requiere una indicación explícita del proveedor en una coincidencia exacta. **Letra sin tiempos** identifica texto que no se puede sincronizar.
-
-La imagen se busca por el artista y la versión del tema. Si el catálogo habitual carece de una portada válida, Lyrica envía el artista y el título a Deezer y prefiere la edición del sencillo. Si no puede verificar la coincidencia muestra una nota musical.
-
-## Listas manuales y tiempos
-
-La lista pegada se conserva en memoria. Para reutilizarla, guarda un archivo UTF-8 en `%LOCALAPPDATA%\Lyrica\dj\VIDEO_ID.txt`, donde `VIDEO_ID` es el identificador de once caracteres que aparece tras `watch?v=`. Si configuraste `LYRICA_CACHE_DIR`, usa la carpeta `dj` de ese directorio. También se admite `VIDEO_ID.cue` para un único archivo con PERFORMER, TITLE e INDEX 01 por pista.
+For reuse, save a UTF-8 file at `%LOCALAPPDATA%\Lyrica\dj\VIDEO_ID.txt`. Replace `VIDEO_ID` with the eleven characters after `watch?v=`. If `LYRICA_CACHE_DIR` is set, use its `dj` subdirectory. A single-file `VIDEO_ID.cue` with `PERFORMER`, `TITLE`, and `INDEX 01` for each track is also supported.
 
 ```text
-0:00 Mar - Viento (Club Mix) [Sello]
-03:15 Sol - Bruma
+0:00 North - Tide (Club Mix) [Label]
+03:15 Coast - Mist
 06:00 ID - ID
-08:45 Mar - Viento (Club Mix)
+08:45 North - Tide (Club Mix)
 ```
 
-Los tramos sin identificar cortan la letra anterior. El lector reconoce horas, numeración y marcas entre corchetes. Trata el último bloque entre corchetes como sello salvo que indique una versión. El archivo local tiene prioridad sobre la lista generada por audio y los metadatos remotos. Vuelve a abrir el video después de modificar los archivos.
+Unknown intervals clear the previous lyrics. The parser accepts hour fields, track numbers, and bracketed timestamps. It treats a final bracketed field as a label unless it identifies an edition. Local files take priority over generated indexes and remote metadata. Reopen the video after editing a file.
 
-**+** y **−** corrigen el tiempo de la aparición actual. **Enter** alinea la primera línea con el momento actual dentro del límite de ajuste de Lyrica. Al hacer clic en una línea, el salto se convierte al tiempo del video y se descarta si cae fuera de la aparición. En un bucle se elige la posición válida más cercana. Sin referencias adicionales se supone que el tema empieza en su marca y avanza a velocidad normal. Un capítulo por sí solo no revela si el DJ empezó en el estribillo.
+## Optional audio indexing
 
-## Preparación opcional de audio con el código fuente
-
-Usa una copia autorizada del set que tenga el mismo reloj que el video. Los ejemplos se ejecutan en PowerShell desde la raíz del proyecto con las dependencias instaladas. La herramienta no descarga videos, no escucha el micrófono y no captura el audio del sistema.
+Use an authorized copy of the set with the same timeline as the video. Run these commands from a source checkout with the project dependencies installed. The indexer reads local files. It does not download videos or capture system or microphone audio.
 
 ```powershell
 $env:PYTHONPATH = "src"
-python -m lyrica.dj_index VIDEO_ID .\set.wav --references .\referencias
+python -m lyrica.dj_index VIDEO_ID .\set.wav --references .\references
 ```
 
-El set y sus referencias deben ser WAV PCM de 16 bits, mono o estéreo. Cada referencia se llama `Artista - Título.wav`. Usa un catálogo reducido que contenga las versiones del set. Se indexan hasta 15 minutos por referencia. Cada cuatro segundos se analiza una ventana de ocho segundos y se contrastan sus dos mitades. Dos resultados consecutivos compatibles permiten generar un tramo en `VIDEO_ID.sync.json`. La posición se interpola entre coincidencias para compensar el tempo. Un cambio brusco reinicia la correspondencia. Una lista local puede aprovechar puntos del índice si coinciden el nombre y el intervalo.
+Provide 16-bit mono or stereo PCM WAV files. Name each reference `Artist - Title.wav`. Use a small collection containing the actual editions in the set. The indexer reads up to 15 minutes per reference and compares both halves of an eight-second window every four seconds. Two consecutive compatible results establish an interval in `VIDEO_ID.sync.json`. Interpolation accounts for tempo changes. Abrupt discontinuities reset the mapping. A local list can use index points where the credit and interval agree.
 
-Los fragmentos muy breves, mashups y patrones repetidos pueden producir silencios o posiciones incorrectas. En [las pruebas reales](../research/dj_eval/REAL.md), las referencias procedían del mismo audio. El resultado no garantiza el reconocimiento de una grabación comercial distinta.
+Short clips, mashups, and repeated patterns can produce gaps or incorrect positions. The [recorded-video evaluation](../research/dj_eval/REAL.md) used references extracted from the same audio. Its results do not establish accuracy against independent commercial recordings.
 
-### AudD con límite de gasto
+### AudD
 
-Solo si tienes autorización para compartir esos fragmentos con [AudD](https://docs.audd.io/), configura `LYRICA_AUDD_TOKEN` y usa la alternativa siguiente. **Esta orden envía audio al proveedor y puede generar cargos.** El ejemplo limita el análisis a 10 solicitudes desde el comienzo del archivo. No hay envío automático al reproducir videos ni al trabajar con referencias locales.
+**This option uploads audio and may incur charges.** Use it only with permission to share the excerpts with [AudD](https://docs.audd.io/). Set `LYRICA_AUDD_TOKEN` and specify a request limit. This example allows up to ten requests from the beginning of the file.
 
 ```powershell
 python -m lyrica.dj_index VIDEO_ID .\set.wav --audd-limit 10
 ```
 
-Cada petición contiene ocho segundos de audio mono y las ventanas se solapan cuatro segundos. El tiempo de AudD se interpreta como una estimación del final de la muestra, con resolución de segundos. Verifica la versión y ajusta el desfase cuando sea necesario. Ambos métodos de identificación reemplazan el índice anterior del video únicamente cuando hay coincidencias confirmadas.
+Each request contains eight seconds of mono audio with a four-second overlap. Lyrica interprets the reported position as an estimate of the sample end with one-second resolution. Verify the edition and adjust the offset as needed. Normal playback and local reference indexing do not invoke AudD. Both indexing methods replace an earlier index only after a confirmed match.
 
-### Correlación vocal local
+### Local word alignment
 
-Para reforzar el reloj de un tema conocido, instala el extra opcional `dj-words` y proporciona un modelo local de faster-whisper ya descargado.
+Install the optional dependency and provide a previously downloaded faster-whisper model.
 
 ```powershell
 python -m pip install ".[dj-words]"
-python -m lyrica.dj_index VIDEO_ID .\set.wav --model .\modelo
+python -m lyrica.dj_index VIDEO_ID .\set.wav --model .\model
 ```
 
-También puedes proporcionar `VIDEO_ID.words.json` como una lista de pares `[[tiempo_video_en_segundos, "palabra"], ...]`. Lyrica busca secuencias únicas en las letras con tiempos por palabra, descarta coincidencias ambiguas y evita sustituir el reloj acústico si contradice la voz. Esta opción requiere una canción identificada. La precisión depende de la transcripción y de la versión de la letra.
-
-Para desactivar el modo DJ en la aplicación, usa `LYRICA_DJ_SETS=0`. El resto de la reproducción mantiene su funcionamiento habitual.
+Alternatively, supply `VIDEO_ID.words.json` as an array of pairs such as `[[12.5, "light"], [13.1, "returns"]]`. Lyrica compares unique word sequences with word-timed lyrics for an identified recording. It rejects ambiguous sequences and retains acoustic timing when the evidence conflicts. Accuracy depends on transcription quality and the recording edition.

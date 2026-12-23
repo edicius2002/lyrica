@@ -1,9 +1,4 @@
-"""Viabilidad amll-ttml-db (letras palabra-por-palabra TTML, gratis en GitHub).
-
- 1. Estructura del repo (carpetas por plataforma: ncm/spotify/qq/am).
- 2. Lookup directo por ID de Spotify vía raw.githubusercontent / jsDelivr.
- 3. Cobertura aproximada para canciones occidentales vs asiáticas.
-"""
+"""Evaluate amll-ttml-db coverage, platform indexes, and Spotify ID lookups."""
 import sys
 
 import requests
@@ -14,7 +9,7 @@ GH_API = "https://api.github.com/repos/amll-dev/amll-ttml-db"
 RAW = "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main"
 CDN = "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main"
 
-# Spotify track IDs conocidos
+# Known Spotify track IDs
 SPOTIFY_IDS = {
     "The Weeknd - Blinding Lights": "0VjIjW4GlUZAMYd2vXMi3b",
     "Taylor Swift - Anti-Hero": "0V3wPSX9ygBnCm8psDIegu",
@@ -24,16 +19,16 @@ SPOTIFY_IDS = {
 
 
 def main():
-    print("=== 1. Estructura del repo ===")
+    print("=== 1. Repository structure ===")
     r = requests.get(f"{GH_API}/contents/", timeout=15)
     if r.status_code == 200:
         dirs = [x["name"] for x in r.json() if x["type"] == "dir"]
-        print(f"Carpetas: {dirs}")
+        print(f"Directories: {dirs}")
     else:
-        print(f"GitHub API: HTTP {r.status_code} (límite 60 req/h sin auth)")
+        print(f"GitHub API: HTTP {r.status_code} (unauthenticated request)")
         dirs = []
 
-    print("\n=== 2. Lookup por Spotify ID (raw + jsDelivr) ===")
+    print("\n=== 2. Spotify ID lookup (raw + jsDelivr) ===")
     for name, sid in SPOTIFY_IDS.items():
         hits = []
         for base, label in [(RAW, "raw.github"), (CDN, "jsdelivr")]:
@@ -45,19 +40,19 @@ def main():
         else:
             print(f"  MISS {name}: {hits}")
 
-    print("\n=== 3. Tamaño de índices por plataforma ===")
+    print("\n=== 3. Platform index sizes ===")
     for d in ("spotify-lyrics", "ncm-lyrics", "qq-lyrics", "am-lyrics"):
         rr = requests.get(f"{CDN}/{d}/index.jsonl", timeout=20)
         if rr.status_code == 200:
             n = rr.text.count("\n")
-            print(f"  {d}: index.jsonl con ~{n} entradas")
+            print(f"  {d}: index.jsonl with ~{n} entries")
         else:
-            # probar listado vía API de git trees (solo conteo)
+            # Count files using the GitHub API.
             rr2 = requests.get(f"{GH_API}/contents/{d}", timeout=15)
             if rr2.status_code == 200:
-                print(f"  {d}: {len(rr2.json())} archivos (listado truncado a 1000)")
+                print(f"  {d}: {len(rr2.json())} files (listing capped at 1000)")
             else:
-                print(f"  {d}: no accesible (HTTP {rr.status_code}/{rr2.status_code})")
+                print(f"  {d}: unavailable (HTTP {rr.status_code}/{rr2.status_code})")
 
 
 if __name__ == "__main__":

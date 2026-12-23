@@ -1,53 +1,52 @@
-# Pruebas con videos reales de DJ
+# Evaluation with recorded DJ sets
 
-## Resultado
+The local matcher recovered known positions in the reference material. Identification of unfamiliar tracks requires an independent catalog or recognition service. Track edition and lyric timing require separate validation.
 
-El prototipo recupera bien posiciones ya conocidas. Para identificar canciones nuevas necesita un catálogo o un proveedor y conviene verificar la versión antes de aplicar su letra. En una mezcla rápida de 50 temas, 13 de los 49 intervalos medibles duraban ocho segundos o menos. Esperar ocho segundos a partir de cada cambio dejaría esos tramos sin tiempo para mostrar la letra antes de la siguiente marca.
+## Audio sources
 
-### Audio de dos videos
+Two videos originally published on YouTube were available through Wikimedia Commons under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The evaluation decoded 240p WebM files to 16 kHz mono PCM with VLC, resampled the signals to 4096 Hz, and varied pitch and speed together. The repository excludes the media files.
 
-Se analizaron dos videos publicados originalmente en YouTube y distribuidos por Wikimedia Commons bajo [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). Se usaron las versiones WebM de 240p, decodificadas a PCM mono de 16 kHz con la biblioteca de VLC. El ensayo vuelve a muestrear las señales a 4096 Hz y varía la velocidad y el tono conjuntamente. No se incluyen archivos multimedia en el repositorio.
+- Agencia LUSA, [DJ Set do padre Guilherme Peixoto, Parque Tejo](https://commons.wikimedia.org/wiki/File:Dj_Set_do_padre_Guilherme_Peixoto_acordou_peregrinos_no_Parque_Tejo_(1080p).webm), 89.58 seconds of audio. [WebM source for tejo.webm](https://upload.wikimedia.org/wikipedia/commons/transcoded/2/27/Dj_Set_do_padre_Guilherme_Peixoto_acordou_peregrinos_no_Parque_Tejo_%281080p%29.webm/Dj_Set_do_padre_Guilherme_Peixoto_acordou_peregrinos_no_Parque_Tejo_%281080p%29.webm.240p.vp9.webm).
+- deepbeeptv, [Sala deepbeep #1](https://commons.wikimedia.org/wiki/File:Sala_deepbeep_1_(2013).webm), 215.70 seconds of audio. [WebM source for sala.webm](https://upload.wikimedia.org/wikipedia/commons/transcoded/3/3a/Sala_deepbeep_1_%282013%29.webm/Sala_deepbeep_1_%282013%29.webm.240p.vp9.webm).
 
-- Agencia LUSA, [DJ Set do padre Guilherme Peixoto, Parque Tejo](https://commons.wikimedia.org/wiki/File:Dj_Set_do_padre_Guilherme_Peixoto_acordou_peregrinos_no_Parque_Tejo_(1080p).webm), 89,58 s de audio. [WebM para tejo.webm](https://upload.wikimedia.org/wikipedia/commons/transcoded/2/27/Dj_Set_do_padre_Guilherme_Peixoto_acordou_peregrinos_no_Parque_Tejo_%281080p%29.webm/Dj_Set_do_padre_Guilherme_Peixoto_acordou_peregrinos_no_Parque_Tejo_%281080p%29.webm.240p.vp9.webm).
-- deepbeeptv, [Sala deepbeep #1](https://commons.wikimedia.org/wiki/File:Sala_deepbeep_1_(2013).webm), 215,70 s de audio. [WebM para sala.webm](https://upload.wikimedia.org/wikipedia/commons/transcoded/3/3a/Sala_deepbeep_1_%282013%29.webm/Sala_deepbeep_1_%282013%29.webm.240p.vp9.webm).
+The [local experiment](real_video.py) divided the audio into ten 30-second blocks, three from the first video and seven from the second. The reference index contained the first 18 seconds of each block. Each test used an eight-second excerpt at three speeds and an unindexed excerpt from seconds 20–28. A correct match required the correct block and an initial error of at most 250 ms. The 30 positive queries represent ten distinct excerpts.
 
-El [ensayo local](real_video.py) separó 10 bloques de 30 segundos, tres del primer video y siete del segundo. Indexó los primeros 18 segundos de cada bloque. Por cada bloque comparó un fragmento de ocho segundos contra el catálogo a tres velocidades y otro fragmento no indexado entre los segundos 20 y 28. Un acierto exige el bloque correcto y un error inicial de hasta 250 ms. Las 30 sondas positivas corresponden a diez extractos distintos, no a 30 canciones.
+| Condition | Original matcher | Independent checks on both halves |
+| --- | ---: | ---: |
+| Original speed | 10/10 correct | 10/10 correct |
+| +4% speed | 10/10 correct | 10/10 correct |
+| −4% speed | 10/10 correct | 10/10 correct |
+| No reference | 4/10 false matches | 2/10 false matches |
 
-| Condición | Comparador original | Con comprobación de ambas mitades |
-|---|---:|---:|
-| Velocidad original | 10/10 posiciones correctas | 10/10 |
-| Velocidad +4 % | 10/10 | 10/10 |
-| Velocidad −4 % | 10/10 | 10/10 |
-| Sin referencia | 4/10 posiciones falsas | 2/10 posiciones falsas |
+Median initial error was 10 ms in each positive group. Independent checks on both halves reduced false positions on this sample. Repeated passages can still generate incorrect positions. The reference audio came from the same videos, so a separate evaluation with original commercial recordings remains necessary.
 
-La mediana del error inicial fue 10 ms en cada grupo positivo. Exigir coincidencia independiente de cada mitad en el mismo bloque y posición compatible redujo los falsos positivos. Es una exploración sobre la misma muestra. Los pasajes repetidos de una misma canción también pueden provocar una posición falsa. Falta una prueba independiente con grabaciones originales distintas del video.
+## External identification and lyrics
 
-Para repetir, guardar ambos WebM con los nombres indicados en una carpeta y ejecutar `python -B research/dj_eval/real_video.py ruta_de_la_carpeta` con NumPy y PyAV. Para reproducir la ruta de decodificación probada, usar exportaciones WAV mono PCM de 16 bits a 16 kHz llamadas `tejo.wav` y `sala.wav` en la misma carpeta. El script da prioridad al WAV.
+The [standard AudD demonstration](https://docs.audd.io/) received both public URLs. For Parque Tejo it returned *Padre Guilherme — Aleluia* at 02:19. The [event listing](https://www.mixesdb.com/w/2023-08-06_-_Padre_Guilherme_%40_World_Youth_Day%2C_Parque_Tejo%2C_Lisbon) opens with a remix of *Hallelujah*. This supports the identification but does not verify the exact second. Sala deepbeep exceeded the endpoint size limit. The original description credits Jaloo's version of *Cobrastyle*.
 
-### Identificación y letra
+[LRCLIB](https://lrclib.net/) returned no exact artist and title matches for either recording. Synchronized editions of *Cobrastyle* by Teddybears and Robyn had different durations. End-to-end vocal synchronization remained unverified.
 
-Se enviaron las dos URL públicas a la [demo estándar de AudD](https://docs.audd.io/). Para Parque Tejo devolvió *Padre Guilherme — Aleluia* y 02:19 en la grabación. La [lista del evento](https://www.mixesdb.com/w/2023-08-06_-_Padre_Guilherme_%40_World_Youth_Day%2C_Parque_Tejo%2C_Lisbon) abre con un remix de *Hallelujah*. Es compatible con la identificación, sin confirmar el segundo exacto. Sala deepbeep excedió el límite de tamaño del endpoint. La descripción original acredita *Cobrastyle* en versión de Jaloo.
+## Additional tracklists
 
-En las consultas a [LRCLIB](https://lrclib.net/) no hubo resultados para las dos combinaciones exactas de artista y título. Sí aparecieron letras sincronizadas de *Cobrastyle* de Teddybears y Robyn con duraciones distintas de la versión del video. No se validó sincronización vocal de extremo a extremo.
+The [tracklist parser](tracklists/probe.py) processed the following published lists without analyzing their audio. Intervals run between consecutive starts and exclude the final track.
 
-### Listas reales de otros dos sets
-
-Se pasó el texto de las listas por [el lector del prototipo](tracklists/probe.py). No se analizó el audio de estos otros dos sets. Los intervalos se calculan entre inicios consecutivos y excluyen el último tema.
-
-| Lista publicada | Marcas leídas | Mediana del intervalo | Intervalos de 8 s o menos |
-|---|---:|---:|---:|
-| [Armada Music Trance Mix, mayo 2022](https://www.mixesdb.com/w/2022-05-06_-_Unknown_Artist_-_Armada_Music_Trance_Mix_May_2022) | 17/17 | 273,5 s | 0/16 |
+| Published list | Parsed timestamps | Median interval | Intervals of 8 seconds or less |
+| --- | ---: | ---: | ---: |
+| [Armada Music Trance Mix, May 2022](https://www.mixesdb.com/w/2022-05-06_-_Unknown_Artist_-_Armada_Music_Trance_Mix_May_2022) | 17/17 | 273.5 s | 0/16 |
 | [DJs From Mars, A State of Dance Music 2020](https://www.mixesdb.com/w/2021-01-13_-_DJs_From_Mars_-_1001Tracklists_A_State_Of_Dance_Music_2020_Megamashup) | 50/50 | 13 s | 13/49 |
 
-En 64 títulos el lector incluyó el sello discográfico. Con el artista principal fijo, las cuatro búsquedas de control en LRCLIB con sello devolvieron cero resultados. Al quitarlo, *To The Light*, *Paradise* y *On My Mind* devolvieron letra sincronizada y *Sunstroke (Disco Citizens Evolution Mix)* devolvió registros instrumentales. Conviene limpiar solo etiquetas de sello conocidas y preservar la información del remix. Estas consultas se hicieron directamente al buscador de LRCLIB, sin pasar por los reintentos de los proveedores de producción.
+In the faster mix, 13 of 49 measurable intervals left at most eight seconds for recognition. Waiting eight seconds after each transition would leave no time to display lyrics for those entries.
 
-### Repetición con el código integrado
+The initial parser retained label names on 64 titles. Four control searches with labels and a fixed primary artist returned no LRCLIB results. Removing the labels produced synchronized results for *To The Light*, *Paradise*, and *On My Mind*, and instrumental records for *Sunstroke (Disco Citizens Evolution Mix)*. The parser must preserve remix information. These direct searches bypassed application retries.
 
-Desde el repositorio y con los dos WAV de 16 kHz en la carpeta indicada, se puede repetir el ensayo con el módulo de producción.
+## Reproduction and integrated results
+
+Save the sources as `tejo.webm` and `sala.webm` in a common directory. The first script uses NumPy and PyAV for WebM input. To reproduce the original decoding path, provide 16-bit mono PCM files at 16 kHz named `tejo.wav` and `sala.wav`. The first script prefers WAV files. The integrated test requires both WAV files.
 
 ```powershell
 $env:PYTHONPATH = "src"
-py -3.12 -B research/dj_eval/production_video.py ruta_de_la_carpeta
+python -B research/dj_eval/real_video.py .\samples
+python -B research/dj_eval/production_video.py .\samples
 ```
 
-El índice local recuperó las 30 posiciones conocidas. De los diez pasajes sin referencia descartó ocho y asignó posiciones incorrectas a dos. Esta prueba evalúa las ventanas individuales, antes de exigir dos reconocimientos consecutivos para publicar el tema. En las listas publicadas, el lector integrado conservó los 67 créditos y eliminó las 64 etiquetas finales de sello. Las consultas de audio con límite de gasto y la integración vocal son opcionales. La suite sustituye las peticiones de pago por respuestas de prueba.
+The integrated index recovered all 30 known positions. It rejected eight unindexed passages and assigned incorrect positions to two. These figures describe individual windows before the consecutive-match requirement. The integrated parser retained all 67 credits and removed 64 trailing labels. Automated tests use simulated responses for paid audio queries.

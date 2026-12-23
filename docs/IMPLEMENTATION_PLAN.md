@@ -1,21 +1,12 @@
-# Implementation Plan and Decision Log
+# Implementation history and decision log
 
-> **Status:** Word-by-word lyrics, four ranked sources behind one cascade. The overlay resolves
-> tracks from Spotify, YouTube, YouTube Music and SoundCloud, is packaged as a single executable
-> with a tray icon, and every pull request is linted and tested on Windows and macOS.
-> **Last updated:** 2026-09-07
-> **Review status:** Phase 9's border reworked in
-> [#144](https://github.com/edicius2002/lyrica/pull/144).
-> **Phase closure:** Steps 0–8 complete. Step 9 is demand-driven and has no end state; what is
-> currently open in it is listed under **Open** in the Decision Log, and the border's inner flank
-> is the live question there.
-> **Next delivery:** Nothing is scheduled. The next work is whichever open question is answered
-> first — the inner flank needs a judgement, and the frame budget above scale 1.25 needs a fix
-> nobody has designed.
+This document preserves architectural decisions, historical measurements, and phase checklists.
+The [documentation index](README.md) links to the current installation, configuration, and
+integration guides. See the [changelog](../CHANGELOG.md) for changes since the latest release.
 
 ---
 
-## Documentation Rule
+## Documentation policy
 
 This file is the repository's source of truth for confirmed product decisions, implementation
 progress, scope changes, and technical rationale.
@@ -34,7 +25,7 @@ progress, scope changes, and technical rationale.
 
 | Item              | Value                                                                        |
 | ----------------- | ---------------------------------------------------------------------------- |
-| Repository        | [edicius2002/lyrica](https://github.com/edicius2002/lyrica) (private)        |
+| Repository        | [edicius2002/lyrica](https://github.com/edicius2002/lyrica) (public)         |
 | Default branch    | `main`                                                                       |
 | Reference clones  | `repos/` — seven third-party projects, gitignored, behaviour reference only  |
 | Language          | **Python 3.11**                                                              |
@@ -62,7 +53,7 @@ progress, scope changes, and technical rationale.
 
 ---
 
-## Confirmed Folder Structure
+## Historical folder structure
 
 Create folders only when they have an active responsibility. No empty placeholders.
 
@@ -726,3 +717,4 @@ measurements and the reproducible probe are recorded in
 | 2026-09-01 | Three border styles become one (#144). `comet` and `aurora` removed, the ramp to white removed, and the light given a fringe and a core so its colour varies across its own cross-section instead of being one flat chroma at every distance. |
 | 2026-09-01 | The strip cap removed (#144). Every edge answers a transient in the frame it lands on, and the suite gained its first test that paints the way the app does — which is why the artefact had survived 865 green tests. |
 | 2026-09-01 | Plan brought up to the repository. The folder structure had still listed `smtc.py`, which has been `sessions/` for some time, and named 7 of the 37 modules that exist; the header had been reporting step 8 as the next delivery since step 9 shipped. Three questions opened (O.6 inner flank, O.7 frame budget, O.8 `CORE_HEAT`) and O.4 closed. |
+| 2026-12-23 | Standardized application and repository text in English. Added a documentation index and separated operator guidance from historical design records. |

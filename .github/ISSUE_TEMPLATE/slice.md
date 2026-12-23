@@ -1,24 +1,22 @@
 ---
-name: Delivery slice
-about: One slice of a phase, written immediately before its work
+name: Feature request
+about: Propose a change to Lyrica and describe its expected behavior.
 title: ''
 labels: ''
 ---
 
-<!--
-Written immediately before the work starts, not in a batch up front. An issue
-written too early freezes a decision before the thing it decides is understood.
--->
+## Use case
 
-**Phase:** <!-- e.g. 6 — Providers. See docs/IMPLEMENTATION_PLAN.md -->
+Describe the playback scenario and the current limitation.
 
-## The problem
+## Proposed behavior
 
-<!-- What is wrong or missing today. Prefer something measured over something
-assumed; if it is an assumption, say so. -->
+Describe what the application should display or do.
 
-## Wanted
+## Acceptance criteria
 
-- [ ]
+- [ ] Provide an observable outcome that would verify the change.
 
-## Out of scope
+## Additional context
+
+Include relevant platform or provider constraints. Remove credentials and private playback data.

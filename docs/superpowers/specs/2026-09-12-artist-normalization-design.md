@@ -1,189 +1,59 @@
-# Normalización de artistas y nombres de canales
+# Artist normalization design
 
-Estado: implementado y verificado el 2026-09-14; consultar el registro del plan.
-Fecha: 2026-09-12.
-Investigación: [ARTIST_CHANNEL_SUFFIXES.md](../../../research/ARTIST_CHANNEL_SUFFIXES.md).
+This design defines how a playback credit becomes a search candidate and which evidence can establish a display name. The [identity and cache contract](../../song-identity-sessions-cache.md) describes integration with playback and persistence.
 
-## Resultado esperado
+## Scope
 
-Una canción recibida como `BTS - Topic / Song` se busca como `BTS / Song`, con
-el mismo criterio que `Queen - Topic`. Un canal VEVO puede resolverse al nombre
-musical aunque su identificador no tenga espacios. Letras, portada y tarjeta
-utilizan la misma política de comparación de artistas y preservan la procedencia
-de las transformaciones. La consulta realizada sigue siendo distinta del nombre
-que devuelve y confirma un catálogo.
+The artist policy applies to lyric queries, artwork searches, and presentation. Preserve the original playback identity for session binding, offsets, and seeking. Keep the existing duration rules, title qualifiers, provider ranking, backing vocals, and line and word timing.
 
-## Alternativas consideradas
+Global replacement of channel suffixes can damage legitimate artist names. Independent rules in each provider can yield conflicting credits. A shared policy records the original artist and the transformation used for each reading. The provider can then validate the returned name under the appropriate rule.
 
-1. Quitar sufijos únicamente en Snapshot: pequeño cambio, pero no resuelve los
-   rechazos por espacios, la comparación por fragmentos ni la presentación.
-2. Política compartida con candidatos y procedencia: opción elegida. Limita
-   las reglas permisivas a candidatos derivados de canales y conserva interfaces
-   de compatibilidad para los consumidores actuales.
-3. Identificador musical universal y migración completa de la biblioteca:
-   requiere fuentes e identificadores ausentes; excede el problema investigado.
-
-## Restricciones globales
-
-- Python >=3.11; sin dependencias nuevas.
-- Conservar `Snapshot.artist`, `Snapshot.title`, `track_key()` y `playback_key()`.
-- Conservar los offsets por reproducción y los enlaces de sesión de Windows.
-- No cambiar el ranking de precisión, las voces, el backing ni sus tiempos.
-- No borrar cachés, tokens ni ajustes del usuario.
-- No acceder a servicios reales durante las pruebas automatizadas.
-- No activar aceleración de hardware ni iniciar una interfaz para este trabajo.
-- Ejecución directa por el agente principal, en tareas secuenciales.
-
-## Reglas decididas
+## Channel names
 
 ### Topic
 
-Retirar una sola etiqueta final completa ` - Topic` de la lectura normalizada,
-independientemente del reproductor; es una heurística explícita por formato,
-no una afirmación de que el origen esté verificado como YouTube. Reconocer
-capitalización indiferente, espacios Unicode y separadores `-`, `‐`, `‑`, `–`,
-`—`. Exigir espacios a ambos lados del separador, después de normalizarlos.
-Nunca dejar el nombre vacío ni eliminar una palabra interna.
+Normalize surrounding and repeated whitespace. Strip one complete terminal Topic label only when its separator and nonempty name meet the supported format. Handle case and supported dash variants consistently regardless of artist length. `BTS - Topic` and `Queen - Topic` become BTS and Queen. Preserve Topic itself, Hot Topic, and Artist-Topic. `Topic - Topic` resolves to Topic.
 
-`Topic - Topic` produce `Topic`; `Topic`, `Hot Topic` y `Artist-Topic` se
-conservan. `Artist-Topic` se mantiene por no cumplir el formato documentado.
-No eliminar sucesivamente etiquetas: la función debe ser idempotente para los
-casos admitidos; si al retirar una etiqueta el resultado aún tiene el mismo
-formato, conservar esa entrada ambigua y registrarla como caso no resuelto.
+The initial implementation recognizes the English suffix. Localized values including `Tema`, `Thema`, `Sujet`, and `トピック` remain test inputs until playback evidence supports them. Preserve internal hyphens and meaningful name components.
 
-La primera entrega activa solo `Topic`. `Tema`, `Thema`, `Sujet` y `トピック`
-quedan documentados para incorporación posterior con capturas reales de sesión:
-las traducciones de la ayuda no prueban que Windows publique esas cadenas.
+### Vevo and other labels
 
-### VEVO y añadidos generales
+A browser application permits channel-name alternatives without proving the active domain. A complete terminal VEVO suffix may be attached or separated by spaces or a dash. Require a nonempty body. Preserve a standalone VEVO name.
 
-Cuando Snapshot identifica un navegador, generar lecturas de canal; el nombre
-del navegador no prueba un dominio. Para `ArtistVEVO`, `Artist VEVO` y
-`Artist - VEVO`, retirar una terminación VEVO completa y su separador opcional.
-El cuerpo alfanumérico pegado se admite por la convención documentada; exigir
-cuerpo no vacío y no tratar `VEVO` aislado como artista desconocido.
+For `ArtistOfficialVEVO` or `ArtistMusicVEVO`, try the body without VEVO before the shorter artist alternative. Record `vevo` provenance. Avoid recursive removal of other prefixes, numbers, or words. Only this provenance permits comparison of whole names with spaces removed.
 
-Para `ArtistOfficialVEVO` y `ArtistMusicVEVO`, producir primero el cuerpo
-`ArtistOfficial`/`ArtistMusic` y una alternativa adicional `Artist`. No seguir
-recortando prefijos, números ni palabras arbitrarias. Todas estas lecturas
-llevan procedencia `vevo`: solo ellas permiten igualdad del nombre completo
-ignorando espacios después del plegado de acentos y puntuación.
+A separated terminal Official, Oficial, TV, Channel, Canal, YouTube, Productions, or Producciones can generate one low-priority alternative. Supported contexts include a separate word, a dash, parentheses, and brackets. Preserve unqualified Music, Records, DJ, MC, Band, Live, and Remix. Only a compatible returned credit can promote a tentative channel reading to a display name.
 
-Para etiquetas separadas al final `Official`, `Oficial`, `TV`, `Channel`,
-`Canal`, `YouTube`, `Productions`, `Producciones`, retirar una sola etiqueta
-como alternativa de menor confianza. Admitir palabra final, ` - etiqueta`,
-`(etiqueta)` y `[etiqueta]`. No admitir palabras pegadas fuera de las
-combinaciones VEVO anteriores. No borrar `Music`, `Records`, `DJ`, `MC`,
-`Band`, `Live` o `Remix` de artistas arbitrarios.
+## Candidate ordering
 
-La presentación inicial solo aplica espacios y Topic. Las alternativas VEVO o
-genéricas no se convierten automáticamente en el nombre visible. Se muestran
-cuando un proveedor devuelve un nombre completo compatible.
+Each candidate retains the queried and original artist, applied rule, search title, and original title for that interpretation. Keep the title-derived artist distinct from the channel.
 
-### Candidatos y presupuesto
+1. Use the primary normalized credit and remove a matching artist prefix from the title.
+2. Consider an explicit browser title in the form `Artist - Title` if distinct.
+3. Generate applicable Vevo readings.
+4. Preserve distinct compatibility readings.
+5. Evaluate lower-confidence generic suffix alternatives only when stronger candidates cannot supply the requested asset.
 
-Crear una representación de candidato que lleve artista consultado, artista
-original, regla aplicada, título consultado y título original de esa lectura.
-No confundir la interpretación extraída del título con el nombre del canal.
+Allow up to three structural readings and three additional suffix readings per snapshot. Deduplicate by artist, title, and comparison mode. Preserve edition evidence and prioritize specific credits extracted from the title.
 
-Orden:
+## Shared comparison policy
 
-1. Lectura principal con espacios/Topic corregidos y prefijo de artista quitado.
-2. Lectura explícita `Artista - Título` del título del navegador, si es distinta.
-3. Alternativas VEVO, cuando hay una terminación reconocida.
-4. Lecturas originales de compatibilidad que no dupliquen las anteriores.
-5. Alternativas de etiquetas genéricas, solo si los grupos anteriores no
-   produjeron letras utilizables o una portada/nombre según el consumidor.
+`artist_names.py` distinguishes `unknown`, `exact`, `credit`, `channel_alias`, and `mismatch`. Normalize case, accents, punctuation, and repeated spaces. Compare complete names or supported complete contributor credits. Queen and Queensryche are distinct. A Vevo-derived BillieEilish can match Billie Eilish. An arbitrary compact string does not grant that exception.
 
-Mantener como máximo las tres lecturas estructurales actuales y tres lecturas
-adicionales de sufijos: seis candidatos por Snapshot. Deduplicar por artista,
-título y modo de comparación; conservar evidencia de versión del título.
-El nombre específico extraído del título prevalece sobre un añadido genérico.
+Missing artists and collective credits such as Various Artists or Varios Artistas retain unknown status. Require a specific title or catalog credit to establish the performer. Existing contributor parsing has limits for group names that contain separators. Resolving those cases requires structured credits.
 
-## Comparación compartida
+Preserve provider title and duration weights and thresholds. A known incompatible artist vetoes a match. Missing information contributes no artist score.
 
-Crear un módulo puro `artist_names.py`. Devolver una relación explícita:
-`unknown`, `exact`, `credit`, `channel_alias` o `mismatch`.
+## Display identity
 
-- Plegar acentos, puntuación, mayúsculas y espacios repetidos para comparar.
-- Igualdad completa de nombres o de un crédito completo según la separación
-  de colaboraciones actualmente soportada; retirar la coincidencia por
-  subcadenas. `Queen` y `Queensryche` deben ser incompatibles.
-- Solo procedencia VEVO autoriza igualdad compacta del nombre completo.
-  `ArtistReading('BillieEilish', ..., 'vevo')` puede coincidir con
-  `Billie Eilish`; el texto arbitrario `BillieEilish` no gana esa regla.
-- Metadatos de artista ausentes siguen siendo desconocidos, sin bonificación
-  de artista ni capacidad por sí solos para confirmar un nombre visible.
-- `Various Artists` y `Varios Artistas`, después de retirar Topic, se tratan
-  como crédito colectivo desconocido. El nombre específico del título o del
-  catálogo es necesario para presentar un intérprete resuelto.
+`Lyrics.queried` stores the query. An optional `Lyrics.resolved` pair stores a compatible, noncollective artist and title returned by the provider. `source` identifies the lyric source. Hybrid results inherit the primary lyric identity.
 
-Esta entrega conserva la política existente de colaboradores compartidos.
-Resolver completamente grupos cuyos nombres contienen `&`, comas o palabras
-de enlace necesita créditos estructurados y es un trabajo separado; no se
-afirmará que esta entrega resuelve esa ambigüedad.
+Prefer a compatible artwork catalog credit, then resolved lyric metadata, a successful safe query, and the normalized snapshot. Revalidate cached Apple matches with the same artist requirement. A title or album match cannot override an incompatible artist. Discogs search results lack equivalent structured artist evidence and retain their own checks. Player thumbnails remain available as a fallback.
 
-La puntuación de cada proveedor conserva sus pesos de título/duración y sus
-umbrales. El componente artista usa la relación compartida: igualdad completa
-mantiene su peso de igualdad; crédito/alias usa el peso previo de compatibilidad;
-desconocido no suma; incompatibilidad impide aceptar el resultado.
+## Persistence and acceptance
 
-## Identidad confirmada y presentación
+Cache format v12 adds a validated optional resolved pair. Older v10–v12 records without it remain readable. Keep positional arguments compatible and support earlier tuple candidates. Topic lookups reuse clean keys. A negative result under the original channel name must leave the clean lookup available.
 
-Añadir a Lyrics un par opcional `resolved`, con el artista y título devueltos
-por el proveedor después de validar identidad. `queried` conserva la consulta.
-El campo `source` existente identifica la procedencia de las letras y de su
-nombre confirmado. Los proveedores solo llenan `resolved` con ambos campos
-presentes y un artista no colectivo; no inventar valores ausentes.
+Use `artist-mode:vevo` for Vevo-specific lyric, artwork, and match entries. Isolate both positive and negative results from ordinary queries. Preserve historical files and avoid inferring returned credits from query-only data.
 
-La tarjeta prioriza: catálogo de portada compatible, `Lyrics.resolved`, consulta
-exitosa segura, Snapshot normalizado. Una consulta compacta VEVO o un añadido
-genérico sin confirmación no debe convertirse en el nombre oficial visible.
-El híbrido conserva `resolved` de las letras principales, no del backing.
-
-Apple aplica el mismo veto de artista antes de puntuar; título y álbum no pueden
-compensar un artista conocido distinto. Volver a validar los JSON de matches
-almacenados al leerlos, en lugar de confiar en un `_score` antiguo.
-Discogs conserva sus controles propios: su respuesta de búsqueda no ofrece
-el mismo campo de artista estructurado; no se le atribuirá una validación que
-su respuesta no permite. La alternativa de miniatura del reproductor permanece.
-
-## Caché y compatibilidad
-
-Mantener el formato v12 y añadir `resolved` como campo opcional validado. Los
-hits v10/v11/v12 sin ese campo continúan legibles, con presentación de respaldo.
-No modificar firmas posicionales existentes: añadir contexto opcional por
-keyword y adaptadores para los pares/triples de candidatos anteriores.
-
-Las consultas Topic nuevas se hacen directamente con el nombre limpio, por lo
-que reutilizan la entrada limpia existente y un miss bajo `- Topic` no bloquea
-esa consulta. No copiar estados negativos entre variantes. Conservar archivos
-antiguos: esta entrega no intenta demostrar identidad de hits históricos que
-solo almacenan `queried` y carecen de metadatos del registro devuelto.
-
-Los candidatos VEVO requieren un discriminador `artist-mode:vevo` en clave e
-identidad de caché: el resultado aceptado por igualdad compacta no debe aparecer
-como hit de una consulta ordinaria con el mismo texto. Las consultas ordinarias
-conservan sus claves actuales. Aplicar el discriminador a letras, matches y
-portadas de candidatos VEVO. Un miss previo sin ese modo no bloquea el nuevo.
-
-No migrar imágenes opacas de un nombre de canal a otro artista ni afirmar que
-se han revalidado: los bytes antiguos no contienen crédito verificable. La
-revalidación de matches afecta a los JSON con metadatos; no sanea por sí sola
-todas las imágenes históricas ya descargadas.
-
-## Fuera de esta entrega
-
-Correcciones de `Birthday Mix`, reglas de `Letra`, separación general de
-guiones de títulos, años de remaster, sedes de conciertos e identidad universal
-de grabación. Se preservan como hallazgos del diagnóstico y no se eliminan de
-la lista de trabajo por completar este plan.
-
-## Aceptación
-
-Las pruebas deben cubrir entrada de Snapshot, solicitudes simuladas a los
-cuatro proveedores, selección de portadas, caché y nombre visible. Se exige
-que nombres cortos y largos reciban el mismo tratamiento de Topic; VEVO solo
-habilite su comparación con procedencia; Queen/Queensryche se rechace; la
-consulta limpia no herede misses del canal; los offsets y las claves de sesión
-permanezcan byte por byte iguales; y se respeten seis candidatos como máximo.
+Regression coverage includes short and long names, repeated suffixes, compact aliases, contributor mismatches, title versions, artwork, legacy records, and stable playback identity. See the [implementation record](../plans/2026-09-12-artist-normalization.md).

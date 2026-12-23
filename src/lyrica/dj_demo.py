@@ -41,12 +41,12 @@ class Demo:
     def __init__(self, now):
         self.start = now
         self.search = Slot("demo/search", Segment(0, 3860, "", ""), ready=True,
-                           status="Buscando canción…")
+                           status="Finding track…")
         self.track = Slot("demo/list", Segment(3860, 4150, "Yak", "Reparations"), ready=True)
-        self.voice = Slot("demo/voice", Segment(0, 30, "Vera Sur", "Luz de madrugada"),
+        self.voice = Slot("demo/voice", Segment(0, 30, "Vera Sur", "First Light"),
                           confirmed=True)
-        lines = ["La noche cambia de color", "Y el cielo vuelve a respirar",
-                 "Las luces flotan sobre el mar", "Ya va a amanecer"]
+        lines = ["The night changes color", "And the sky breathes again",
+                 "Lights drift across the sea", "Dawn is near"]
         self.lyrics = Lyrics(synced=True, lines=[(i * 3, line) for i, line in enumerate(lines)])
         for t, line in self.lyrics.lines:
             step = 3 / len(line.split())
@@ -64,7 +64,7 @@ class Demo:
             slot = self.voice
             if elapsed >= 11:
                 slot.lyrics, slot.ready = self.lyrics, True
-            title, pos = "Sesión nocturna", elapsed - 9
+            title, pos = "Night Session", elapsed - 9
         return Snapshot(app="Lyrica Demo", ok=True, playing=True, title=title,
                         artist="Boiler Room", duration=5006, position=pos,
                         updated_at=datetime.now(UTC)), slot

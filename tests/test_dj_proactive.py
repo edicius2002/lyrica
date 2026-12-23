@@ -71,7 +71,7 @@ def test_prewarm_is_invisible_and_confirmation_reuses_work(monkeypatch):
         if player.history_job:
             player.history_job.result(timeout=3)
         replay = see(109, None)
-        assert replay.song.title == "One" and replay.status == "Audio guardado"
+        assert replay.song.title == "One" and replay.status == "Saved match"
         assert replay.key == slot.key
         assert not see(99, None).song.title
         assert not see(120, None).song.title
@@ -225,11 +225,11 @@ def test_credit_and_duration_are_checked_on_the_recording_not_the_video(monkeypa
     record.lines = [(250, "wrong version")]
     assert dj._resolve(VIDEO, song)[1] is None
     slot = dj.Slot("a", song)
-    assert dj_card.lyric_label(slot) == "Buscando letra..."
+    assert dj_card.lyric_label(slot) == "Finding lyrics..."
     slot.ready = True
-    assert dj_card.lyric_label(slot) == "Letra no encontrada"
+    assert dj_card.lyric_label(slot) == "Lyrics unavailable"
     slot.lyrics = Lyrics(plain="Text")
-    assert dj_card.lyric_label(slot) == "Letra sin tiempos"
+    assert dj_card.lyric_label(slot) == "Untimed lyrics"
     record = Lyrics(instrumental=True, exact=False)
     assert dj._resolve(VIDEO, song)[1] is None
     record.exact = True
@@ -267,13 +267,13 @@ def test_candidate_keeps_list_identity_until_two_matches(monkeypatch):
     try:
         assert player.import_text(VIDEO, 3600, "0:00 Listed - Existing")
         listed = player.observe(VIDEO, "Session", 3600, 112, recognition=FIRST)
-        assert listed.song.title == "Existing" and "Verificando" in dj_card.badge(listed)[0]
+        assert listed.song.title == "Existing" and "Verifying" in dj_card.badge(listed)[0]
         live = player.observe(VIDEO, "Session", 3600, 122, recognition=SECOND)
-        assert live.song.title == "One" and "Confirmada" in dj_card.badge(live)[0]
+        assert live.song.title == "One" and "Audio confirmed" in dj_card.badge(live)[0]
         assert player.observe(VIDEO, "Session", 3600, 210, recognition="error") is listed
-        assert "Error" in dj_card.badge(listed)[0]
+        assert dj_card.badge(listed)[0] == "Tracklist · Audio error"
         player.observe(VIDEO, "Session", 3600, 215)
-        assert dj_card.badge(listed)[0].endswith("la lista")
+        assert dj_card.badge(listed)[0] == "From tracklist"
     finally:
         player.close()
 

@@ -1,10 +1,6 @@
-"""Viabilidad Musixmatch NO OFICIAL (API de la app de escritorio).
+"""Evaluate token availability, subtitle timing, and word timing on an unofficial endpoint.
 
-Prueba las condiciones reales:
- 1. ¿Se puede obtener un usertoken gratis? (token.get)
- 2. ¿Devuelve letras sincronizadas (subtitles) y palabra-por-palabra (richsync)?
- 3. ¿Aparecen captchas / límites?
-Esto es un endpoint no documentado: puede romperse o bloquearse en cualquier momento.
+The desktop API can change or restrict access without notice.
 """
 import json
 import sys
@@ -68,27 +64,27 @@ def richsync_call(token, artist, track):
     rb = body.get("richsync_body", "")
     if rb:
         lines = json.loads(rb)
-        return f"OK: {len(lines)} líneas word-synced (ej: {[w['c'] for w in lines[0]['l'][:5]]})"
-    return "sin richsync_body"
+        return f"OK: {len(lines)} word-timed lines (sample: {[w['c'] for w in lines[0]['l'][:5]]})"
+    return "Missing richsync_body"
 
 
 def main():
-    print("=== 1. Obtener usertoken gratuito ===")
+    print("=== 1. Request a user token ===")
     token, err = get_token()
     if not token:
-        print(f"FALLO token.get: {err}")
-        print("Condición real: Musixmatch está bloqueando la obtención de tokens (captcha/IP).")
+        print(f"token.get failed: {err}")
+        print("Token acquisition failed. Check endpoint availability and access restrictions.")
         return
-    print(f"Token obtenido: {token[:16]}... (gratis, sin registro)")
+    print("User token received.")
 
-    print("\n=== 2. Subtítulos + flags richsync (macro.subtitles.get) ===")
+    print("\n=== 2. Subtitles and richsync flags (macro.subtitles.get) ===")
     for artist, track in [("The Weeknd", "Blinding Lights"), ("Bad Bunny", "Monaco"),
                           ("Soda Stereo", "De Música Ligera")]:
         time.sleep(1.5)
         res = macro_call(token, artist, track)
         print(f"  {artist} - {track}: {res}")
 
-    print("\n=== 3. Richsync palabra por palabra (track.richsync.get) ===")
+    print("\n=== 3. Word-level timing (track.richsync.get) ===")
     for artist, track in [("The Weeknd", "Blinding Lights"), ("Taylor Swift", "Anti-Hero")]:
         time.sleep(1.5)
         print(f"  {artist} - {track}: {richsync_call(token, artist, track)}")

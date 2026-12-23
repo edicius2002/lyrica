@@ -5,26 +5,23 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lyrica"
 version = "0.2.7"
-description = "Real-time synced lyrics overlay (Spotify, YouTube, YT Music, SoundCloud)"
+description = "Synchronized lyrics and DJ track identification for Windows"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "GPL-3.0-or-later" }
 dependencies = [
     "requests>=2.31",
-    # Decoding and blurring the album art. tkinter reads neither JPEG nor a
-    # blur, and the backdrop needs both.
     "pillow>=10",
-    # The border. Its field is an exact profile evaluated per pixel over a
-    # signed distance, which is a few million floats a rebuild — a Python loop
-    # is three orders of magnitude too slow for a frame. It was an optional
-    # accelerator while the light was a blurred mask; since the light became
-    # arithmetic it is the only way `halo` runs at all.
     "numpy>=1.26",
-    # Windows only: it has no wheels elsewhere, and installing it unconditionally
-    # is what would stop the package installing on a Mac at all.
     "winsdk>=1.0.0b10; sys_platform == 'win32'",
     "pycaw>=20260927; sys_platform == 'win32'",
 ]
+
+[project.urls]
+Repository = "https://github.com/edicius2002/lyrica"
+Documentation = "https://github.com/edicius2002/lyrica/tree/main/docs"
+Issues = "https://github.com/edicius2002/lyrica/issues"
+Changelog = "https://github.com/edicius2002/lyrica/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dj-words = ["faster-whisper>=1.1"]
@@ -35,11 +32,7 @@ dev = [
     "pyinstaller>=6",
 ]
 
-# A GUI launcher, not a console one. `[project.scripts]` builds an executable
-# that allocates a console, which for an always-on-top overlay means a black
-# window sitting behind the lyrics for the entire session. Nothing is lost by
-# dropping it: the app already writes to a log file precisely because it has
-# nowhere else to write.
+# Start the desktop overlay without a console window.
 [project.gui-scripts]
 lyrica = "lyrica.app:main"
 
@@ -75,11 +68,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# Probes are throwaway scripts run by hand against live APIs. They print rather
-# than return, and swallowing a provider's failure is the point: one dead source
-# must not end the run before the others are measured. Imports come after the
-# stdout reconfiguration because the console must be UTF-8 before anything can
-# print a non-ASCII track title.
+# Manual provider probes report errors independently for each source.
 "research/viability/*" = ["BLE001", "S110", "T201", "E402", "E501"]
 # Tests name fixtures at module scope and assert on them.
 "tests/*" = ["S101"]

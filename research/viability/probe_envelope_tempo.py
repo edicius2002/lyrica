@@ -73,14 +73,14 @@ MIN_GAP_S = 0.20
 # gaps, compression flattening the range, an off-beat hat offering a second
 # defensible answer, a song's own swells moving the floor underneath.
 CASES = [
-    ("clic limpio", 128, {"punch": 0.90}),
-    ("+ acorde de fondo", 128, {"punch": 0.90, "pad": 0.45}),
-    ("comprimido (tipico)", 128, {"punch": 0.45, "pad": 0.55}),
-    ("muy comprimido", 128, {"punch": 0.25, "pad": 0.70}),
-    ("+ hat a contratiempo", 128, {"punch": 0.90, "offbeat": 0.55}),
-    ("+ subidas y bajadas", 128, {"punch": 0.70, "pad": 0.35, "swell": 5.0}),
-    ("techno rapido", 174, {"punch": 0.55, "pad": 0.55}),
-    ("balada lenta", 72, {"punch": 0.50, "pad": 0.50}),
+    ("isolated click", 128, {"punch": 0.90}),
+    ("+ background chord", 128, {"punch": 0.90, "pad": 0.45}),
+    ("typical compression", 128, {"punch": 0.45, "pad": 0.55}),
+    ("heavy compression", 128, {"punch": 0.25, "pad": 0.70}),
+    ("+ offbeat hi-hat", 128, {"punch": 0.90, "offbeat": 0.55}),
+    ("+ volume changes", 128, {"punch": 0.70, "pad": 0.35, "swell": 5.0}),
+    ("fast techno", 174, {"punch": 0.55, "pad": 0.55}),
+    ("slow ballad", 72, {"punch": 0.50, "pad": 0.50}),
 ]
 
 
@@ -172,8 +172,8 @@ def main() -> int:
     if not meter.available:
         raise SystemExit("no hay medidor")
 
-    print(f"{'caso':22s} {'real':>6s} {'medido':>8s} {'error':>8s} "
-          f"{'golpes':>7s} {'dinamica':>9s}")
+    print(f"{'case':22s} {'real':>6s} {'measured':>8s} {'error':>8s} "
+          f"{'onsets':>7s} {'dynamics':>9s}")
     answered, errors = 0, []
     for label, bpm, kw in CASES:
         path = click_track(bpm, **kw)
@@ -191,7 +191,7 @@ def main() -> int:
             errors.append(abs(got - bpm) / bpm * 100)
             error = f"{errors[-1]:7.1f}%"
             if min(abs(got - bpm * 2), abs(got - bpm / 2)) < abs(got - bpm):
-                octave = "  <-- octava"
+                octave = "  <-- octave"
         else:
             error = f"{'-':>8s}"
         print(f"{label:22s} {bpm:6.0f} "
@@ -202,12 +202,12 @@ def main() -> int:
     path.unlink(missing_ok=True)
     meter.close()
     if errors:
-        print(f"\n{answered} de {len(CASES)} dieron una tasa; "
-              f"error mediano {statistics.median(errors):.1f}%")
-    print("\ndinamica = desviacion / media del nivel: cuanto se mueve la musica,")
-    print("que no necesita encontrar ningun golpe para ser util.")
-    print("una fila marcada como octava no es un fallo del detector: es la")
-    print("ambiguedad que los catalogos comerciales tampoco resuelven.")
+        print(f"\n{answered} of {len(CASES)} cases returned a rate, "
+              f"median error {statistics.median(errors):.1f}%")
+    print("\nDynamics measure the standard deviation divided by the mean level.")
+    print("This measure remains useful without detected onsets.")
+    print("The octave label indicates a tempo ambiguity that can also occur")
+    print("in commercial catalogs.")
     return 0
 
 

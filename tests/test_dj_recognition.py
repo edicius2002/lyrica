@@ -60,7 +60,7 @@ def test_single_recognition_tracks_clock_reuses_lyrics_and_expires(monkeypatch, 
         assert seen == [(hit.title, 0)]
         assert not observe(170, again).song.title
         assert not observe(20, hit).song.title
-        assert observe(170, "miss").status == "Sin coincidencia"
+        assert observe(170, "miss").status == "No match"
         assert observe(180, None) is None
         assert not player.observe("abcdefghijk", "another", 100, 2)
     finally:

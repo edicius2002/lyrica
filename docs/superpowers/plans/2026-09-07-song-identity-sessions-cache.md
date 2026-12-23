@@ -1,6 +1,6 @@
 # Song Identity, Playback Sessions, and Lyrics Cache Implementation Plan
 
-> **Execution note:** The user explicitly prohibited additional workers. Execute this plan inline in the current session with red-green-refactor checkpoints.
+> Historical implementation plan. See the [current contract](../../song-identity-sessions-cache.md) for supported behavior.
 
 **Goal:** Reject contradictory lyric matches, keep all playback work bound to one stable Windows session, and make cached lyrics recover safely from provider failures.
 
@@ -95,4 +95,4 @@
 - [ ] Run `ruff check .`.
 - [ ] Review `git diff` and confirm prohibited rendering files and tests are untouched.
 - [ ] Commit coherent conventional changes locally without merge, push, issue, or PR operations.
-- [ ] Update the Orca worktree comment with exact verification status and commit ids.
+- [ ] Record verification results and the associated revisions.
