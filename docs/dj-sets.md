@@ -21,7 +21,11 @@ Lyrica reconoce señales como B2B, live at, DJ set y sesiones de radio. Para un 
 
 Esta rama incluye listas de ejemplo para Boiler Room London, Malugi en Awakenings y MCR-T en Hungry4. En Chrome, si falta el ID y coinciden exactamente el título y el canal y la duración difiere a lo sumo un segundo, Lyrica permite mostrar estos sets y guardar ajustes locales. Los saltos en el video requieren un ID confirmado.
 
-En otros sets probables de al menos 20 minutos sin lista utilizable, Lyrica consulta [WhatsTheID](https://whatstheid.com/) con el ID del video confirmado por Chrome. El servicio recibe ese identificador y la dirección IP de la conexión. Para desactivar esta consulta usa `LYRICA_DJ_PUBLIC_LISTS=0`. Solo se admiten marcas verificadas para el mismo video y duración, con un máximo de tres minutos por marca si faltan las siguientes. La disponibilidad depende del sitio y de su formato. Usa `LYRICA_DJ_SETS=0` para desactivar el modo DJ en la aplicación.
+En sets probables de al menos 20 minutos, si faltan los capítulos y la API no devuelve una descripción, Lyrica consulta la página pública de YouTube. Verifica el ID y la duración antes de usar la lista. Admite intervalos con inicio y fin como los de [MCR-T en Medellín](https://www.youtube.com/watch?v=ihSEfhrt_Dg). Si varios temas acreditan al artista del set a la derecha y ninguno a la izquierda, interpreta la lista en orden de tema y artista. Los huecos quedan sin identificar.
+
+Si sigue faltando una lista utilizable, Lyrica consulta [WhatsTheID](https://whatstheid.com/). Limita cada marca verificada de ese sitio a tres minutos si faltan las siguientes. Si tampoco hay resultados, la tarjeta indica que el set no tiene lista. Puedes pegar una lista o activar el reconocimiento por audio en esa pestaña.
+
+Ambas consultas públicas envían el ID del video confirmado por Chrome y exponen tu dirección IP al sitio consultado. Para desactivarlas usa `LYRICA_DJ_PUBLIC_LISTS=0`. Usa `LYRICA_DJ_SETS=0` para desactivar el modo DJ en la aplicación.
 
 ## Reconocer canciones por audio
 

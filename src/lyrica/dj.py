@@ -81,12 +81,33 @@ def _credit(label: str) -> tuple[str, str]:
     if (len(fields) != 2 or "://" in label or "www." in label.casefold()
             or any(not s.strip() or s.casefold() in _SKIP or len(s) > 200 for s in fields)):
         return "", ""
-    return Snapshot(artist=fields[0], title=fields[1]).norm_artist_title()
+    return fields[0], fields[1]
 
 
-def parse(text: str, duration: float) -> list[Segment]:
+def _seconds(stamp: str) -> int:
+    parts = [int(s) for s in stamp.split(":")]
+    if len(parts) == 3 and parts[1] >= 60:
+        return -1
+    return sum(n * 60**i for i, n in enumerate(reversed(parts)))
+
+
+def _title_first(credits, set_title):
+    # Reverse the entire list only when multiple tracks credit the billed
+    # performer on the right. A repeated track alone is not evidence.
+    name = " " + fold(set_title) + " "
+
+    def billed(field):
+        parts = re.split(r"\s*(?:&|,|\bfeat\.?)\s*", field, flags=re.IGNORECASE)
+        return any(len(part) >= 3 and f" {part} " in name for part in map(fold, parts))
+
+    return (sum(billed(right) for _, right in credits) >= 2
+            and not any(billed(left) for left, _ in credits))
+
+
+def parse(text: str, duration: float, *, set_title: str = "") -> list[Segment]:
     """Read timed chapters or a single-file CUE. Unknown rows end the preceding song."""
     rows = {}
+    ends = {}
     cue = bool(re.search(r"(?im)^\s*TRACK\s+\d+\s+AUDIO", text))
     if cue and len(re.findall(r"(?im)^\s*FILE\s", text)) > 1:
         return []
@@ -116,16 +137,30 @@ def parse(text: str, duration: float) -> list[Segment]:
                 label, stamp = match.groups()
             else:
                 continue
-            parts = [int(s) for s in stamp.split(":")]
-            if len(parts) == 3 and parts[1] >= 60:
-                continue
-            at = sum(n * 60**i for i, n in enumerate(reversed(parts)))
+            at = _seconds(stamp)
+            # Chrome may strip the first separator in "start - end title - artist".
+            if span := re.fullmatch(rf"[-\u2013\u2014]?\s*({_TIME})\s+(.+)", label):
+                end = _seconds(span[1])
+                if not at < end <= duration + 2:
+                    continue
+                ends[at] = end
+                label = span[2]
         if 0 <= at < duration:
             credit = _credit(label)
             rows[at] = credit if rows.get(at, credit) == credit else ("", "")
+    reverse = bool(set_title and not cue and _title_first(set(rows.values()), set_title))
     times = sorted(rows)
-    return [Segment(start, end, *rows[start])
-            for start, end in zip(times, [*times[1:], duration], strict=False)]
+    songs = []
+    for start, boundary in zip(times, [*times[1:], duration], strict=False):
+        artist, title = rows[start]
+        if reverse:
+            artist, title = title, artist
+        credit = Snapshot(artist=artist, title=title).norm_artist_title()
+        end = min(ends.get(start, boundary), boundary)
+        songs.append(Segment(start, end, *credit))
+        if end < boundary:
+            songs.append(Segment(end, boundary, "", ""))
+    return songs
 
 
 def directory() -> Path:
@@ -175,7 +210,7 @@ def _automatic(video_id, title, duration, chapters):
         return []
     known = dj_catalog.bundled(video_id, duration)
     likely = likely_set(title, duration)
-    songs = parse(chapters, duration)
+    songs = parse(chapters, duration, set_title=title)
     credits = {(fold(s.artist), fold(s.title)) for s in songs if s.title}
     # Unlabelled uploads need a credible sequence of music-length chapters.
     dense = (duration >= 900 and len({a for a, _ in credits}) >= 3
@@ -187,7 +222,10 @@ def _automatic(video_id, title, duration, chapters):
         return parse(known, duration)
     if not likely:
         return []
-    songs = parse(youtube.description_for(video_id), duration)
+    description = youtube.description_for(video_id)
+    if not description and duration >= 1200:
+        description = dj_catalog.video_description(video_id, duration)
+    songs = parse(description, duration, set_title=title)
     if len({(s.artist, s.title) for s in songs if s.title}) >= 3:
         return songs
     if duration >= 1200:
@@ -205,7 +243,7 @@ def load(video_id: str, title: str, duration: float, chapters: str = "") -> list
         raw = _read(base.with_suffix(".sync.json"))
         data = json.loads(raw) if raw else {}
         if local or data.get("tracklist"):
-            songs = parse(local or data["tracklist"], duration)
+            songs = parse(local or data["tracklist"], duration, set_title=title if local else "")
         else:
             songs = _automatic(video_id, title, duration, chapters)
         if data:
@@ -283,6 +321,7 @@ class Player:
         self.live = None
         self.reading = None
         self.searching = None
+        self.unlisted = None
 
     def close(self):
         self.workers.close()
@@ -293,7 +332,7 @@ class Player:
         self.slots = []
         self.index = None
         self.pending.clear()
-        self.live = self.reading = self.searching = None
+        self.live = self.reading = self.searching = self.unlisted = None
 
     def import_text(self, video_id, duration, text):
         """A deliberate paste replaces this set in memory until the video changes."""
@@ -393,6 +432,9 @@ class Player:
                 slot.lyrics = lyrics
                 slot.ready = True
             elif result.kind == "set":
+                if self.searching and not result.value and duration >= 1200:
+                    self.unlisted = Slot(f"dj/{video_id}/unlisted", self.searching.song,
+                                         ready=True, status="Set DJ · Sin lista")
                 self.searching = None
                 self.slots = [Slot(s.key(video_id), s, ready=not s.title)
                               for s in result.value]
@@ -412,7 +454,7 @@ class Player:
                     break
             return live
         if not self.slots:
-            return live or self.searching
+            return live or self.searching or self.unlisted
         i = max(0, bisect_right(self.slots, at, key=lambda s: s.song.start) - 1)
         if self.index != i:
             self.index = i

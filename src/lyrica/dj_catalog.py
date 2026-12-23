@@ -1,4 +1,5 @@
 """Timed set listings. Return only evidence for the exact video and its clock."""
+import json
 import logging
 import os
 import re
@@ -93,6 +94,49 @@ def local_id(snap: Snapshot) -> str:
 def bundled(video: str, duration: float) -> str:
     entry = _SETS.get(video)
     return entry[3] if entry and abs(entry[2] - duration) <= 1 else ""
+
+
+def _video_description(page, video, duration):
+    match = re.search(r'"videoDetails"\s*:\s*({)', page)
+    if not match:
+        return ""
+    try:
+        info, _ = json.JSONDecoder().raw_decode(page, match.start(1))
+        if info.get("videoId") != video or abs(int(info["lengthSeconds"]) - duration) > 2:
+            return ""
+        text = info.get("shortDescription")
+        return text[:24000] if isinstance(text, str) else ""
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return ""
+
+
+@lru_cache(maxsize=32)
+def _watch_description(video, duration):
+    # Read only public page metadata, without cookies, redirects or media requests.
+    with requests.get("https://www.youtube.com/watch", params={"v": video},
+                      headers={"Accept-Language": "es"}, timeout=(3, 8),
+                      allow_redirects=False, stream=True) as response:
+        if response.status_code != 200:
+            return ""
+        page = bytearray()
+        for block in response.iter_content(65536):
+            page.extend(block)
+            if len(page) > 4000000:
+                break
+            at = page.find(b'"videoDetails"')
+            if at >= 0 and (len(page) - at >= 131072 or b'</script>' in page[at:]):
+                break
+        return _video_description(page.decode("utf-8", "replace"), video, duration)
+
+
+def video_description(video, duration):
+    if os.getenv("LYRICA_DJ_PUBLIC_LISTS") == "0" or not re.fullmatch(r"[\w-]{11}", video):
+        return ""
+    try:
+        return _watch_description(video, round(duration))
+    except (requests.RequestException, OSError):
+        logger.info("DJ video description unavailable")
+        return ""
 
 
 class _Listing(HTMLParser):

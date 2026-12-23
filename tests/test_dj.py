@@ -167,3 +167,56 @@ def test_native_chapters_can_identify_a_set_without_sending_a_query(tmp_path, mo
     native = "0:00 A - Test\n02:00 B - Test\n5:30 C - Test"
     assert len(dj.load(VIDEO, "House DJ Set", 900, native)) == 3
     assert not dj.load(VIDEO, "Home movies", 900, native)
+
+
+def test_ranged_chapters_with_title_first_and_uncredited_gaps(monkeypatch, tmp_path):
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(dj.youtube, "description_for", lambda _: pytest.fail("unneeded lookup"))
+    rows = """00:00 - 01:00 North - Guest
+    01:00 - 03:00 South - DJ Example
+    37:10 - 41:00 CLUBHOUSE - MCR-T & Six Sex & Victoria
+    41:00 - 44:25 East - DJ Example & Guest"""
+    for text in [rows, rows.replace(" - ", " ", 1), rows.replace(":00 - ", ":00 ")]:
+        songs = dj.load(VIDEO, "DJ Example - Live From Medellin", 3181.021, text)
+        assert songs[0] == dj.Segment(0, 60, "Guest", "North")
+        assert songs[2] == dj.Segment(180, 2230, "", "")
+        assert songs[3] == dj.Segment(2230, 2460, "MCR-T & Six Sex & Victoria", "CLUBHOUSE")
+        assert songs[-1] == dj.Segment(2665, 3181.021, "", "")
+    normal = dj.parse("0:00 - 2:10 Artist - Song\n2:30 - 3:11 B - Moon", 200)
+    assert normal[0] == dj.Segment(0, 130, "Artist", "Song")
+    assert normal[1] == dj.Segment(130, 150, "", "")
+
+
+def test_likely_live_set_keeps_dj_card_without_a_list_and_accepts_late_chapters(
+        monkeypatch, tmp_path):
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
+    monkeypatch.setattr(dj.youtube, "description_for", lambda _: "")
+    monkeypatch.setenv("LYRICA_DJ_PUBLIC_LISTS", "0")
+    p = dj.Player()
+    try:
+        def observe(chapters=""):
+            return p.observe(VIDEO, "MCR-T - Live From Medellin", 3181.021, 2300, chapters)
+
+        observe()
+        wait_for(lambda: (observe(), p.searching is None)[1])
+        slot = observe()
+        assert slot and not slot.song.title and "DJ" in slot.status
+        rows = "00:00 A - First\n03:00 B - Second\n37:10 C - Third"
+        assert wait_for(lambda: observe(rows).song.title) == "Third"
+        assert p.observe("9876543210a", "Camera setup", 3181, 2300) is None
+    finally:
+        p.close()
+
+
+def test_public_video_description_requires_matching_id_and_duration():
+    import json
+
+    from lyrica import dj_catalog
+
+    info = {"videoId": VIDEO, "lengthSeconds": "3182", "shortDescription": "1:00 A - First"}
+    page = 'var player = {"videoDetails":' + json.dumps(info) + '};'
+    assert dj_catalog._video_description(page, VIDEO, 3181) == info["shortDescription"]
+    assert not dj_catalog._video_description(page, "9876543210a", 3181)
+    assert not dj_catalog._video_description(page, VIDEO, 55)
+    assert not dj_catalog._video_description(page[:-10], VIDEO, 3181)
