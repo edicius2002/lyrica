@@ -66,6 +66,8 @@ class Recognition:
     title: str
     at: float
     offset: float
+    candidate: bool = False
+    first: tuple[float, float] | None = None
 
 
 def _recognition(value, source, video, position):
@@ -75,7 +77,9 @@ def _recognition(value, source, video, position):
         raise ValueError("missing YouTube timeline")
     if value in ("listening", "miss", "error"):
         return value
-    if not isinstance(value, dict) or value.keys() != {"artist", "title", "at", "offset"}:
+    fields = {"artist", "title", "at", "offset"}
+    if not isinstance(value, dict) or value.keys() not in (
+            fields, fields | {"first"}, fields | {"candidate"}):
         raise ValueError("invalid recognition")
     for field in (value["artist"], value["title"]):
         if (not isinstance(field, str) or not field.strip() or len(field) > 200
@@ -84,7 +88,19 @@ def _recognition(value, source, video, position):
     at, offset = _seconds(value["at"]), _seconds(value["offset"])
     if at is None or offset is None or offset > 86400 or not 0 <= position - at < 38:
         raise ValueError("invalid recording time")
-    return Recognition(value["artist"], value["title"], at, offset)
+    first = None
+    if "candidate" in value and (value["candidate"] is not True or position - at >= 30):
+        raise ValueError("invalid candidate")
+    if "first" in value:
+        pair = value["first"]
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("invalid first window")
+        x, y = map(_seconds, pair)
+        if (x is None or y is None or y > 86400 or not 9 <= at - x <= 32
+                or abs(offset - y - (at - x)) > .65 + .12 * (at - x)):
+            raise ValueError("inconsistent recording clocks")
+        first = x, y
+    return Recognition(value["artist"], value["title"], at, offset, "candidate" in value, first)
 
 
 @dataclass(frozen=True)

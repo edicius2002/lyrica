@@ -19,7 +19,7 @@ def badge(slot):
     if not slot.song.title:
         return slot.status or "Sin identificar", "#f0c990"
     if slot.confirmed:
-        return "✓  Confirmada por audio", "#94e9bf"
+        return slot.status or "✓  Confirmada por audio", "#94e9bf"
     return "Según la lista", "#f0c990"
 
 

@@ -28,8 +28,19 @@ async function captureTab(all) {
   if (active === binding && videoOf(tab) === active.video) all.push(tab);
 }
 
+function observeClock(active, position) {
+  const now = Date.now();
+  if (active.clock && Math.abs(position - active.clock.position -
+      (now - active.clock.now) / 1000) > 1.5) {
+    active.result = "listening";
+    active.afterSeek = position;
+  }
+  active.clock = {position, now};
+}
+
 function attachRecognition(tab, data) {
   if (!binding || tab.id !== binding.id || data.external_id !== binding.video) return;
+  observeClock(binding, data.position);
   const found = binding.result;
   if (typeof found === "object" && (data.position < found.at || data.position >= found.at + 38)) {
     binding.result = "listening";
@@ -95,13 +106,22 @@ async function checkpoint(message) {
   const data = await readTab(tab);
   if (active !== binding) return "stop";
   if (data?.external_id !== active.video || !Number.isFinite(data.duration)) return null;
+  observeClock(active, data.position);
   if (message.result) {
     const result = message.result;
+    if (Number.isFinite(message.expected) && Math.abs(data.position - message.expected) > 1) {
+      active.result = "listening";
+      invalidate();
+      return null;
+    }
+    if (result.first && active.afterSeek !== undefined && result.first[0] < active.afterSeek - 1) {
+      return null;
+    }
     if (typeof result !== "object" || (data.position >= result.at && data.position < result.at + 30)) {
       active.result = result;
-      const hit = typeof result === "object";
+      const hit = typeof result === "object" && !result.candidate;
       const error = result === "error";
-      const status = result === "listening" ? "Verificando..." : "Sin coincidencia";
+      const status = result === "listening" || result.candidate ? "Verificando..." : "Sin coincidencia";
       badge(tab.id, hit ? "OK" : error ? "!" : "DJ",
         (hit ? result.artist + " — " + result.title : error ? "Shazam no disponible" : status) +
           " · pulsa para detener");

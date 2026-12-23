@@ -1,5 +1,5 @@
 import init from "./vendor/shazamio-core/shazamio-core.mjs";
-import { signature, identify, consistent } from "./fingerprint.mjs";
+import { signature, identify, scan } from "./fingerprint.mjs";
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -20,35 +20,29 @@ async function listen({token, streamId}, respond) {
     });
     source.connect(node);
     respond(true);
-    let previous;
-    while (stream.active) {
+    async function read() {
       const at = await check();
-      if (at === "stop") break;
-      if (!Number.isFinite(at)) {
-        await delay(1500);
-        continue;
-      }
-      let samples = await new Promise(resolve => {
+      if (at === "stop") return "stop";
+      if (!Number.isFinite(at)) return null;
+      const samples = await new Promise(resolve => {
         const timeout = setTimeout(() => resolve(null), 13000);
         node.port.onmessage = ({data}) => { clearTimeout(timeout); resolve(data); };
         node.port.postMessage("read");
       });
       const end = await check();
-      if (end === "stop") break;
-      if (!samples || !Number.isFinite(end) || Math.abs(end - at - 10) > 0.65) continue;
-      const sig = signature(samples, context.sampleRate);
-      samples = null;
-      let result = "miss";
-      if (sig) {
-        try { result = await identify(sig, at); }
-        catch { result = "error"; }
-      }
-      const confirmed = consistent(previous, result);
-      previous = result;
-      if (!confirmed && typeof result === "object") result = "listening";
-      if (await check({result}) === "stop") break;
-      await delay(result === "error" ? 50000 : result === "listening" ? 0 : 9000);
+      if (end === "stop") return "stop";
+      if (!samples || !Number.isFinite(end) || Math.abs(end - at - 10) > 0.65) return null;
+      return {sig: signature(samples, context.sampleRate), at, end, finished: performance.now()};
     }
+    await scan({
+      read, lookup: identify, delay, running: () => stream.active,
+      async publish(result, {end, finished}) {
+        const expected = end + (performance.now() - finished) / 1000;
+        const position = await check({result, expected});
+        if (position === "stop") return "stop";
+        return Number.isFinite(position) && Math.abs(position - expected) <= 1;
+      }
+    });
   } catch {
     respond(false);
   } finally {

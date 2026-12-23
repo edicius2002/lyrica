@@ -43,3 +43,39 @@ export async function identify(sig, at) {
       hit.offset > 86400 || Math.abs(hit.timeskew || 0) > 0.12) return "miss";
   return {artist, title, at, offset: hit.offset};
 }
+
+// One network request at a time. While awaiting the first response, sample
+// the next independent window locally. Discard it on a miss, error or seek.
+export async function scan({read, lookup, publish, delay, running}) {
+  let previous, pending;
+  while (running()) {
+    const sample = await (pending || read());
+    pending = undefined;
+    if (sample === "stop") break;
+    if (!sample) {
+      previous = undefined;
+      await delay(1500);
+      continue;
+    }
+    const {sig, at} = sample;
+    let match = "miss";
+    if (sig) {
+      const response = lookup(sig, at).catch(() => "error");
+      if (!previous) pending = read().catch(() => null);
+      match = await response;
+    }
+    const paired = consistent(previous, match);
+    const hit = match && typeof match === "object";
+    const result = !hit ? match : paired
+      ? {...match, first: [previous.at, previous.offset]}
+      : {...match, candidate: true};
+    const accepted = await publish(result, sample);
+    if (accepted === "stop") break;
+    previous = accepted && hit ? match : undefined;
+    if (!previous || paired) {
+      if (pending && await pending === "stop") break;
+      pending = undefined;
+      await delay(match === "error" ? 50000 : paired ? 9000 : 1200);
+    }
+  }
+}

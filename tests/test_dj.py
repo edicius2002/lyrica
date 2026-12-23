@@ -216,7 +216,7 @@ def test_public_video_description_requires_matching_id_and_duration():
 
     info = {"videoId": VIDEO, "lengthSeconds": "3182", "shortDescription": "1:00 A - First"}
     page = 'var player = {"videoDetails":' + json.dumps(info) + '};'
-    assert dj_catalog._video_description(page, VIDEO, 3181) == info["shortDescription"]
-    assert not dj_catalog._video_description(page, "9876543210a", 3181)
-    assert not dj_catalog._video_description(page, VIDEO, 55)
-    assert not dj_catalog._video_description(page[:-10], VIDEO, 3181)
+    assert dj_catalog._video_info(page, VIDEO, 3181)[0] == info["shortDescription"]
+    assert not dj_catalog._video_info(page, "9876543210a", 3181)[0]
+    assert not dj_catalog._video_info(page, VIDEO, 55)[0]
+    assert not dj_catalog._video_info(page[:-10], VIDEO, 3181)[0]

@@ -1,23 +1,29 @@
-# Búsqueda proactiva en sets sin lista
+# Búsqueda proactiva en sets de YouTube
 
-Propuesta para la rama `prototype/dj-transition`. Las medidas de latencia que siguen son estimaciones. Esta propuesta todavía no se ha incorporado al reconocimiento por audio.
+La extensión 1.5.0 y la rama `prototype/dj-transition` combinan listas públicas, huellas opcionales y tramos reconocidos en el equipo. La detección por lista funciona sin activar el reconocimiento de audio.
 
-## Cuando falta la lista en YouTube
+## Listas
 
-Consultar fuentes por ID de video y contrastar la duración antes de usar los tiempos. Mantener la preferencia de listas importadas, el interruptor `LYRICA_DJ_PUBLIC_LISTS` y la etiqueta «Según la lista». Las marcas sueltas tienen que caducar para evitar extender una canción durante un hueco.
+Lyrica prioriza importaciones, capítulos y listas locales. En un set probable de al menos 20 minutos sin información suficiente, busca marcas en la descripción de YouTube, WhatsTheID y SetDigger. Las consultas a estos dos últimos sitios se ejecutan en paralelo. Si no se obtiene un título público de YouTube con el mismo ID y duración, solo se usa la copia local de SetDigger, si existe.
 
-El [set de Six Sex y MCR-T en Ibiza](https://www.youtube.com/watch?v=a4beS2iGv_E) ilustra el problema. [Mix Machina](https://www.mixmachina.com/set/six-sex-and-mcr-t-boiler-room-ibiza-live-from-earth-a4beS2iGv_E/) publica ocho entradas para ese ID. Lyrica aún no consulta ese sitio. Una consulta directa durante la investigación devolvió HTTP 429. Hay que respetar el límite de peticiones y permitir que la reproducción continúe sin esa fuente. Evaluar primero si ofrece una vía estable de consulta por ID y documentar el envío del identificador al proveedor. Una sesión de nombre parecido o la [versión de SoundCloud](https://set79.com/tracklist/soundcloud.com/platform/six-sex-mcr-t-live-ibiza) puede tener otro montaje.
+Para [Intercell](https://www.youtube.com/watch?v=VTfAxGkQi0o), [SetDigger](https://www.setdigger.com/setlists/funk-tribu-b2b-pegassi-at-intercell-klokgebouw-2025) devuelve una lista con el ID exacto. Se ignoran los videos relacionados. Una lista con menos de tres créditos distintos de SetDigger se descarta. La lista más completa tiene prioridad. La otra puede completar huecos si la canción empieza dentro de ellos, sin desplazar su reloj. Las marcas aisladas caducan después de tres minutos.
 
-## Cuando tampoco hay lista externa
+El [set de Ibiza](https://www.youtube.com/watch?v=a4beS2iGv_E) incluye ocho créditos publicados por [Mix Machina](https://www.mixmachina.com/set/six-sex-and-mcr-t-boiler-room-ibiza-live-from-earth-a4beS2iGv_E/) en el catálogo local. La consulta directa al sitio devolvió HTTP 429. Lyrica no automatiza consultas a ese proveedor.
 
-1. Conservar el clic manual por pestaña y video para iniciar [tabCapture](https://developer.chrome.com/docs/extensions/reference/api/tabCapture). Detener el proceso al navegar. No guardar audio ni huellas.
-2. En `browser/chrome/listen.js`, procesar ventanas independientes de 10 s. Solapar la captura siguiente con la consulta de la anterior. Limitar a una petición en vuelo y descartar resultados anteriores a un salto.
-3. Una primera coincidencia permite preparar el tema mientras se comprueba la segunda ventana. Hoy se sustituye por `listening`. Si se amplía el protocolo, validar el candidato en `worker.js` y `browser_source.py`, separado de una coincidencia confirmada. Empezar con la caché local para evitar enviar títulos tentativos a más servicios.
-4. Promover el tema únicamente tras dos coincidencias compatibles de artista, título y avance. Usar los dos pares de tiempo del video y de la grabación en `Segment._clock`. Descartar la precarga si la segunda muestra contradice la primera. Mantener el ajuste por aparición y ocultarlo si falta letra sincronizada.
-5. Para repeticiones, evaluar una caché local opcional con caducidad por video y duración. Guardar solo tramos observados, canción y tiempos. Separarla de `.sync.json` para que un índice incompleto no impida consultar listas mejores. Invalidar los datos que contradigan una nueva identificación.
+## Cuando no hay lista o faltan temas
 
-Con dos ventanas limpias, la primera pista puede llegar en unos 10 s más red y la confirmación en unos 20 s más red. Un cruce largo o una remezcla puede tardar más. Sin lista ni historial, la primera identificación depende de escuchar parte del tema. La mejora consiste en preparar la interfaz mientras se confirma la coincidencia y reutilizar tramos conocidos.
+1. Abre un video de YouTube y pulsa el icono de Lyrica en esa pestaña. Cada nueva sesión de captura requiere un clic. El botón también permite detenerla. Navegar a otro video detiene la captura.
+2. Chrome calcula una huella de una ventana de diez segundos y envía la huella a Shazam. Mientras espera la primera respuesta, puede tomar la muestra siguiente. Solo hay una petición de reconocimiento en vuelo. No se usa el micrófono ni se guardan audio o huellas.
+3. Una coincidencia provisional permite buscar la letra y la portada en caché y en los proveedores configurados. Estos pueden recibir el artista y el título tentativos. La tarjeta no muestra el candidato ni lo añade al historial de identificaciones.
+4. Dos muestras compatibles permiten mostrar el tema y ajustar el reloj de la grabación al tempo del set. Con audio limpio la primera pista puede llegar a los 10 s más la consulta y la confirmación a los 20 s más la consulta. Son estimaciones. Mezclas rápidas, saltos, silencios y remixes pueden impedir la confirmación.
+5. Al volver a un tramo confirmado aparece «Audio guardado». Se conserva la posición de cada muestra y el desfase se sigue guardando por aparición. Una confirmación nueva tiene prioridad. Sin historia ni lista no es posible conocer una canción futura antes de que suene.
 
-## Validación antes de habilitarlo
+## Almacenamiento local
 
-Medir desde el cambio real de tema hasta la primera pista, la confirmación y la aparición de la portada y la letra. Comparar con la rama actual usando los mismos cortes. Incluir saltos, temas repetidos, cambios de tempo, un corte instrumental, una mezcla larga y una segunda reproducción. Comprobar que ninguna pista tentativa desplaza el tema vigente, que cambiar de pestaña o video invalida los resultados pendientes y que sin activación manual no se inicia la captura.
+Dentro de `%LOCALAPPDATA%\Lyrica` o de `LYRICA_CACHE_DIR` si lo cambiaste, cada video puede tener los siguientes archivos.
+
+- `dj/<id>.heard.json` contiene hasta 384 pares de marcas confirmadas, el artista, el título, la duración del video y la fecha de guardado. Se ignoran las marcas de más de 30 días. Desactiva la lectura y escritura con `LYRICA_DJ_HISTORY=0`. Para borrar el historial de un video elimina su archivo con Lyrica cerrada.
+- `dj/<id>.setdigger.json` contiene una lista pública reutilizable por siete días para el mismo ID y duración. `LYRICA_DJ_PUBLIC_LISTS=0` deshabilita estas búsquedas automáticas de páginas públicas. La API de YouTube configurada por separado sigue su propia configuración.
+- Las listas importadas y los archivos `.sync.json` no se sobrescriben. Las letras y portadas usan las carpetas `cache` y `covers`. Los desfases locales de los sets están en `settings.json`.
+
+La [biblioteca de la Pi](pi-library.md) ofrece un catálogo remoto para las canciones normales. En esta versión los tramos de sets y sus ajustes siguen siendo locales. Para centralizarlos en el futuro conviene añadir al servicio operaciones de lectura y escritura por ID de video y duración, sincronizar solo evidencias confirmadas y mantener colas locales para el uso sin conexión. El servicio debe deduplicar búsquedas por grabación y repartir el trabajo entre proveedores, manteniendo la captura en el equipo reproductor.

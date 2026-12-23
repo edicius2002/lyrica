@@ -41,7 +41,7 @@ def test_public_timestamps_are_bound_to_duration_and_expire(monkeypatch):
     assert songs[0].end == 4040 and not songs[1].title
     monkeypatch.setenv("LYRICA_DJ_PUBLIC_LISTS", "0")
     monkeypatch.setattr(dj_catalog, "_public", lambda *_: 1 / 0)
-    assert not dj_catalog.public(VIDEO, 5005)
+    assert dj_catalog.public(VIDEO, 5005) == ("", "")
 
 
 def test_demo_expands_for_words_then_returns_to_player(overlay, monkeypatch):

@@ -3,11 +3,13 @@ import json
 import logging
 import re
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from lyrica import artwork, config, dj_catalog, youtube
 from lyrica.browser_source import Recognition
+from lyrica.dj_history import history
 from lyrica.dj_words import align
 from lyrica.lyrics import Lyrics
 from lyrica.providers import fetch_for_candidates
@@ -223,14 +225,46 @@ def _automatic(video_id, title, duration, chapters):
     if not likely:
         return []
     description = youtube.description_for(video_id)
+    public_title = ""
     if not description and duration >= 1200:
-        description = dj_catalog.video_description(video_id, duration)
+        description, public_title = dj_catalog.video_info(video_id, duration)
     songs = parse(description, duration, set_title=title)
     if len({(s.artist, s.title) for s in songs if s.title}) >= 3:
         return songs
     if duration >= 1200:
-        return parse(dj_catalog.public(video_id, duration), duration)
+        primary, extra = dj_catalog.public(video_id, duration, public_title)
+        first = parse(primary, duration)
+        second = parse(extra, duration)
+        if len({(s.artist, s.title) for s in second if s.title}) < 3:
+            return first
+        return _complete_list(first, second)
     return []
+
+
+def _complete_list(first, second):
+    """Fill holes only with tracks that start inside them. Never shift a clock."""
+    base, supplement = sorted((first, second), key=lambda rows: sum(bool(s.title) for s in rows),
+                              reverse=True)
+    if not base or not supplement:
+        return base
+    if base[0].start > 0:
+        base = [Segment(0, base[0].start, "", ""), *base]
+    result = []
+    for span in base:
+        if span.title:
+            result.append(span)
+            continue
+        cursor = span.start
+        for song in supplement:
+            if not song.title or not cursor <= song.start < span.end:
+                continue
+            if cursor < song.start:
+                result.append(Segment(cursor, song.start, "", ""))
+            cursor = min(span.end, song.end)
+            result.append(replace(song, end=cursor))
+        if cursor < span.end:
+            result.append(Segment(cursor, span.end, "", ""))
+    return result
 
 
 def load(video_id: str, title: str, duration: float, chapters: str = "") -> list[Segment]:
@@ -307,6 +341,20 @@ def _resolve(video_id, song):
     return song, lyrics
 
 
+def _recording(hit, end):
+    points = ((hit.at, hit.offset),)
+    if hit.first:
+        points = (hit.first, *points)
+    x, y = points[0]
+    return Segment(max(0, x - y), end, hit.artist, hit.title, points)
+
+
+def _same_recording(song, hit):
+    return ((song.artist, song.title) == (hit.artist, hit.title)
+            and song.start <= hit.at < song.end
+            and abs(song.position(hit.at) - hit.offset) < 4)
+
+
 @dataclass
 class _Cover:
     lane: str
@@ -321,6 +369,10 @@ class Player:
     def __init__(self):
         self.workers = TrackWorkers()
         self._covers = {}
+        self.disk = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dj-history")
+        self.history_job = None
+        self.heard = []
+        self.candidate = self.replay = None
         self.video_id = ""
         self.slots = []
         self.index = None
@@ -334,10 +386,13 @@ class Player:
 
     def close(self):
         self.workers.close()
+        self.disk.shutdown(wait=False)
 
     def reset(self):
         self.workers.new_track()
         self._covers.clear()
+        self.history_job = self.candidate = self.replay = None
+        self.heard = []
         self.video_id = ""
         self.slots = []
         self.index = None
@@ -356,6 +411,7 @@ class Player:
         self.reset()
         self.video_id = video_id
         self.pasted = (video_id, songs)
+        self.history_job = self.disk.submit(history, video_id, duration)
         self.slots = [Slot(s.key(video_id), s, ready=not s.title) for s in songs]
         return True
 
@@ -414,44 +470,75 @@ class Player:
 
         self.workers.submit(lane, fetch)
 
-    def _listen(self, result, duration, at):
-        if isinstance(result, Recognition) and not result.at <= at < result.at + 38:
-            result = "listening"
-        if result == self.reading:
-            return self.live
-        previous = self.live
-        self.reading = result
-        if not isinstance(result, Recognition):
-            status = {"listening": "Identificando...", "error": "Shazam no disponible",
-                      "miss": "Sin coincidencia"}.get(result)
-            self.live = (Slot(f"dj/{self.video_id}/{result}", Segment(0, duration, "", ""),
-                              ready=True, status=status) if status else None)
-            return self.live
-        x, y = result.at, result.offset
-        end = min(duration, x + 38)
-        if previous and previous.song.title:
-            prior = previous.song
-            if ((prior.artist, prior.title) == (result.artist, result.title)
-                    and prior.start <= x < prior.end and abs(prior.position(x) - y) < 4
-                    and x > prior.anchors[-1][0]):
-                points = (*prior.anchors[-5:], (x, y))
-                previous.song = replace(prior, end=end, anchors=points)
-                return previous
-        song = Segment(max(0, x - y), end, result.artist, result.title, ((x, y),))
-        key = remembered_key(self.video_id, song)
-        self.live = slot = Slot(key, song, confirmed=True)
+    def _lookup(self, slot, lane):
+        song = slot.song
 
         def lookup(cancelled):
             try:
                 lyrics = fetch_for_candidates(
                     Snapshot(artist=song.artist, title=song.title).search_candidates(), 0, "")
             except Exception:  # noqa: BLE001 - retain the identified song without lyrics
-                logger.warning("Live DJ lyric lookup failed")
+                logger.warning("DJ lyric lookup failed")
                 lyrics = None
-            return WorkerResult(0, "live", (slot, lyrics))
+            return WorkerResult(0, lane, (slot, lyrics))
 
-        self.workers.submit("live", lookup)
-        return slot
+        self.workers.submit(lane, lookup)
+
+    def _remembered(self, at, duration):
+        if self.history_job and self.history_job.done():
+            self.heard = self.history_job.result()
+            self.history_job = None
+        match = next((h for h in self.heard if h.first[0] <= at < h.at + 10), None)
+        if match is None:
+            self.replay = None
+            return None
+        song = _recording(match, min(duration, match.at + 10))
+        if self.replay and _same_recording(self.replay.song, match):
+            self.replay.song = song
+        else:
+            self.replay = Slot(remembered_key(self.video_id, song), song,
+                               status="Audio guardado", confirmed=True)
+            self._lookup(self.replay, "replay")
+        return self.replay
+
+    def _listen(self, result, duration, at):
+        if isinstance(result, Recognition) and not result.at <= at < result.at + 38:
+            result = "listening"
+        if result == self.reading:
+            return self.live
+        previous, prepared = self.live, self.candidate
+        self.candidate = None
+        self.reading = result
+        if isinstance(result, Recognition) and result.candidate:
+            song = _recording(result, min(duration, result.at + 38))
+            self.candidate = Slot(song.key(self.video_id), song)
+            self._lookup(self.candidate, "live")
+            # A guess can warm the caches but never replace a listed song.
+            result = "listening"
+        if not isinstance(result, Recognition):
+            status = {"listening": "Identificando...", "error": "Shazam no disponible",
+                      "miss": "Sin coincidencia"}.get(result)
+            self.live = (Slot(f"dj/{self.video_id}/{result}", Segment(0, duration, "", ""),
+                              ready=True, status=status) if status else None)
+            return self.live
+        if result.first:
+            self.history_job = self.disk.submit(history, self.video_id, duration, result)
+        song = _recording(result, min(duration, result.at + 38))
+        if previous and _same_recording(previous.song, result):
+            prior = previous.song
+            anchors = dict(prior.anchors + song.anchors)
+            points = tuple(sorted(anchors.items())[-6:])
+            previous.song = replace(prior, end=song.end, anchors=points)
+            return previous
+        key = remembered_key(self.video_id, song)
+        if (prepared and result.first == prepared.song.anchors[0]
+                and _same_recording(prepared.song, result)):
+            prepared.key, prepared.song, prepared.confirmed = key, song, True
+            self.live = prepared
+        else:
+            self.live = Slot(key, song, confirmed=True)
+            self._lookup(self.live, "live")
+        return self.live
 
     def observe(self, video_id: str, title: str, duration: float, at: float,
                 chapters: str = "", recognition: Recognition | str | None = None) -> Slot | None:
@@ -461,6 +548,7 @@ class Player:
             self.chapters = chapters
             if _VIDEO.fullmatch(video_id) and duration > 0:
                 self.video_id = video_id
+                self.history_job = self.disk.submit(history, video_id, duration)
                 if self.pasted and self.pasted[0] == video_id:
                     self.slots = [Slot(s.key(video_id), s, ready=not s.title)
                                   for s in self.pasted[1]]
@@ -477,7 +565,7 @@ class Player:
             if result.kind.startswith("cover-"):
                 entry, data, art = result.value
                 entry.data, entry.art, entry.shape = data, art, result.shape_gen
-            elif result.kind == "live":
+            elif result.kind in ("live", "replay"):
                 slot, lyrics = result.value
                 slot.lyrics = lyrics
                 slot.ready = True
@@ -494,6 +582,8 @@ class Player:
                 slot.song, slot.lyrics = result.value
                 slot.ready = True
         live = self._listen(recognition, duration, at)
+        if not live or not live.song.title:
+            live = self._remembered(at, duration) or live
         if live and live.song.title:
             # A timed listing supplies a stable occurrence even if the DJ changed tempo.
             for listed in self.slots:

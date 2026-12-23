@@ -3398,8 +3398,13 @@ class Overlay:
         snap, mix = preview or (self.reader.snapshot, None)
         video = self._video_for_mix(snap, display=True)
         if not preview and self._dj and (video or self._dj.video_id):
+            previous_candidate = self._dj.candidate
             mix = self._dj.observe(video, snap.title, snap.duration, snap.live_position(),
                                    self._dj_chapters, self._dj_recognition)
+            candidate = self._dj.candidate
+            if candidate and candidate is not previous_candidate and artwork.available():
+                self._dj.prepare_covers(candidate, max(600, self._thumb_size * 4),
+                                        self._shape_gen, self._art_builder())
         if mix:
             if (mix is not self._loading.mix or snap.playback_key() != self._fetching_key
                     or (self._shown is self._loading and self.track_key != mix.key)):

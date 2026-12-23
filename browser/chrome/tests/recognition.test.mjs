@@ -53,6 +53,14 @@ test("capture starts only on click, binds to one video, and stops on navigation"
   assert.equal(starts,1);
   assert.equal(await ctx.checkpoint({token:"stale"}),"stop");
   const result = {artist:"DJ",title:"Track",at:440,offset:50};
+  const candidate = {...result, candidate:true};
+  await ctx.checkpoint({token,result:candidate,expected:452});
+  const provisional = {external_id:data.external_id, position:452};
+  ctx.attachRecognition(tab,provisional);
+  assert.equal(provisional.recognition.candidate,true);
+  assert.equal(await ctx.checkpoint({token,result,expected:469}),null);
+  ctx.attachRecognition(tab,provisional);
+  assert.equal(provisional.recognition,"listening");
   await ctx.checkpoint({token,result});
   ctx.attachRecognition({...tab,id:8},data);
   assert.equal(data.recognition,undefined);
@@ -65,4 +73,38 @@ test("capture starts only on click, binds to one video, and stops on navigation"
   events.update(5,{url:tab.url},tab);
   assert.equal(stops,1);
   assert.equal(await ctx.checkpoint({token}),"stop");
+});
+
+test("scan prepares a second sample before the first response and needs two clocks", async () => {
+  const {scan} = await import("../fingerprint.mjs");
+  const sent = [], fetched = [];
+  let reads = 0;
+  await scan({
+    running: () => true, delay: async () => {},
+    read: async () => reads++ < 2 ? {sig:{}, at:100 + (reads - 1) * 10} : "stop",
+    lookup: async (_, at) => {
+      await Promise.resolve();
+      fetched.push([at, reads]);
+      return {artist:"A", title:"Track", at, offset:at - 80};
+    },
+    publish: async result => { sent.push(result); return true; }
+  });
+  assert.deepEqual(fetched, [[100,2],[110,2]]);
+  assert.equal(sent[0].candidate, true);
+  assert.deepEqual(sent[1], {artist:"A",title:"Track",at:110,offset:30,first:[100,20]});
+});
+
+test("a rejected sample or changed title never forms a confirmed pair", async () => {
+  const {scan} = await import("../fingerprint.mjs");
+  for (const seek of [false, true]) {
+    let cursor = 0;
+    const sent = [];
+    await scan({
+      running: () => true, delay: async () => {},
+      read: async () => cursor < 3 ? {sig:{}, at:cursor++ * 10} : "stop",
+      lookup: async (_, at) => ({artist:"A", title: seek ? "One" : String(at), at, offset:at}),
+      publish: async hit => { sent.push(hit); return !seek || hit.at !== 0; }
+    });
+    assert.ok(sent.every(item => item.candidate));
+  }
 });

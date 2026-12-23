@@ -75,6 +75,14 @@ async function publish(tabs, uncertain) {
       const basic = tabs.map(({ chapters, recognition, ...rest }) => rest);
       const extra = !uncertain && tabs.length === 1 && (tabs[0].chapters || tabs[0].recognition);
       let response = await send({ version: 2, client, sequence, tabs: extra ? tabs : basic, uncertain });
+      // An older desktop knows the four-field confirmed reading only.
+      const reading = extra && tabs[0].recognition;
+      if (response.status === 400 && (reading?.candidate || reading?.first)) {
+        const {artist, title, at, offset} = reading;
+        const recognition = reading.candidate ? "listening" : {artist, title, at, offset};
+        response = await send({version: 2, client, sequence,
+          tabs: [{...tabs[0], recognition}], uncertain});
+      }
       if (extra && response.status === 400) {
         response = await send({ version: 2, client, sequence, tabs: basic, uncertain });
       }

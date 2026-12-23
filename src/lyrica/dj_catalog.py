@@ -1,14 +1,18 @@
 """Timed set listings. Return only evidence for the exact video and its clock."""
+import html
 import json
 import logging
 import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 import requests
 
+from lyrica import config
 from lyrica.sessions import Snapshot
 
 logger = logging.getLogger(__name__)
@@ -18,7 +22,23 @@ logger = logging.getLogger(__name__)
 # https://www.setdigger.com/setlists/boiler-room-london-club-heart-broken
 # https://dancefloor.fm/en/set/JPZ9au04nnc
 # https://whatstheid.com/mix/youtube/mzbqVEe-Hk8/mcr-t-at-hungry4-lisbon-2026
+# https://www.mixmachina.com/set/six-sex-and-mcr-t-boiler-room-ibiza-live-from-earth-a4beS2iGv_E/
 _SETS = {
+    "a4beS2iGv_E": (
+        "Boiler Room", "Six Sex & MCR-T | Boiler Room Ibiza: Live From Earth", 1689,
+        """0:50 MCR-T & Six Sex - MOJADO Y MOJADA
+3:50 ID - ID
+4:00 MCR-T, Six Sex & Victoria - CLUBHOUSE
+7:00 ID - ID
+8:20 MCR-T & Six Sex - GIIRLSWORLD (feat. horsegiirL)
+10:52 Flash Gea - Took The Night
+12:50 GIO - Zentorno
+15:20 HUMAN ERROR - Qué Pasa
+18:20 ID - ID
+20:35 DBBD - Aphrodisia
+23:35 ID - ID
+23:50 MCR-T & Mercury 200 - Up and Down
+26:50 ID - ID"""),
     "j6QqIbRPQ34": (
         "Boiler Room", "Marlon Hoffstadt B2B Malugi | Boiler Room London: Club Heart Broken",
         5006, """0:00 Marlon Hoffstadt & BIIANCO - Touch My Body
@@ -96,28 +116,30 @@ def bundled(video: str, duration: float) -> str:
     return entry[3] if entry and abs(entry[2] - duration) <= 1 else ""
 
 
-def _video_description(page, video, duration):
+def _video_info(page, video, duration):
     match = re.search(r'"videoDetails"\s*:\s*({)', page)
     if not match:
-        return ""
+        return "", ""
     try:
         info, _ = json.JSONDecoder().raw_decode(page, match.start(1))
         if info.get("videoId") != video or abs(int(info["lengthSeconds"]) - duration) > 2:
-            return ""
+            return "", ""
         text = info.get("shortDescription")
-        return text[:24000] if isinstance(text, str) else ""
+        title = info.get("title")
+        return (text[:24000] if isinstance(text, str) else "",
+                title[:250] if isinstance(title, str) else "")
     except (ValueError, KeyError, TypeError, RecursionError):
-        return ""
+        return "", ""
 
 
 @lru_cache(maxsize=32)
-def _watch_description(video, duration):
+def _watch_info(video, duration):
     # Read only public page metadata, without cookies, redirects or media requests.
     with requests.get("https://www.youtube.com/watch", params={"v": video},
                       headers={"Accept-Language": "es"}, timeout=(3, 8),
                       allow_redirects=False, stream=True) as response:
         if response.status_code != 200:
-            return ""
+            return "", ""
         page = bytearray()
         for block in response.iter_content(65536):
             page.extend(block)
@@ -126,16 +148,74 @@ def _watch_description(video, duration):
             at = page.find(b'"videoDetails"')
             if at >= 0 and (len(page) - at >= 131072 or b'</script>' in page[at:]):
                 break
-        return _video_description(page.decode("utf-8", "replace"), video, duration)
+        return _video_info(page.decode("utf-8", "replace"), video, duration)
 
 
-def video_description(video, duration):
+def video_info(video, duration):
     if os.getenv("LYRICA_DJ_PUBLIC_LISTS") == "0" or not re.fullmatch(r"[\w-]{11}", video):
-        return ""
+        return "", ""
     try:
-        return _watch_description(video, round(duration))
+        return _watch_info(video, round(duration))
     except (requests.RequestException, OSError):
         logger.info("DJ video description unavailable")
+        return "", ""
+
+
+def _parse_setdigger(page, video, duration):
+    # Only the setlist payload owns the video. "related" includes other IDs.
+    for prop in re.findall(r'\sprops="([^"]+)"', page):
+        if "setlist" not in prop or "timestamp" not in prop:
+            continue
+        try:
+            listing = json.loads(html.unescape(prop))["setlist"][1]
+            if listing["videoId"] != [0, video]:
+                continue
+            tracks = listing["tracks"][1]
+            if not isinstance(tracks, list) or not 3 <= len(tracks) <= 300:
+                continue
+            rows = {}
+            for _, fields in tracks:
+                at = fields["timestamp"][1]
+                if type(at) is not int or not 0 <= at < duration:
+                    return ""
+                artist, title = fields["artist"][1], fields["title"][1]
+                if not all(isinstance(v, str) and 0 < len(v) <= 200 and v.isprintable()
+                           and "://" not in v for v in (artist, title)):
+                    artist = title = "ID"
+                label = f"{artist} - {title}"
+                if artist.upper() == "ID" or title.upper() == "ID":
+                    rows.setdefault(at, "ID - ID")
+                elif rows.get(at, "ID - ID") in ("ID - ID", label):
+                    rows[at] = label
+                else:
+                    rows[at] = None
+            return _timed_rows(sorted((x, name or "ID - ID") for x, name in rows.items()),
+                               duration)
+        except (KeyError, TypeError, ValueError, IndexError, RecursionError):
+            continue
+    return ""
+
+
+@lru_cache(maxsize=32)
+def _setdigger(video, duration, title):
+    # Derive the slug from public YouTube metadata, never from the window caption.
+    slug = re.sub("[^a-z0-9]+", "-", title.lower()).strip("-")
+    if not slug:
+        return ""
+    try:
+        with requests.get("https://www.setdigger.com/setlists/" + slug,
+                          timeout=(3, 6), allow_redirects=False, stream=True,
+                          headers={"User-Agent": "Lyrica DJ prototype"}) as reply:
+            if reply.status_code != 200:
+                return ""
+            page = bytearray()
+            for block in reply.iter_content(32768):
+                page.extend(block)
+                if len(page) > 1_500_000:
+                    return ""
+            return _parse_setdigger(page.decode("utf-8"), video, duration)
+    except (requests.RequestException, ValueError, OSError):
+        logger.info("DJ SetDigger unavailable")
         return ""
 
 
@@ -175,6 +255,10 @@ def _parse_page(page, duration):
     listing = _Listing()
     listing.feed(page)
     rows = sorted((t, label) for t, label in listing.rows if t < duration)
+    return _timed_rows(rows, duration)
+
+
+def _timed_rows(rows, duration):
     lines = []
     for i, (at, name) in enumerate(rows):
         lines.append(f"{at // 60}:{at % 60:02} {name}")
@@ -214,7 +298,32 @@ def _public(video, duration):
     return ""
 
 
-def public(video, duration):
+def _additional(video, duration, title):
+    path = config.cache_root() / "dj" / f"{video}.setdigger.json"
+    try:
+        if (path.stat().st_size <= 250000 and time.time() - path.stat().st_mtime < 7 * 86400):
+            saved = json.loads(path.read_text(encoding="utf8"))
+            if (isinstance(saved, dict) and saved.get("video") == video
+                    and saved.get("duration") == duration and isinstance(saved.get("rows"), str)):
+                return saved["rows"]
+    except (OSError, ValueError, RecursionError):
+        pass
+    rows = _setdigger(video, duration, title) if title else ""
+    if rows:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"video": video, "duration": duration, "rows": rows}),
+                            encoding="utf8")
+        except OSError:
+            logger.debug("Cannot cache DJ listing")
+    return rows
+
+
+def public(video, duration, title=""):
     if os.getenv("LYRICA_DJ_PUBLIC_LISTS") == "0" or not re.fullmatch(r"[\w-]{11}", video):
-        return ""
-    return _public(video, round(duration))
+        return "", ""
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="setdigger") as pool:
+        extra = pool.submit(_additional, video, round(duration), title)
+        primary = _public(video, round(duration))
+        secondary = extra.result()
+    return primary, secondary
