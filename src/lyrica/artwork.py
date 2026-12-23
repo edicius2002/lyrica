@@ -14,6 +14,7 @@ import io
 import json
 import logging
 import os
+import re
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -125,8 +126,8 @@ def _match_dir() -> Path:
     return path
 
 
-def _apple_match(artist: str, title: str, album: str = "", *,
-                artist_reading: ArtistReading | None = None) -> dict | None:
+def _apple_match(artist: str, title: str, album: str = "", *, cached_only=False,
+                 artist_reading: ArtistReading | None = None) -> dict | None:
     """The catalogue entry that looks like this track, or None.
 
     Cached, because two callers want it — the cover and the name — and a search
@@ -152,6 +153,8 @@ def _apple_match(artist: str, title: str, album: str = "", *,
             if checked is not None:
                 return checked
 
+    if cached_only:
+        return None
     try:
         r = requests.get(SEARCH_URL,
                          params={"term": query, "entity": "song", "limit": 3},
@@ -500,6 +503,185 @@ def best_cover_for_candidates(
     if unreachable and raise_on_unreachable:
         raise Unreachable
     return None
+
+
+def _dj_artist(name):
+    return re.sub(r"\bdeejay\b", "dj", fold(name))
+
+
+def _dj_album(results, artist, title):
+    """An exact track can appear on compilations. Prefer its own single."""
+    found = {}
+    remixes = set()
+    for row in results:
+        if not isinstance(row, dict):
+            continue
+        credit, album = row.get("artist"), row.get("album")
+        if not isinstance(credit, dict) or not isinstance(album, dict):
+            continue
+        name, track, release = credit.get("name"), row.get("title"), album.get("title")
+        if not all(isinstance(s, str) and s.strip() for s in (name, track, release)):
+            continue
+        url = album.get("cover_big")
+        if (isinstance(url, str) and re.fullmatch(
+                r"https://[a-z0-9-]+\.dzcdn\.net/images/cover/[0-9a-f]{32}/[\w.-]+\.jpg", url)):
+            if _dj_artist(name) == _dj_artist(artist) and fold(track) == fold(title):
+                found.setdefault(fold(release), url)
+            elif (fold(track) == fold(f"{title} ({artist} Remix)")
+                  and re.search(r"\([^()]+ remix\)$", track, re.IGNORECASE)):
+                # A DJ list can bill the remixer instead of the original act.
+                remixes.add(url)
+    if not found and len(remixes) == 1:
+        return next(iter(remixes))
+    if fold(title) in found:
+        return found[fold(title)]
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
+def _featured_sleeve(rows, artist, title):
+    """Search rows often omit guests. Verify the exact recording before using its art."""
+    parts = re.split(r"\s+(?:feat\.?|ft\.?|featuring)\s+", artist, maxsplit=1,
+                     flags=re.IGNORECASE)
+    if len(parts) != 2:
+        return None
+    main, guest = parts
+    url = _dj_album(rows, main, title)
+    if not url:
+        return None
+    for row in rows:
+        if (not isinstance(row, dict) or type(row.get("id")) is not int
+                or not isinstance(row.get("title"), str) or fold(row["title"]) != fold(title)
+                or not isinstance(row.get("album"), dict) or row["album"].get("cover_big") != url):
+            continue
+        reply = requests.get(f"https://api.deezer.com/track/{row['id']}",
+                             headers=HEADERS, timeout=4, allow_redirects=False)
+        reply.raise_for_status()
+        detail = reply.json()
+        if not isinstance(detail, dict) or detail.get("id") != row["id"]:
+            return None
+        credits = detail.get("contributors")
+        if not isinstance(credits, list):
+            return None
+        names = {fold(c["name"]) for c in credits if isinstance(c, dict)
+                 and isinstance(c.get("name"), str)}
+        return url if {fold(main), fold(guest)} <= names else None
+    return None
+
+
+def _dj_release(rows, artist, title, url):
+    """A matching sleeve alone is insufficient: compilations can share art."""
+    choices = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name, album, seconds = row.get("artist"), row.get("album"), row.get("duration")
+        if (not isinstance(name, dict) or not isinstance(album, dict)
+                or not isinstance(name.get("name"), str) or not isinstance(row.get("title"), str)
+                or not isinstance(album.get("title"), str) or type(seconds) is not int
+                or not 1 < seconds < 86400 or not url or album.get("cover_big") != url):
+            continue
+        if _dj_artist(name["name"]) == _dj_artist(artist) and fold(row["title"]) == fold(title):
+            choices.add((seconds, album["title"]))
+    return next(iter(choices)) if len(choices) == 1 else None
+
+
+def _dj_detail_path(artist, title):
+    return _match_dir() / (_digest("dj-recording", artist.casefold(), title.casefold()).stem
+                           + ".json")
+
+
+def _verified_sleeve(rows, artist, title):
+    url = _dj_album(rows, artist, title)
+    credited = artist
+    if not url:
+        url = _featured_sleeve(rows, artist, title)
+        if url:
+            credited = re.split(r"\s+(?:feat\.?|ft\.?|featuring)\s+", artist,
+                                maxsplit=1, flags=re.IGNORECASE)[0]
+    reference = _remember_dj_release(rows, artist, title, url, credited=credited)
+    return url, reference
+
+
+def _remember_dj_release(rows, artist, title, url, *, credited=None):
+    reference = _dj_release(rows, credited or artist, title, url)
+    if reference:
+        try:
+            path = _dj_detail_path(artist, title)
+            path.write_text(json.dumps([artist, title, *reference]), encoding="utf8")
+        except OSError:
+            logger.debug("Cannot cache DJ recording")
+    return reference
+
+
+def dj_reference(artist, title, *, upgrade=False):
+    """Release duration and album, never inferred from the length of the DJ segment."""
+    try:
+        apple = _apple_match(artist, title, cached_only=True)
+        if apple and fold(apple["artistName"]) == fold(artist):
+            ms = apple.get("trackTimeMillis")
+            if type(ms) is int and 1000 < ms < 86400000:
+                return round(ms / 1000), apple.get("collectionName") or ""
+        path = _dj_detail_path(artist, title)
+        if path.is_file():
+            a, t, seconds, album = json.loads(path.read_text(encoding="utf8"))
+            if (isinstance(a, str) and isinstance(t, str) and fold(a) == fold(artist)
+                    and fold(t) == fold(title) and type(seconds) is int and 1 < seconds < 86400
+                    and isinstance(album, str)):
+                return seconds, album
+        # Older cached images lack the recording details. Backfill off the UI
+        # thread only after the image is displayed, never block its first paint.
+        if not upgrade or not _read(_digest("dj-deezer", artist.casefold(), title.casefold())):
+            return None
+        rows = _dj_search(artist, title)
+        if rows:
+            return _verified_sleeve(rows, artist, title)[1]
+    except (requests.RequestException, TypeError, ValueError, OSError, RecursionError):
+        logger.debug("DJ recording metadata unavailable")
+    return None
+
+
+def _dj_search(artist, title):
+    reply = requests.get("https://api.deezer.com/search",
+                         params={"q": f"{artist} {title}", "limit": 10},
+                         headers=HEADERS, timeout=5)
+    reply.raise_for_status()
+    payload = reply.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        return None
+    return payload["data"]
+
+
+def dj_cover(artist, title, candidates, *, size=600):
+    """Only recording art. Never substitute the player thumbnail or another mix."""
+    path = _digest("dj-deezer", artist.casefold(), title.casefold())
+    cached = _read(path)
+    if cached and decode(cached) is not None:
+        return cached
+    data = best_cover_for_candidates(candidates, "", size=size)
+    if data and decode(data) is not None:
+        return data
+    # Earlier misses did not check remix credits or featured guests.
+    miss = _digest("dj-deezer-miss-v2", artist.casefold(), title.casefold())
+    if _read(miss) == b"":
+        return None
+    try:
+        rows = _dj_search(artist, title)
+        if rows is None:
+            return None
+        url, _ = _verified_sleeve(rows, artist, title)
+        if not url:
+            miss.write_bytes(b"")
+            return None
+        image = requests.get(url, headers=HEADERS, timeout=6, allow_redirects=False)
+        if image.status_code != 200 or not image.content or decode(image.content) is None:
+            return None
+    except (requests.RequestException, OSError, ValueError):
+        return None
+    try:
+        path.write_bytes(image.content)
+    except OSError:
+        logger.debug("Could not cache DJ cover")
+    return image.content
 
 
 def available() -> bool:

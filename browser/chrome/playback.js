@@ -75,6 +75,9 @@
       if (!player || player.matches(".ad-showing, .ad-interrupting")) return "";
       // Navigation can change the address before the old video has stopped.
       const evidence = [];
+      const watch = player.closest?.("ytd-watch-flexy[video-id]");
+      const watchId = watch?.getAttribute("video-id");
+      if (watchId) evidence.push(watchId);
       const playerLink = videoId(urlOf(player.querySelector("a.ytp-title-link")?.href));
       if (playerLink) evidence.push(playerLink);
       for (const image of metadata?.artwork || []) {
@@ -124,6 +127,53 @@
     return "";
   }
 
+  function timedDescription(media, id) {
+    // Confine the scan to this video's own description, even during SPA navigation.
+    const watch = media.closest("ytd-watch-flexy[video-id]");
+    if (watch?.getAttribute?.("video-id") !== id) return;
+    const description = watch.querySelector("#description-inline-expander #attributed-description-text")
+      || watch.querySelector("#description-inline-expander #description-text");
+    if (!description) return;
+    const rows = [];
+    let credits = 0;
+    for (const raw of description.textContent.slice(0, 24000).split(/\r?\n/)) {
+      const line = raw.trim().replace(/^(?:\d+[.)]|[-*\u2022\u25b6])\s*/, "");
+      const match = line.match(/^\[?((?:\d{1,2}:)?\d{1,3}:[0-5]\d)\]?\s+(.+)$/);
+      if (!match) continue;
+      const seconds = match[1].split(":").reduce((total, part) => total * 60 + Number(part), 0);
+      if (seconds >= media.duration || rows.length >= 200) continue;
+      const label = text(match[2]).replace(/^[-|\u2013\u2014]\s*/, "");
+      const credit = /^.+\s+[-|\u2013\u2014/]\s+.+$/.test(label) && !label.includes("@");
+      if (credit) credits++;
+      rows.push(match[1] + " " + (credit ? label : "ID - ID"));
+    }
+    const result = rows.join("\n");
+    return credits >= 3 && result.length <= 12000 ? result : undefined;
+  }
+
+  function chapters(media, metadata, id) {
+    if (!Number.isFinite(media.duration) || media.duration < 300) return;
+    // Prefer structured player chapters. Do not read captions or comments.
+    let rows = metadata?.chapterInfo;
+    if (!rows?.length) {
+      rows = Array.from(media.textTracks || []).find(t => t.kind === "chapters")?.cues;
+    }
+    if (!rows || rows.length < 3 || rows.length > 200) return timedDescription(media, id);
+    const lines = [];
+    for (const row of rows) {
+      if (!Number.isFinite(row.startTime) || row.startTime < 0 || row.startTime >= media.duration) return;
+      const at = Math.floor(row.startTime);
+      const credit = row.artist && row.title ? row.artist + " - " + row.title : row.title;
+      const label = text(credit || row.text || "").replace(/\s+/g, " ");
+      lines.push(Math.floor(at / 60) + ":" + String(at % 60).padStart(2, "0") + " " + (label || "ID - ID"));
+    }
+    const result = lines.join("\n");
+    if (lines.filter(l => /\s[-|\u2013\u2014/]\s/.test(l)).length < 3) {
+      return timedDescription(media, id) || (result.length <= 12000 ? result : undefined);
+    }
+    return result.length <= 12000 ? result : undefined;
+  }
+
   function measure() {
     monitorPlayback = true;
     const playing = Array.from(document.querySelectorAll("audio, video")).filter(isPlaying);
@@ -141,11 +191,13 @@
       sample.id = id;
       sample.idPosition = media.currentTime;
     }
+    const confirmed = media.currentTime > sample.idPosition + 0.01 ? id : "";
     return {
       title,
       artist: text(session?.metadata?.artist),
       page: location.href,
-      external_id: media.currentTime > sample.idPosition + 0.01 ? id : "",
+      external_id: confirmed,
+      chapters: confirmed && videoId(urlOf(location.href)) ? chapters(media, session?.metadata, confirmed) : undefined,
       position: media.currentTime,
       duration: media.duration > 0 && media.duration <= Number.MAX_SAFE_INTEGER ? media.duration : null
     };

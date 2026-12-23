@@ -134,3 +134,16 @@ def video_id_for(title: str, duration: float) -> str | None:
     except OSError:
         logger.debug("could not cache the video id", exc_info=True)
     return best
+
+
+def description_for(video_id: str) -> str:
+    """Public chapter text of the video confirmed by the browser companion."""
+    key = api_key()
+    if not key or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return ""
+    reply = _get(VIDEOS_URL, {"part": "snippet", "id": video_id,
+                              "fields": "items(id,snippet(description))", "key": key})
+    for item in (reply or {}).get("items", []):
+        if item.get("id") == video_id:
+            return item.get("snippet", {}).get("description") or ""
+    return ""

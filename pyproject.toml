@@ -27,6 +27,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+dj-words = ["faster-whisper>=1.1"]
 dev = [
     "pytest>=8",
     "ruff>=0.4",
@@ -82,6 +83,8 @@ ignore = [
 "research/viability/*" = ["BLE001", "S110", "T201", "E402", "E501"]
 # Tests name fixtures at module scope and assert on them.
 "tests/*" = ["S101"]
+# Offline DJ evaluation uses test assertions and seeded, repeatable fixtures.
+"research/dj_eval/**/*.py" = ["S101", "S311"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

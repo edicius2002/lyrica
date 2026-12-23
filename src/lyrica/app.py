@@ -31,6 +31,10 @@ from lyrica import (
     artwork,
     autostart,
     config,
+    dj,
+    dj_card,
+    dj_catalog,
+    dj_demo,
     glass,
     hotkeys,
     instance,
@@ -371,6 +375,12 @@ class Track:
     edit_session: str = ""
     offset_edited: bool = False
     bindable: bool = True
+    mix: dj.Slot | None = None
+
+    @property
+    def can_sync(self) -> bool:
+        return (self.lyrics_state == LYRICS_PRESENT and self.lyrics is not None
+                and not self.lyrics.instrumental)
 
     @property
     def whole(self) -> bool:
@@ -538,6 +548,9 @@ class Overlay:
         self._source_label = ""
         self._library = LibraryClient.configured()
         self._library_sample = None
+        self._dj_chapters = ""
+        self._dj_recognition = None
+        self._demo = None
         self._library_check_at = 0.0
         self._library_request = None
         self.hotkeys = hotkeys.create_listener()
@@ -550,6 +563,7 @@ class Overlay:
         self.track_key = ""
         self.fetch_gen = 0
         self._workers = TrackWorkers()
+        self._dj = dj.Player() if os.getenv("LYRICA_DJ_SETS") != "0" else None
         self.offset = 0.0 if self._library else config.saved_offset()
         self.line_index = -1
 
@@ -724,10 +738,14 @@ class Overlay:
         self.root.bind("<Escape>", lambda e: self._close())
         self.root.bind("<plus>", lambda e: self._nudge(+0.25))
         self.root.bind("<minus>", lambda e: self._nudge(-0.25))
+        self.root.bind("<KP_Add>", lambda e: self._nudge(+0.25))
+        self.root.bind("<KP_Subtract>", lambda e: self._nudge(-0.25))
         # A whole second, for the scale a video intro works at.
         self.root.bind("<Control-plus>", lambda e: self._nudge(+1.0))
         self.root.bind("<Control-minus>", lambda e: self._nudge(-1.0))
         self.root.bind("<Return>", lambda e: self._align())
+        self.root.bind("<Control-v>", lambda e: self._paste_mix())
+        self.root.bind("<Control-d>", lambda e: self._toggle_demo())
         # Size. These are the fallback: they need the overlay focused, which
         # means clicking it, which seeks. The global shortcuts are what anyone
         # actually uses on Windows; this is what a platform without them gets.
@@ -868,6 +886,8 @@ class Overlay:
         self._artist_item = self.canvas.create_text(
             0, 0, text="", anchor="w", font=self.f_artist, fill=self.palette.artist)
 
+        self._dj_header = dj_card.Header(self.canvas)
+
         # Laid before the card and the lines so it can never sit on top of a
         # word; it lives at the very edge, where nothing else is drawn.
         if config.beam_on() and self.chrome.washed:
@@ -890,6 +910,9 @@ class Overlay:
 
     def _lay_out_card(self, title: str, artists: str) -> None:
         """Place the card's parts and centre the group."""
+        if getattr(self, "_dj_header", None) and self._shown.mix:
+            self._dj_header.layout(self)
+            return
         gap = self.chrome.px(10)
         title_font, artist_font = self._title_font, self._artist_font
         # Measured once per pair of strings at a given scale. `measure` is a
@@ -1037,6 +1060,49 @@ class Overlay:
         # dropped it.
         self._apply_scale(glide=True)
 
+    def _toggle_demo(self):
+        self._demo = None if self._demo else dj_demo.Demo(time.monotonic())
+
+    def _video_for_mix(self, snap: Snapshot, *, display=False) -> str:
+        if (not self._dj or not snap.ok or snap.session_ambiguous
+                or not is_chrome_app(snap.app)):
+            return ""
+        request = self._library_observation(snap)
+        if request and request["source"] == "youtube" and request["external_id"]:
+            return request["external_id"]
+        # Exact local metadata can display known sets without granting seek or edit rights.
+        if display and (not request or request["source"] in ("", "youtube")):
+            return dj_catalog.local_id(snap)
+        return ""
+
+    def _paste_mix(self):
+        if self._demo:
+            return
+        snap = self.reader.snapshot
+        video = self._video_for_mix(snap)
+        if not video:
+            return
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            return
+        if not self._dj.import_text(video, snap.duration, text):
+            logger.info("No timed DJ chapters found")
+
+    def _song_position(self, snap: Snapshot) -> float:
+        at = snap.live_position()
+        mix = self._shown.mix
+        return mix.song.position(at) if mix else self._cuts.to_song(at)
+
+    def _mix_is_current(self, *, local_offset=False) -> bool:
+        snap = self.reader.snapshot
+        mix = self._shown.mix
+        return (self._shown is self._loading and mix is not None
+                and snap.playback_key() == self._shown.snapshot.playback_key()
+                and mix.song.title and not snap.session_ambiguous
+                and self._video_for_mix(snap, display=local_offset) == self._dj.video_id
+                and mix.song.start <= snap.live_position() < mix.song.end)
+
     def _seek_to_line_at(self, y: int) -> None:
         """Jump to whichever line was clicked, if the player will allow it."""
         if self._library and self._shown is not self._loading:
@@ -1052,8 +1118,14 @@ class Overlay:
                 # `target` stays in the recording's time because that is what the
                 # tick compares against; only the player is told where the video
                 # has to be for it.
-                if self.reader.seek(
-                        max(0.0, self._cuts.to_video(target)), self._shown.snapshot):
+                video = self._cuts.to_video(target)
+                if self._shown.mix:
+                    if not self._mix_is_current():
+                        return
+                    video = self._shown.mix.song.seek(target, self.reader.snapshot.live_position())
+                    if video is None:
+                        return
+                if self.reader.seek(max(0.0, video), self._shown.snapshot):
                     logger.info("seeking to line %d at %.2fs", index, target)
                     # Move now rather than waiting for the next poll, and ignore
                     # the position until it catches up. Without the guard the
@@ -1091,6 +1163,14 @@ class Overlay:
 
     def _nudge(self, dt: float):
         snap = self.reader.snapshot
+        if self._demo:
+            if self._shown.can_sync and self._shown.mix and self._shown.mix.key.startswith("demo/"):
+                limit = config.OFFSET_LIMIT_S
+                self.offset = self._shown.offset = max(-limit, min(limit, self.offset + dt))
+            return
+        if self._shown.mix or self._loading.mix:
+            self._set_offset(self.offset + dt)
+            return
         if self._library and snap.ok and snap.library_pending:
             # Key events may precede the next display tick. Start this edit at
             # the new song's offset rather than adding to the outgoing song.
@@ -1114,11 +1194,19 @@ class Overlay:
         snap = self.reader.snapshot
         if lyr is None or not lyr.lines or not snap.ok:
             return
-        self._set_offset(lyr.lines[0][0] - self._cuts.to_song(snap.live_position()))
+        self._set_offset(lyr.lines[0][0] - self._song_position(snap))
 
     def _set_offset(self, seconds: float, *, track: Track | None = None):
+        target = track or self._shown
+        if target.lyrics_state == LYRICS_ABSENT or (target.lyrics and target.lyrics.instrumental):
+            return
         value = max(-config.OFFSET_LIMIT_S, min(config.OFFSET_LIMIT_S, seconds))
-        if self._library:
+        if self._shown.mix or self._loading.mix:
+            if not target.can_sync or not self._mix_is_current(local_offset=True):
+                return
+            config.save_offset(value, self._shown.mix.key)
+            self._shown.offset = value
+        elif self._library:
             snap = self.reader.snapshot
             track = track or self._shown
             if (not snap.ok or track is not self._loading or not track.library_request
@@ -1158,11 +1246,15 @@ class Overlay:
         if not self._compact:
             return full[0], max(full[1], self._backing_min_height())
         height = self._card_y * 2 + self._thumb_size
+        if self._shown.mix:
+            return self.chrome.px(640), height
         width = self._card_span() + self.chrome.px(12) * 2
         return (max(self.chrome.px(COMPACT_MIN_WIDTH), min(width, full[0])),
                 height)
 
     def _want_compact(self) -> bool:
+        if self._shown.mix:
+            return self._lyrics_state != LYRICS_PRESENT
         # An offline library may keep retrying for the entire song. Release
         # the empty space without marking the lookup complete: CARD_ONLY
         # still needs to reveal any lyrics that arrive after reconnection.
@@ -1234,8 +1326,11 @@ class Overlay:
             radius = max(1, round(chrome_mod.CORNER_RADIUS * live))
             if self.beam is not None:
                 self.beam.set_scale(live)
+        height = round(from_h + (to_h - from_h) * t)
+        if self._shown.mix and from_scale == self.chrome.scale:
+            top += from_h - height
         self._resize_window(round(from_w + (to_w - from_w) * t),
-                            round(from_h + (to_h - from_h) * t), settling=done,
+                            height, settling=done,
                             anchor=(left, top), radius=radius)
         if not done:
             return True
@@ -1651,7 +1746,7 @@ class Overlay:
                     self._library.save_player_cover(track.library_request, answer.cover)
                 track.art = None
                 track.searched = True
-                if (answer.cover is None and track.snapshot.session_id
+                if (answer.cover is None and not track.mix and track.snapshot.session_id
                         and not track.snapshot.session_ambiguous):
                     track.retry_art_at = time.monotonic() + PLAYER_ART_RETRY_S
                 if result.shape_gen == self._shape_gen and track is not self._shown:
@@ -1695,7 +1790,8 @@ class Overlay:
             return []
         return snap.search_candidates()
 
-    def _start_fetch(self, snap: Snapshot, request: dict | None = None):
+    def _start_fetch(self, snap: Snapshot, request: dict | None = None,
+                     mix: dj.Slot | None = None):
         """Begin assembling the track that is now playing.
 
         Workers stamp their results with this track's generation. The tick
@@ -1753,6 +1849,34 @@ class Overlay:
         self._loading = loading
 
         gen = loading.gen
+
+        if not snap.ok and previous.mix and previous.mix.key.startswith("demo/"):
+            loading.searched = True
+            loading.lyrics_state = LYRICS_ABSENT
+            loading.lyrics_at = 0
+            return
+
+        if mix:
+            # Keep the original snapshot for Windows seek validation. A chapter
+            # never owns the parent video's cover, SponsorBlock cuts or library ID.
+            loading.mix = mix
+            loading.offset = config.saved_offset(mix.key)
+            if mix.key.startswith("demo/"):
+                loading.offset = 0.0
+                loading.cover = dj_demo.cover(mix.key)
+                self._queue_art_build(loading, loading.cover)
+            elif artwork.available():
+                self._dj.prepare_covers(mix, max(600, self._thumb_size * 4),
+                                        self._shape_gen, self._art_builder())
+                if not mix.song.title and snap.session_id:
+                    self._start_artwork(loading, player_only=True)
+            loading.searched = True
+            loading.deadline = detected_at
+            loading.lyrics_at = 0
+            self._clear_views()
+            self.line_index = -1
+            self._outgoing_fade_at = None
+            return
 
         if self._library:
             loading.edit_session = snap.observation_id or uuid.uuid4().hex
@@ -1995,11 +2119,14 @@ class Overlay:
             self.chrome, song, backdrop.colour if backdrop else (0, 0, 0)))
 
         if thumb is not None:
-            photo = ImageTk.PhotoImage(thumb)
+            photo = ImageTk.PhotoImage(thumb.convert("RGBA") if self._shown.mix else thumb)
             if self._thumb_image is not None:
                 self.canvas.delete(self._thumb_image)
             self._thumb_image = self.canvas.create_image(0, 0, image=photo, anchor="nw")
             self._thumb_photo = photo
+            if self._shown.mix:
+                self._dj_header.reveal_cover(thumb, photo, time.monotonic(),
+                                             ready=self._dj_header.slot is not self._shown.mix)
         else:
             if self._thumb_image is not None:
                 self.canvas.delete(self._thumb_image)
@@ -2062,7 +2189,7 @@ class Overlay:
         if track.scene == SCENE_CARD_ONLY:
             track.compact_at = time.monotonic() + LYRICS_GRACE_S
         self._shown = track
-        self.track_key = track.snapshot.track_key()
+        self.track_key = track.mix.key if track.mix else track.snapshot.track_key()
         self.offset = track.offset
         # Also read afresh from `_shown` on every tick, because an answer can
         # land after the promotion. Set here as well so the size and the column
@@ -2110,6 +2237,7 @@ class Overlay:
         if self._thumb_image is not None:
             self.canvas.delete(self._thumb_image)
         self._thumb_image = self._thumb_photo = None
+        self._dj_header.cover = None
         self._place_thumb()
         self._adopt_palette(palette_mod.for_song(self.chrome, None))
 
@@ -2214,7 +2342,8 @@ class Overlay:
         # times an hour — a millisecond spent re-deriving an unchanged string
         # is a millisecond mouse events spend queued.
         found = self._resolved_name()
-        raw = (snap.ok, snap.artist, snap.title, found, round(self.offset, 2), source)
+        delay = self.offset if self.offset and lyrics_state(self.lyrics) == LYRICS_PRESENT else 0
+        raw = (snap.ok, snap.artist, snap.title, found, round(delay, 2), source)
         if raw == self._card_raw:
             return self._card_text or ("", "")
         self._card_raw = raw
@@ -2236,8 +2365,8 @@ class Overlay:
         if found and snap.is_browser and title == _card_title(clean_title(snap.title)):
             title = _card_title(snap.norm_artist_title()[1])
         artist = artist.replace("(", "").replace(")", "")
-        if self.offset:
-            title += f"   [{self.offset:+.2f}s]"
+        if delay:
+            title += f"   [{delay:+.2f}s]"
         limit = self.wrap - self._thumb_size
         if source:
             # Keep the site readable even beside a long list of artist credits.
@@ -2571,6 +2700,8 @@ class Overlay:
         # Lyric views are created after the permanent card, so without an
         # explicit order even a fully faded (background-coloured) glyph can
         # punch black letter shapes through the title or artist.
+        if self._shown.mix:
+            self.canvas.tag_raise("dj")
         for item in (self._thumb_item, self._thumb_image,
                      self._title_item, self._artist_item):
             if item is not None:
@@ -3184,7 +3315,7 @@ class Overlay:
             return
 
         self._settle_cuts(lyr, snap)
-        pos = self._cuts.to_song(snap.live_position()) + self.offset
+        pos = self._song_position(snap) + self.offset
         index = _display_line_index(lyr, pos)
         waiting = index < 0
         if waiting:
@@ -3222,6 +3353,8 @@ class Overlay:
                 and snap.playback_key() == previous.playback_key()):
             return self._library_request
         identity = self._browser_source.identity_for(snap) if self._browser_source else None
+        self._dj_chapters = getattr(identity, "chapters", "")
+        self._dj_recognition = getattr(identity, "recognition", None)
         try:
             self._library_request = playback_request(snap, identity)
         except ValueError:
@@ -3234,7 +3367,7 @@ class Overlay:
             request = None
         if snap.session_ambiguous:
             self._loading.bindable = False
-        if (snap.playback_key() != self._fetching_key
+        if (self._loading.mix or snap.playback_key() != self._fetching_key
                 or request != self._loading.library_request
                 or snap.session_ambiguous != self._loading.snapshot.session_ambiguous
                 or snap.library_pending != self._loading.snapshot.library_pending):
@@ -3259,9 +3392,44 @@ class Overlay:
             self.root.after(SLOW_TICK_MS, self._tick)
             return
 
-        snap = self.reader.snapshot
-        if snap.ok and (self._library or (self._browser_source and is_chrome_app(snap.app))):
+        preview = self._demo.frame(time.monotonic()) if self._demo else None
+        if self._demo and not preview:
+            self._demo = None
+        snap, mix = preview or (self.reader.snapshot, None)
+        video = self._video_for_mix(snap, display=True)
+        if not preview and self._dj and (video or self._dj.video_id):
+            previous_candidate = self._dj.candidate
+            mix = self._dj.observe(video, snap.title, snap.duration, snap.live_position(),
+                                   self._dj_chapters, self._dj_recognition)
+            candidate = self._dj.candidate
+            if candidate and candidate is not previous_candidate and artwork.available():
+                self._dj.prepare_covers(candidate, max(600, self._thumb_size * 4),
+                                        self._shape_gen, self._art_builder())
+        if mix:
+            if (mix is not self._loading.mix or snap.playback_key() != self._fetching_key
+                    or (self._shown is self._loading and self.track_key != mix.key)):
+                self._fetching_key = snap.playback_key()
+                self._start_fetch(snap, mix=mix)
+            if not preview and mix.song.title and self._loading.cover is None:
+                cover = self._dj.cover_for(mix)
+                if cover:
+                    track = self._loading
+                    track.cover = cover.data
+                    if cover.shape != self._shape_gen:
+                        self._queue_art_build(track, cover.data)
+                    elif track is self._shown:
+                        self._offer_art(track.gen, cover.shape, cover.art)
+                    else:
+                        track.art = cover.art
+            if mix.ready:
+                self._loading.lyrics = mix.lyrics
+                self._loading.lyrics_state = lyrics_state(mix.lyrics)
+        elif snap.ok and (self._library or (self._browser_source and is_chrome_app(snap.app))):
             self._observe_source_track(snap)
+        elif not snap.ok and self._shown.mix and self._shown.mix.key.startswith("demo/"):
+            self._fetching_key = ""
+            self._start_fetch(Snapshot())
+            self._promote()
         elif self._library:
             self._loading.bindable = False
             self._fetching_key = ""
@@ -3359,14 +3527,25 @@ class Overlay:
             if self._pending_art is not None:
                 self._apply_art()
         elif self._thumb_image is not None or self._backdrop_item is not None:
-            self._forget_cover()
+            # During a DJ transition the outgoing title still owns its sleeve.
+            # Promotion swaps both together or clears the sleeve on a miss.
+            same_set = (self._shown is not self._loading and self._shown.mix and mix
+                        and not snap.session_ambiguous
+                        and self._shown.snapshot.playback_key() == snap.playback_key())
+            if not same_set:
+                self._forget_cover()
         elif self._shown is not self._loading:
             self.canvas.itemconfigure(self._thumb_item, state="hidden")
         shown = self._shown.snapshot if self._shown.snapshot.ok else snap
         card = self._card_text
         if self._shown is self._loading or not self._shown.snapshot.ok or card is None:
-            card = self._card_for(shown, self._source_for_card(shown, snap))
-        if card != self._card_text:
+            if self._shown.mix:
+                card = self._dj_header.text(self, shown)
+            else:
+                card = self._card_for(shown, self._source_for_card(shown, snap))
+        header_changed = self._dj_header.slot is not self._shown.mix
+        self._dj_header.sync(self, snap if current_source else shown, time.monotonic())
+        if card != self._card_text or header_changed:
             self._card_text = card
             title, artists = card
             self.canvas.itemconfigure(self._title_item, text=title)
@@ -3428,7 +3607,7 @@ class Overlay:
             # Through the cuts first: the player's position is a place in a
             # video, and the lyrics are written against the recording. Without
             # any they are the same number.
-            pos = self._cuts.to_song(snap.live_position()) + self.offset
+            pos = self._song_position(snap) + self.offset
             if self._awaiting_seek is not None:
                 target, since = self._awaiting_seek
                 # Keep counting from the jump rather than sitting on it. Holding
@@ -3436,7 +3615,10 @@ class Overlay:
                 # click: the sweep had nothing to advance along until the poll
                 # caught up, and then resumed with a lurch.
                 assumed = target + (time.monotonic() - since)
-                if abs(pos - assumed) <= SEEK_SETTLED_S:
+                if self._shown.mix:
+                    assumed += self.offset
+                if (abs(pos - assumed) <= SEEK_SETTLED_S
+                        or (self._shown.mix and time.monotonic() - since > 2)):
                     self._awaiting_seek = None      # the player caught up
                 else:
                     pos = assumed                   # trust the jump, not the poll
@@ -3534,6 +3716,8 @@ class Overlay:
             # drawing or a second skip has already used most of the fade.
             until_card_ms = math.ceil((self._loading.card_at - time.monotonic()) * 1000)
             interval = min(interval, max(1, until_card_ms))
+        if self._shown.mix and self._dj_header.advance(self, time.monotonic(), live_transport):
+            interval = FAST_TICK_MS
         self.root.after(interval, self._tick)
 
     def _present_incoming_preview(self) -> bool:
@@ -3632,7 +3816,10 @@ class Overlay:
         now = time.monotonic()
         dt = min(0.25, now - (self._beam_at or now))
         self._beam_at = now
-        self.beam.advance(dt, self.meter.character(dt or 1 / 60), self.palette)
+        character = self.meter.character(dt or 1 / 60)
+        if self._shown.mix:
+            self._dj_header.level = character.level
+        self.beam.advance(dt, character, self.palette)
         return True
 
     def _visibility(self, view: LineView) -> float:
@@ -3766,6 +3953,8 @@ class Overlay:
             if self._browser_source is not None:
                 self._browser_source.stop()
             self._workers.close()
+            if self._dj:
+                self._dj.close()
             if self._library:
                 self._library.close()
             # Every exit, not only the one that goes through `_close`: the loop
@@ -3823,7 +4012,10 @@ def main():
         # The border uses element-wise NumPy operations. Starting a BLAS worker
         # pool reserves hundreds of MiB on many-core machines for no matrix work.
         os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-        Overlay().run()
+        panel = Overlay()
+        if "--demo-dj" in sys.argv:
+            panel._toggle_demo()
+        panel.run()
     finally:
         instance.release()
 
