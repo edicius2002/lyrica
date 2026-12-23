@@ -42,7 +42,8 @@ def test_single_recognition_tracks_clock_reuses_lyrics_and_expires(monkeypatch, 
     player = dj.Player()
 
     def observe(position, reading):
-        return player.observe(VIDEO, "unofficial", 7326, position, recognition=reading)
+        # A live-only test must not race the bundled Hungry4 listing for VIDEO.
+        return player.observe("a1b2c3d4e5f", "unofficial", 7326, position, recognition=reading)
 
     try:
         assert observe(100, "listening").status

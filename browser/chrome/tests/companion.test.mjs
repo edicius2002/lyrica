@@ -303,3 +303,24 @@ test("only confirmed YouTube videos relay public chapter titles, never links or 
   p.media.textTracks = [{ kind: "captions", cues: [{ startTime: 0, text: "hello" }] }];
   assert.equal(p.read().chapters, undefined);
 });
+
+test("unseen sets relay only timed credits from the current YouTube description", () => {
+  const p = pageFixture();
+  p.location.href = "https://www.youtube.com/watch?v=65dLci0zbIw";
+  p.media.duration = 5600;
+  const desc = {textContent: [
+    "Private note without timestamp", "Tracklist", "[0:00:00] Artist A - North",
+    "4:12 Duo B – Amore", "9:02 Artist C - Endlessly (Remix)",
+    "10:00 Another - https://example.com", "11:10 Unknown",
+    "12:00 Contact - hello@example.com"].join("\n")};
+  const watch = { getAttribute: () => "65dLci0zbIw", querySelector: () => desc };
+  const player = { matches: () => false, closest: () => watch, querySelector: () => null };
+  p.media.closest = s => s.startsWith("ytd-watch") ? watch : player;
+  p.session.metadata = {title: "Seattle at Gas Works Park"};
+  p.read(); p.advance(250, .25); p.read(); p.advance(250, .5);
+  const sample = p.read();
+  assert.equal(sample.external_id, "65dLci0zbIw");
+  assert.equal(sample.chapters, "0:00:00 Artist A - North\n4:12 Duo B – Amore\n9:02 Artist C - Endlessly (Remix)\n10:00 ID - ID\n11:10 ID - ID\n12:00 ID - ID");
+  watch.getAttribute = () => "bbbbbbbbbbb";
+  assert.equal(p.read().chapters, undefined);
+});

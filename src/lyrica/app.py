@@ -733,6 +733,8 @@ class Overlay:
         self.root.bind("<Escape>", lambda e: self._close())
         self.root.bind("<plus>", lambda e: self._nudge(+0.25))
         self.root.bind("<minus>", lambda e: self._nudge(-0.25))
+        self.root.bind("<KP_Add>", lambda e: self._nudge(+0.25))
+        self.root.bind("<KP_Subtract>", lambda e: self._nudge(-0.25))
         # A whole second, for the scale a video intro works at.
         self.root.bind("<Control-plus>", lambda e: self._nudge(+1.0))
         self.root.bind("<Control-minus>", lambda e: self._nudge(-1.0))
@@ -965,6 +967,8 @@ class Overlay:
         self._drag_at = (self.root.winfo_x(), self.root.winfo_y())
         self._press_at = (e.x_root, e.y_root)
         self._press_y = e.y
+        self._delay_press = self._dj_header.hit(e.x_root - self._drag_at[0],
+                                                e.y_root - self._drag_at[1])
         self._moved = False
         self._dragging = True
         # The blur is *not* dropped here. Doing it on the press meant every
@@ -1015,6 +1019,13 @@ class Overlay:
         if was_dragging and SUSPEND_GLASS_WHILE_DRAGGING:
             chrome_mod.suspend_effects(self.root, self.chrome, False)
         if not self._moved:
+            if self._delay_press:
+                slot, step = self._delay_press
+                if (slot is self._shown.mix and self._dj_header.hit(
+                        _e.x_root - self.root.winfo_x(), _e.y_root - self.root.winfo_y())
+                        == self._delay_press):
+                    self._nudge(step)
+                return
             self._seek_to_line_at(self._press_y)
             return
         # Written when the hand stops, not while it moves: a drag issues
@@ -1087,12 +1098,13 @@ class Overlay:
         mix = self._shown.mix
         return mix.song.position(at) if mix else self._cuts.to_song(at)
 
-    def _mix_is_current(self) -> bool:
+    def _mix_is_current(self, *, local_offset=False) -> bool:
         snap = self.reader.snapshot
         mix = self._shown.mix
         return (self._shown is self._loading and mix is not None
                 and snap.playback_key() == self._shown.snapshot.playback_key()
-                and self._video_for_mix(snap) == self._dj.video_id
+                and mix.song.title and not snap.session_ambiguous
+                and self._video_for_mix(snap, display=local_offset) == self._dj.video_id
                 and mix.song.start <= snap.live_position() < mix.song.end)
 
     def _seek_to_line_at(self, y: int) -> None:
@@ -1156,6 +1168,12 @@ class Overlay:
     def _nudge(self, dt: float):
         snap = self.reader.snapshot
         if self._demo:
+            if self._shown.mix and self._shown.mix.key.startswith("demo/"):
+                limit = config.OFFSET_LIMIT_S
+                self.offset = self._shown.offset = max(-limit, min(limit, self.offset + dt))
+            return
+        if self._shown.mix or self._loading.mix:
+            self._set_offset(self.offset + dt)
             return
         if self._library and snap.ok and snap.library_pending:
             # Key events may precede the next display tick. Start this edit at
@@ -1185,7 +1203,7 @@ class Overlay:
     def _set_offset(self, seconds: float, *, track: Track | None = None):
         value = max(-config.OFFSET_LIMIT_S, min(config.OFFSET_LIMIT_S, seconds))
         if self._shown.mix or self._loading.mix:
-            if not self._mix_is_current():
+            if not self._mix_is_current(local_offset=True):
                 return
             config.save_offset(value, self._shown.mix.key)
             self._shown.offset = value
@@ -1845,6 +1863,7 @@ class Overlay:
             loading.mix = mix
             loading.offset = config.saved_offset(mix.key)
             if mix.key.startswith("demo/"):
+                loading.offset = 0.0
                 loading.cover = dj_demo.cover(mix.key)
                 self._queue_art_build(loading, loading.cover)
             elif mix.song.title:
@@ -1984,6 +2003,8 @@ class Overlay:
             from_player = False
             if library_content is not None:
                 data = library_content.cover or current_cover
+            elif segment:
+                data = artwork.dj_cover(snap.artist, snap.title, candidates, size=wanted)
             elif not player_only:
                 data = artwork.best_cover_for_candidates(candidates, album, size=wanted)
             if not data and not segment and not cancelled.is_set():
@@ -2103,7 +2124,7 @@ class Overlay:
             self.chrome, song, backdrop.colour if backdrop else (0, 0, 0)))
 
         if thumb is not None:
-            photo = ImageTk.PhotoImage(thumb)
+            photo = ImageTk.PhotoImage(thumb.convert("RGBA") if self._shown.mix else thumb)
             if self._thumb_image is not None:
                 self.canvas.delete(self._thumb_image)
             self._thumb_image = self.canvas.create_image(0, 0, image=photo, anchor="nw")
@@ -3383,7 +3404,8 @@ class Overlay:
             mix = self._dj.observe(video, snap.title, snap.duration, snap.live_position(),
                                    self._dj_chapters, self._dj_recognition)
         if mix:
-            if mix is not self._loading.mix or snap.playback_key() != self._fetching_key:
+            if (mix is not self._loading.mix or snap.playback_key() != self._fetching_key
+                    or (self._shown is self._loading and self.track_key != mix.key)):
                 self._fetching_key = snap.playback_key()
                 self._start_fetch(snap, mix=mix)
             if mix.ready:

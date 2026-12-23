@@ -18,7 +18,11 @@ from lyrica.workers import TrackWorkers, WorkerResult
 logger = logging.getLogger(__name__)
 _VIDEO = re.compile(r"[a-zA-Z0-9_-]{11}")
 _TIME = r"(?:(?:\d{1,3}):)?\d{1,3}:[0-5]\d"
-_MIX = re.compile(r"\b(?:dj\s*(?:set|mix)|mega\s*(?:mix|mashup)|mix|mashup|"
+_NON_MUSIC = re.compile(
+    r"\b(?:podcast|tutorial|interview|entrevista|walkthrough|gameplay|documentary|"
+    r"masterclass|audiobook|webinar|product review|reaction|how to)\b", re.IGNORECASE)
+_MIX = re.compile(r"\b(?:dj[\s-]*(?:set|mix)|mega\s*(?:mix|mashup)|mix|mashup|"
+                  r"b2b|back to back|live (?:at|from)|radio show|guest mix|set completo|"
                   r"boiler room|festival|full set|live set|sesión|session|nonstop|enganchados)\b",
                   re.IGNORECASE)
 _SKIP = {"id", "unknown", "?", "???", "intro", "outro", "sponsor", "interview", "ad"}
@@ -105,7 +109,7 @@ def parse(text: str, duration: float) -> list[Segment]:
             at = int(match[1]) * 60 + int(match[2]) + int(match[3]) / 75
             label = f"{artist} - {title}"
         else:
-            line = re.sub(r"^\d+[.)]\s+", "", line)
+            line = re.sub(r"^(?:\d+[.)]|[-*\u2022\u25b6])\s*", "", line)
             if match := re.fullmatch(rf"\[?({_TIME})\]?\s+(.+)", line):
                 stamp, label = match.groups()
             elif match := re.fullmatch(rf"(.+?)\s+\[({_TIME})\]", line):
@@ -162,8 +166,33 @@ def _merge(video_id, duration, songs, data):
 
 
 def likely_set(title: str, duration: float) -> bool:
-    return duration >= 300 and bool(_MIX.search(title) or (
+    return duration >= 300 and not _NON_MUSIC.search(title) and bool(_MIX.search(title) or (
         duration >= 1200 and re.search(r"(?i)(?:\bat\b|[@|]).*\b20\d\d\b", title)))
+
+
+def _automatic(video_id, title, duration, chapters):
+    if duration < 300 or _NON_MUSIC.search(title):
+        return []
+    known = dj_catalog.bundled(video_id, duration)
+    likely = likely_set(title, duration)
+    songs = parse(chapters, duration)
+    credits = {(fold(s.artist), fold(s.title)) for s in songs if s.title}
+    # Unlabelled uploads need a credible sequence of music-length chapters.
+    dense = (duration >= 900 and len({a for a, _ in credits}) >= 3
+             and len({t for _, t in credits}) >= 3
+             and sum(30 <= s.end - s.start <= 900 for s in songs if s.title) >= 3)
+    if len(credits) >= 3 and (likely or dense):
+        return songs
+    if known:
+        return parse(known, duration)
+    if not likely:
+        return []
+    songs = parse(youtube.description_for(video_id), duration)
+    if len({(s.artist, s.title) for s in songs if s.title}) >= 3:
+        return songs
+    if duration >= 1200:
+        return parse(dj_catalog.public(video_id, duration), duration)
+    return []
 
 
 def load(video_id: str, title: str, duration: float, chapters: str = "") -> list[Segment]:
@@ -177,20 +206,8 @@ def load(video_id: str, title: str, duration: float, chapters: str = "") -> list
         data = json.loads(raw) if raw else {}
         if local or data.get("tracklist"):
             songs = parse(local or data["tracklist"], duration)
-        elif likely_set(title, duration) or (chapters and duration >= 1200):
-            songs = parse(chapters, duration)
-            if len({(s.artist, s.title) for s in songs if s.title}) < 3:
-                if not likely_set(title, duration):
-                    return []
-                listing = dj_catalog.bundled(video_id, duration)
-                songs = parse(listing or youtube.description_for(video_id), duration)
-                if (duration >= 1200 and not listing
-                        and len({(s.artist, s.title) for s in songs if s.title}) < 3):
-                    songs = parse(dj_catalog.public(video_id, duration), duration)
-                elif not listing and len({(s.artist, s.title) for s in songs if s.title}) < 3:
-                    return []
         else:
-            songs = []
+            songs = _automatic(video_id, title, duration, chapters)
         if data:
             songs = _merge(video_id, duration, songs, data)
         if songs and songs[0].start > 0:
@@ -209,6 +226,27 @@ class Slot:
     ready: bool = False
     status: str = ""
     confirmed: bool = False
+
+
+def remembered_key(video: str, song: Segment) -> str:
+    """Re-identifying audio may move its estimated start by a few seconds."""
+    key = song.key(video)
+    stored = config.settings().get("offsets")
+    if not isinstance(stored, dict) or key in stored:
+        return key
+    prefix = f"dj/{video}/"
+    matches = []
+    for candidate in stored:
+        if candidate.startswith(prefix):
+            start, _, credit = candidate[len(prefix):].partition("/")
+            if credit.casefold() != f"{song.artist}/{song.title}".casefold():
+                continue
+            try:
+                if abs(float(start) - song.start) <= 8:
+                    matches.append(candidate)
+            except ValueError:
+                continue
+    return matches[0] if len(matches) == 1 else key
 
 
 def _resolve(video_id, song):
@@ -314,7 +352,8 @@ class Player:
                 previous.song = replace(prior, end=end, anchors=points)
                 return previous
         song = Segment(max(0, x - y), end, result.artist, result.title, ((x, y),))
-        self.live = slot = Slot(song.key(self.video_id), song, confirmed=True)
+        key = remembered_key(self.video_id, song)
+        self.live = slot = Slot(key, song, confirmed=True)
 
         def lookup(cancelled):
             try:
@@ -330,7 +369,8 @@ class Player:
 
     def observe(self, video_id: str, title: str, duration: float, at: float,
                 chapters: str = "", recognition: Recognition | str | None = None) -> Slot | None:
-        if video_id != self.video_id or (chapters and not self.chapters and not self.slots):
+        if video_id != self.video_id or (chapters and chapters != self.chapters
+                                         and not self.slots):
             self.reset()
             self.chapters = chapters
             if _VIDEO.fullmatch(video_id) and duration > 0:
@@ -363,6 +403,13 @@ class Player:
                 slot.ready = True
         live = self._listen(recognition, duration, at)
         if live and live.song.title:
+            # A timed listing supplies a stable occurrence even if the DJ changed tempo.
+            for listed in self.slots:
+                song = listed.song
+                if (song.start <= at < song.end and fold(song.artist) == fold(live.song.artist)
+                        and fold(song.title) == fold(live.song.title)):
+                    live.key = listed.key
+                    break
             return live
         if not self.slots:
             return live or self.searching

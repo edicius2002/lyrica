@@ -15,19 +15,27 @@ Para probar el reloj real abre [Boiler Room London en 1:04:24](https://www.youtu
 3. Reproduce un set en una sola pestaña audible a velocidad normal. Los cambios de tempo que hizo el DJ dentro del audio sí se pueden compensar.
 4. Si el video carece de capítulos accesibles, copia la lista con tiempos y presiona **Ctrl+V** con el panel de Lyrica enfocado. Solo se lee el portapapeles al pulsar el atajo sobre un video identificado.
 
-La extensión comunica los capítulos de la sesión multimedia o de una pista de capítulos si el reproductor los ofrece. Lyrica exige tres créditos distintos al interpretar capítulos o descripciones. Con `LYRICA_YOUTUBE_KEY` puede consultar la descripción mediante la [API de YouTube](https://developers.google.com/youtube/v3/docs/videos/list).
+La extensión 1.4.0 usa los capítulos de la sesión multimedia y las pistas de capítulos del reproductor. Si faltan créditos, busca filas con tiempos y artista en la descripción del video actual. Solo comunica las filas con marcas de tiempo a Lyrica en tu equipo. Omite enlaces, comentarios y subtítulos. Si YouTube recorta la descripción, expándela. Con `LYRICA_YOUTUBE_KEY` también se puede consultar la descripción mediante la [API de YouTube](https://developers.google.com/youtube/v3/docs/videos/list).
 
-Esta rama incluye listas de ejemplo para Boiler Room London, Malugi en Awakenings y MCR-T en Hungry4. En Chrome, si falta el ID y coinciden exactamente el título y el canal y la duración difiere a lo sumo un segundo, Lyrica permite mostrar estos sets sin habilitar saltos ni ajustes por esa vía.
+Lyrica reconoce señales como B2B, live at, DJ set y sesiones de radio. Para un video de título genérico de al menos 15 minutos exige tres artistas y tres temas diferentes, con al menos tres tramos de entre 30 segundos y 15 minutos. Omite títulos que indican entrevistas, tutoriales o podcasts. Las listas importadas manualmente siguen teniendo prioridad.
+
+Esta rama incluye listas de ejemplo para Boiler Room London, Malugi en Awakenings y MCR-T en Hungry4. En Chrome, si falta el ID y coinciden exactamente el título y el canal y la duración difiere a lo sumo un segundo, Lyrica permite mostrar estos sets y guardar ajustes locales. Los saltos en el video requieren un ID confirmado.
 
 En otros sets probables de al menos 20 minutos sin lista utilizable, Lyrica consulta [WhatsTheID](https://whatstheid.com/) con el ID del video confirmado por Chrome. El servicio recibe ese identificador y la dirección IP de la conexión. Para desactivar esta consulta usa `LYRICA_DJ_PUBLIC_LISTS=0`. Solo se admiten marcas verificadas para el mismo video y duración, con un máximo de tres minutos por marca si faltan las siguientes. La disponibilidad depende del sitio y de su formato. Usa `LYRICA_DJ_SETS=0` para desactivar el modo DJ en la aplicación.
 
 ## Reconocer canciones por audio
 
-En Chrome 116 o posterior, recarga la extensión **Lyrica 1.3.0** y después la pestaña de YouTube. Reproduce el video a velocidad normal y pulsa **Extensiones → Lyrica**. El indicador **DJ** confirma que la escucha está activa. La primera identificación tarda unos 20 a 30 segundos si coinciden las dos primeras muestras. **OK** indica que se confirmó una canción. **!** indica un fallo. Pasa el puntero por el icono para consultar el estado.
+En Chrome 116 o posterior, recarga la extensión **Lyrica 1.4.0** y después la pestaña de YouTube. Reproduce el video a velocidad normal y pulsa **Extensiones → Lyrica**. El indicador **DJ** confirma que la escucha está activa. La primera identificación tarda unos 20 a 30 segundos si coinciden las dos primeras muestras. **OK** indica que se confirmó una canción. **!** indica un fallo. Pasa el puntero por el icono para consultar el estado.
 
 La extensión toma ventanas de 10 segundos del audio de esa pestaña. Calcula la huella localmente con shazamio-core y consulta un servicio no oficial de Shazam. El servicio recibe la huella, su duración, la hora y la dirección IP de la conexión, y puede reconocer la canción. El audio original se procesa en memoria dentro de Chrome. No se usa el micrófono. Dos resultados consecutivos deben coincidir en artista, título y avance del tiempo. La posición estimada en la grabación sirve para sincronizar la letra. Los cortes, bucles y cambios de tempo pueden impedir la coincidencia.
 
 Pulsa otra vez para detener la escucha. También se detiene al cerrar o recargar la pestaña, cambiar de video o iniciar el reconocimiento en otra pestaña. Si no hay coincidencia, Lyrica usa los capítulos disponibles. Una letra sincronizada depende de que algún proveedor la tenga.
+
+## Ajuste por canción y portadas
+
+Pulsa **+** para adelantar la letra y **−** para retrasarla en pasos de 0,25 s. Con el panel enfocado también sirven las teclas del teclado numérico y **Ctrl + signo** del teclado principal ajusta un segundo. El valor entre los botones se guarda en el equipo por video y aparición de la canción, con un límite de ±30 segundos. Volver a cero borra la corrección. Las pruebas con **Ctrl+D** solo afectan a la demo.
+
+La imagen se busca por el artista y la versión del tema. Si el catálogo habitual carece de una portada válida, Lyrica envía el artista y el título a Deezer y prefiere la edición del sencillo. Si no puede verificar la coincidencia muestra una nota musical.
 
 ## Listas manuales y tiempos
 

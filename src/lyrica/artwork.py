@@ -14,6 +14,7 @@ import io
 import json
 import logging
 import os
+import re
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -500,6 +501,67 @@ def best_cover_for_candidates(
     if unreachable and raise_on_unreachable:
         raise Unreachable
     return None
+
+
+def _dj_album(results, artist, title):
+    """An exact track can appear on compilations. Prefer its own single."""
+    def artist_key(name):
+        return re.sub(r"\bdeejay\b", "dj", fold(name))
+
+    found = {}
+    for row in results:
+        if not isinstance(row, dict):
+            continue
+        credit, album = row.get("artist"), row.get("album")
+        if not isinstance(credit, dict) or not isinstance(album, dict):
+            continue
+        name, track, release = credit.get("name"), row.get("title"), album.get("title")
+        if not all(isinstance(s, str) and s.strip() for s in (name, track, release)):
+            continue
+        if artist_key(name) != artist_key(artist) or fold(track) != fold(title):
+            continue
+        url = album.get("cover_big")
+        if (isinstance(url, str) and re.fullmatch(
+                r"https://[a-z0-9-]+\.dzcdn\.net/images/cover/[0-9a-f]{32}/[\w.-]+\.jpg", url)):
+            found.setdefault(fold(release), url)
+    if fold(title) in found:
+        return found[fold(title)]
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
+def dj_cover(artist, title, candidates, *, size=600):
+    """Only recording art. Never substitute the player thumbnail or another mix."""
+    data = best_cover_for_candidates(candidates, "", size=size)
+    if data and decode(data) is not None:
+        return data
+    path = _digest("dj-deezer", artist.casefold(), title.casefold())
+    cached = _read(path)
+    if cached == b"":
+        return None
+    if cached and decode(cached) is not None:
+        return cached
+    try:
+        reply = requests.get("https://api.deezer.com/search",
+                             params={"q": f"{artist} {title}", "limit": 10},
+                             headers=HEADERS, timeout=5)
+        reply.raise_for_status()
+        payload = reply.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            return None
+        url = _dj_album(payload["data"], artist, title)
+        if not url:
+            path.write_bytes(b"")
+            return None
+        image = requests.get(url, headers=HEADERS, timeout=6, allow_redirects=False)
+        if image.status_code != 200 or not image.content or decode(image.content) is None:
+            return None
+    except (requests.RequestException, OSError, ValueError):
+        return None
+    try:
+        path.write_bytes(image.content)
+    except OSError:
+        logger.debug("Could not cache DJ cover")
+    return image.content
 
 
 def available() -> bool:
