@@ -6,7 +6,7 @@ from documentation.
 
 ## 1. Measured conditions per lyrics source
 
-### LRCLIB — the backbone (free, unlimited, confirmed)
+### LRCLIB request and coverage measurements
 
 - **No API key, no registration.** Burst of 30 consecutive requests: 30/30 HTTP 200, **no rate
   limiting observed**.
@@ -23,7 +23,7 @@ from documentation.
   duration (YouTube), the only path is `/search` with client-side scoring on artist, title,
   duration and sync availability.
 
-### Musixmatch, unofficial desktop API — works, but fragile
+### Musixmatch unofficial desktop API
 
 - The free user token is still obtainable today without registration (`token.get`).
 - Line-level synced lyrics work (3/3 tracks tested, Spanish-language material included).
@@ -33,7 +33,7 @@ from documentation.
 - Real constraint: undocumented endpoint, terms of service in a grey area, liable to break or to
   get an IP banned at any time. Usable as an *optional enhancement*, never as a foundation.
 
-### amll-ttml-db, word-by-word TTML on GitHub — free, minimal coverage
+### amll-ttml-db word-level TTML coverage
 
 - Direct access through `raw.githubusercontent` and jsDelivr, no practical limits.
 - **However:** only ~2,364 entries indexed by Spotify ID (~3,401 NetEase, ~2,828 QQ). Of four
@@ -42,7 +42,7 @@ from documentation.
   a primary source. Lookup is by Spotify track ID, which the Windows media session does **not**
   expose — resolving that ID needs a separate API.
 
-### `syncedlyrics` package — useful as a fallback aggregator
+### `syncedlyrics` provider aggregation
 
 - Lrclib OK, NetEase OK (synced), Genius OK (plain text only), Megalobiz down or missing,
   Musixmatch intermittent.

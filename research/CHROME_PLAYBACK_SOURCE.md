@@ -1,93 +1,82 @@
-# Identificar el sitio que reproduce música en Chrome
+# Identifying the playback website in Chrome
 
-Web Scrobbler entregó el sitio, la pestaña y el ID de vídeo durante reproducciones públicas de **YouTube y YouTube Music**. El widget de SoundCloud reprodujo audio y publicó metadatos en Windows, pero el receptor local no recibió eventos de esa extensión. Para el piloto de Lyrica usaría Web Scrobbler en los dos servicios de YouTube y validaría la coincidencia con la sesión de Windows antes de aplicar ajustes de vídeo. [Webhook de Web Scrobbler](https://github.com/web-scrobbler/web-scrobbler/wiki/Webhook-API) · [API de pestañas de Chrome](https://developer.chrome.com/docs/extensions/reference/api/tabs)
+Windows can report `chrome.exe` and media metadata without identifying a website. Title formatting is insufficient because the same player can publish channel credits, artist names, or combined titles. This report records integration experiments. See [Chrome companion setup](../docs/configuration.md#chrome-companion) for the supported configuration.
 
-## Qué ofrece la rama actual
+## Integration options
 
-La API de Windows que usa Lyrica proporciona el identificador de la aplicación y campos como título, artista y álbum. Entre las propiedades de la sesión multimedia no figura la URL ni un identificador de pestaña. La rama reconoce los identificadores de las aplicaciones web instaladas de YouTube y YouTube Music cuando Windows los publica. Con ellos puede iniciar la búsqueda del vídeo por título y duración. Si Windows devuelve Chrome genérico, queda indeterminado el sitio de esa pestaña. [Propiedades multimedia de Windows](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmediaproperties) · [Lector de Windows](../src/lyrica/sessions/windows.py) · [Identificación de la aplicación web](../src/lyrica/sessions/base.py) · [Búsqueda de vídeos](../src/lyrica/youtube.py)
+| Option | Evidence and constraints |
+| --- | --- |
+| Web Scrobbler 3.24.0 | A local webhook received connector labels, tab identity, playback events, and video identifiers. Duplicate starts and transitional metadata require validation. |
+| WebNowPlaying 3.1.0 | Protocol v3 supplied site, author, title, position, and distinct player identifiers. No general video ID field was established. |
+| Manual tab selection | A user gesture and temporary tab access identify the selected page. Background playback requires a new selection when the source changes. |
+| Automatic companion | Restricted site permissions and content scripts can correlate audible tabs with Windows readings. Chrome's audible indicator can persist after playback stops or a tab is muted. |
+| Native messaging | A registered Windows host and extension permission provide an alternative to a loopback listener. |
 
-Las capturas del proyecto muestran por qué el nombre de canción es una pista débil para identificar el sitio. YouTube Music publicó título y artista como lo haría Spotify. YouTube repitió el artista en el título de un vídeo y la captura de SoundCloud quedó pendiente. Esas mismas mediciones sí respaldan seguir usando Windows para calcular la posición durante la reproducción. [Mediciones del proyecto](BROWSER_SESSIONS.md)
+Correlate playback state, normalized credits, duration, and position. Retain a generic browser identity when the evidence supports more than one candidate. Require a confirmed video ID before applying video-specific timing. Discard prior associations at track changes and during receiver outages.
 
-## Opciones de integración
+## Test conditions
 
-| Opción | Qué obtiene Lyrica | Qué requiere |
+Temporary profiles isolated the experiments from normal browsing. A local HTTP receiver collected Web Scrobbler events. A separate test receiver implemented WebNowPlaying protocol v3. Controlled pages supplied identical metadata and distinct IDs. The tests compared page clocks, the Windows session reader, and extension observations. A diagnostic profile also permitted independent checks of page state.
+
+- **Web Scrobbler.** With all YouTube categories and forced recognition enabled, *Never Gonna Give You Up* produced two `nowplaying` events, one pause, and one resume for the same tab and ID `dQw4w9WgXcQ`. Two controlled pages with identical credits produced distinct tab and video IDs. The first headless run did not play the public YouTube Music page.
+- **WebNowPlaying.** A public Google for Developers video supplied a title, author, and advancing position. Two YouTube tabs had separate player identifiers. One cover URL contained the video ID. A duration discrepancy with one video element remained unexplained. The Windows session reported `chrome.exe` and `OPENED` during one reading. SoundCloud produced no measurable active playback in this run.
+- **Chromium 153.** A Manifest V3 extension restricted to two local origins queried audible tabs while a third page remained in the foreground. As playback started, stopped, and closed, the counts progressed through one, two, one, and zero. Global headless muting was disabled. This establishes tab detection independently of Windows session attribution.
+
+## Simultaneous playback and transitions
+
+| Scenario | Measurement | Implication |
 | --- | --- | --- |
-| **Web Scrobbler** | Eventos de canción, pausa y reanudación. En la versión 3.24.0 observamos `song.connector.label`, `song.controllerTabId`, `song.parsed.originUrl` y `song.parsed.uniqueID`. | Instalar la extensión, configurar la URL del webhook e implementar un receptor local en Lyrica. El contenido depende del conector. [Esquema de eventos](https://github.com/web-scrobbler/web-scrobbler/wiki/Webhook-API) · [Implementación del envío](https://github.com/web-scrobbler/web-scrobbler/blob/master/src/core/scrobbler/webhook-scrobbler.ts) |
-| **WebNowPlaying** | El proyecto indica soporte para los cuatro sitios y para YouTube incrustado. Su CLI permite listar reproductores, elegir uno y seguir los cambios de sus datos. | Instalar extensión y CLI o integrar el SDK en C. El tipo público de reproductor contiene nombre, título, estado y posición. Carece de un campo documentado para la URL de la pista o el ID de vídeo. Es un buen candidato si basta con etiquetar el servicio. [Sitios compatibles](https://wnp.keifufu.dev/supported-sites) · [CLI](https://wnp.keifufu.dev/cli/getting-started) · [Definición de reproductor](https://github.com/keifufu/WebNowPlaying-Library/blob/main/include/wnp.h) |
-| **Extensión propia con selección manual** | Un botón «Usar esta pestaña» permite identificar la pestaña elegida y su URL. El permiso temporal sigue vigente al navegar dentro del mismo origen y termina al cambiar de origen o cerrar la pestaña. | Instalar una extensión con `activeTab` y un puente local. El usuario debe activar el botón en la pestaña que quiere seguir. Es especialmente útil cuando dos pestañas reproducen la misma canción. [Permiso activeTab](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab) · [Comunicación nativa](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) |
-| **Extensión propia automática** | Puede detectar pestañas que han producido audio recientemente, incluso en segundo plano, y leer la URL en los dominios autorizados. Un script en esos sitios podría aportar título, artista o estado cuando el reproductor los publique. | Pedir acceso a los sitios elegidos y distribuir el puente. Para cada página de YouTube admitida habría que comprobar que el ID corresponde al vídeo en reproducción. [Permisos y estado de pestañas](https://developer.chrome.com/docs/extensions/reference/api/tabs) · [Scripts de contenido](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts) · [Media Session](https://www.w3.org/TR/mediasession/) |
+| Public YouTube Music, Chrome for Testing 158.0.8127.88 | *Dirty Disco* advanced from 2.416 to 4.916 s. The extension reported `Ap1fDjCXQrU`. Windows reported TheSilentDubstep and Zomboy - Dirty Disco. | Both readings normalize to Zomboy and Dirty Disco. |
+| YouTube and YouTube Music in one window | Clocks advanced from 2.566 to 5.375 s and 6.333 to 9.143 s. Windows exposed only the Rick Astley session. | Windows session enumeration can omit an audible tab. |
+| YouTube paused | Windows retained the paused session while YouTube Music advanced from 14.578 to 16.693 s. | Selecting a new audible player requires its own playback clock. |
+| Two controlled tracks with identical credits and duration | Both matched until playback state distinguished paused B from active A. | Keep the site unresolved when two candidates remain. |
+| Same-document changes and receiver loss | B changed to C and the reader followed. After receiver shutdown, Windows showed D and there were no new matching events. | Clear the C association before evaluating D. |
+| Advertisement | The active video lasted 125.7 s and Windows reported the advertisement title. | A page URL can still identify the requested music during an advertisement. |
 
-Para una extensión propia, Chrome ofrece *Native Messaging*. La extensión solicita el permiso y Windows registra un programa auxiliar que Chrome inicia como proceso separado. Ese programa tendría que entregar los datos a la instancia de Lyrica que ya muestra las letras. Para este uso bastaría transmitir sitio, identificación temporal de pestaña, metadatos de la pista y, cuando corresponda, ID del vídeo. [Mensajería nativa de Chrome](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
+### Navigation without a reload
 
-## Asociación de pestaña y canción
+A YouTube mix switched from Rick Astley to Laura Branigan's *Self Control*. The tab ID and `performance.timeOrigin` remained constant. The second video advanced from 2.02 to 3.83 seconds without an advertisement.
 
-El indicador `audible` de Chrome cubre los últimos segundos de audio y puede estar activo en una pestaña silenciada. Propongo cruzar la información de la pestaña con la sesión de Chrome que Lyrica ya eligió. Usaría título y artista y, si están disponibles, estado, duración y posición para descartar coincidencias antiguas. Con dos candidatos indistinguibles, conservaría la etiqueta «Chrome» u ofrecería la selección explícita. Revalidaría la asociación cuando cambie la pista, se cierre la pestaña o se desconecte la extensión. Un reproductor incrustado se debe identificar dentro del marco que publica el audio, pues la dirección de la página superior identifica al sitio anfitrión. [Indicador de audio de Chrome](https://developer.chrome.com/docs/extensions/reference/api/tabs#property-Tab-audible) · [Scripts en marcos](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#frames) · [Selección de sesiones en Lyrica](../docs/song-identity-sessions-cache.md)
-
-Para activar SponsorBlock exigiría además el ID del vídeo de esa reproducción. En YouTube, el conector de Web Scrobbler forma una URL corta con el ID y devuelve un `uniqueID` nulo cuando hay capítulos. La URL puede identificar el vídeo completo aunque el título corresponda solo a un capítulo. En ese caso habría que verificar la relación entre el reloj del vídeo y el de la canción antes de aplicar cortes. Con un ID de vídeo confirmado, el cliente de SponsorBlock de Lyrica ya puede consultarlo directamente. [Conector de YouTube](https://github.com/web-scrobbler/web-scrobbler/blob/master/src/connectors/youtube.ts) · [Conector de YouTube Music](https://github.com/web-scrobbler/web-scrobbler/blob/master/src/connectors/youtube-music.ts) · [Cliente de SponsorBlock](../src/lyrica/sponsorblock.py)
-
-## Diseño de las pruebas
-
-Probaría Web Scrobbler con una pestaña de YouTube en segundo plano, un cambio de vídeo sin recargar, dos servicios reproduciendo a la vez, dos copias de la misma canción y la desconexión de la extensión. Para valorar el resultado registraría el sitio esperado, la decisión de Lyrica y si el ID coincide con el vídeo efectivamente reproducido. El objetivo es poder dejar la fuente sin identificar cuando falte evidencia y medir cuántas reproducciones de uso normal sí se resuelven. [Eventos disponibles en el webhook](https://github.com/web-scrobbler/web-scrobbler/wiki/Webhook-API)
-
-Para obtener una referencia independiente durante esas pruebas se puede usar un navegador de diagnóstico. Desde Chrome 136, el inicio mediante los parámetros de puerto o tubería de depuración exige un directorio de datos distinto del predeterminado. Es una opción para reproducir casos controlados en una sesión separada. [Cambio de Chrome 136](https://developer.chrome.com/blog/remote-debugging-port)
-
-## Pruebas de ejecución en perfiles temporales
-
-**Web Scrobbler 3.24.0.** Durante la reproducción pública de «Never Gonna Give You Up» en YouTube, el receptor local recibió el sitio YouTube, un identificador de pestaña, `uniqueID=dQw4w9WgXcQ` y la URL corta de ese mismo vídeo. Recibió dos eventos `nowplaying` para el mismo vídeo y pestaña, un `paused` y un `resumedplaying`. Una integración debe tolerar los inicios repetidos. El ensayo permitió todas las categorías de YouTube y activó el reconocimiento forzado. Dos páginas controladas con el mismo artista y título enviaron identificadores distintos de pestaña y vídeo. La primera ejecución en modo headless no reprodujo la página pública de YouTube Music. Las pruebas posteriores con interfaz se describen abajo.
-
-**WebNowPlaying 3.1.0.** En una conexión local con el protocolo v3, la extensión transmitió el nombre YouTube, el título y el autor de un vídeo público de Google for Developers, y actualizó la posición de reproducción. Identificó dos pestañas de YouTube por separado. Su identificador numérico designaba al reproductor. El ID del vídeo aparecía en la URL de la portada en un caso, sin un campo dedicado que permita usarlo de forma general. Una de las pestañas llegó a informar una duración de pista diferente de la duración de su elemento de vídeo. No se determinó el motivo de esa diferencia. SoundCloud cargó la página de «Flickermood» de Forss, pero al pulsar reproducir no se observó audio activo ni un mensaje del servicio. El receptor utilizado en esta prueba implementaba el protocolo v3 y no era el CLI oficial.
-
-**Windows.** Mientras se realizaban las pruebas, la sesión multimedia cuyo título coincidía con el vídeo de Google for Developers publicó `chrome.exe` y el estado `OPENED`. Es una observación puntual. Esta primera lectura sirvió de referencia para los ensayos simultáneos que siguen.
-
-Una extensión Manifest V3 con acceso limitado a dos orígenes locales consultó `chrome.tabs.query({audible: true})` en Chromium 153. Dos páginas con el mismo título generaban audio y una tercera estaba en primer plano. La extensión detectó una pestaña al iniciar el primer audio y dos al iniciar el segundo, con identificadores y direcciones distintos. Al suspender el primero quedó solo el segundo, y al cerrar esa pestaña la lista quedó vacía. El navegador se ejecutó sin la opción de silenciamiento global que Playwright activa por defecto en modo headless. El ensayo cubre la detección en Chrome. Asociar una de esas pestañas con la sesión concreta de Windows requiere evidencia adicional.
-
-
-## Comprobaciones con el lector de Lyrica y reproducción simultánea
-
-**Método.** Se ejecutó el lector de Windows de la rama, junto con Web Scrobbler 3.24.0 y un receptor HTTP local de prueba. Se observaron los relojes del reproductor en dos instantes, los cambios de estado, los eventos por pestaña y la sesión de Windows. El cruce de datos se hizo en el ensayo. La aplicación distribuida todavía no incorpora ese receptor.
-
-| Caso | Observación | Consecuencia para la integración |
-| --- | --- | --- |
-| YouTube Music público, sin cuenta | Chrome for Testing 158.0.8127.88 con interfaz reprodujo «Dirty Disco» de Zomboy. El reloj avanzó de 2,416 a 4,916 s. La extensión entregó YouTube Music, el ID de vídeo `Ap1fDjCXQrU`, la pestaña y los eventos de reproducción, pausa y reanudación. Windows informó artista `TheSilentDubstep` y título `Zomboy - Dirty Disco`. | Las parejas crudas difieren. Al aplicar las lecturas de artista y título del repositorio a las dos muestras apareció la pareja común «Zomboy / Dirty Disco». |
-| YouTube y YouTube Music reales en una ventana | La extensión distinguió las dos pestañas y sus ID de vídeo. Durante la misma ventana de observación el reloj de Music avanzó 6,333 → 9,143 s y el de YouTube 2,566 → 5,375 s. En ausencia de otras sesiones, Windows expuso únicamente la de Rick Astley y el lector de Lyrica seleccionó esa canción. | La elección de una pestaña por Lyrica puede ser inequívoca cuando coinciden reproducción, pista y duración. La enumeración de sesiones por sí sola es incompleta en este escenario. |
-| Pausar solo YouTube | El reloj de Rick Astley se detuvo. La única sesión expuesta por Windows y el lector de Lyrica siguieron en Rick Astley, en pausa. El reloj de YouTube Music avanzó de 14,578 a 16,693 s. | Etiquetar la sesión elegida y seguir la pestaña que aún suena son dos comportamientos distintos. El segundo necesita una política de selección de pestañas y una fuente de posición para la nueva pista. |
-| Dos pistas controladas con idénticos artista, título y duración | Ambas reprodujeron audio y enviaron dos ID de vídeo y pestaña diferentes. Al cruzar la sesión activa del lector con los eventos aparecieron dos coincidencias. Una vez pausada B, Windows publicó B en pausa mientras A seguía tocando. Al exigir también coincidencia de estado, la lectura pausada correspondió a B. | Con dos coincidencias, conservar «Chrome» o permitir selección manual. Descartar simplemente todos los eventos de pausa puede atribuir el vídeo de A a la sesión pausada de B. |
-| Cambio de pista y pérdida del receptor, en páginas controladas | La misma pestaña cambió de B a C con el mismo documento; entregó el nuevo vídeo y el lector mostró C. Al detener el receptor y cambiar C a D, Windows mostró D, llegaron cero eventos nuevos y el cruce por metadatos encontró cero coincidencias. | Descartar la asociación anterior con el cambio de pista. Reutilizar el último vídeo conocido daría los cortes de C a la pista D. |
-
-En una prueba con anuncio, el reproductor de YouTube tenía un vídeo de publicidad de 125,7 s como contenido activo y su título publicado en Windows difería de la canción solicitada. Una URL de la página puede seguir apuntando a la canción durante ese intervalo. Para sincronizar letras hay que corroborar que ya empezó el contenido musical.
-
-
-### Cambio de canción en YouTube sin recargar
-
-Al pulsar un enlace de la mezcla de YouTube, la reproducción pasó de «Never Gonna Give You Up» de Rick Astley (`dQw4w9WgXcQ`) a «Self Control» de Laura Branigan (`RP0_8J7uxhs`). Chrome conservó el identificador de pestaña y el valor de `performance.timeOrigin` del documento. El segundo vídeo avanzó de 2,02 a 3,83 s sin anuncio. El receptor obtuvo cuatro eventos de inicio, en este orden.
-
-| Evento | Metadatos de la canción | ID de vídeo recibido |
+| Event | Credit | Reported ID |
 | --- | --- | --- |
 | 1 | Rick Astley | `dQw4w9WgXcQ` |
 | 2 | Rick Astley | `dQw4w9WgXcQ` |
 | 3 | Laura Branigan | `dQw4w9WgXcQ` |
 | 4 | Laura Branigan | `RP0_8J7uxhs` |
 
-El tercer evento incluía también la URL anterior. Deduplicar por pestaña o aceptar el primer evento con el título nuevo puede aplicar los cortes de Rick Astley a Laura Branigan. Para el piloto, al cambiar la pista invalidaría los cortes anteriores de inmediato. Si los nuevos metadatos llegan todavía con el ID anterior, dejaría el ajuste en espera hasta que haya evidencia coherente. Esta secuencia es una observación de una transición real, sin garantía de que siempre llegue un cuarto evento.
+The third event retained the old URL. Deduplicating solely by tab or accepting the first new credit could apply the wrong timing.
 
-### Pestaña de fondo y widget de SoundCloud
+### Background tabs and embedded players
 
-Con una pestaña vacía en primer plano y YouTube Music en la misma ventana, Chrome informó `active=false` para la pestaña de música. El reloj de «Dirty Disco» avanzó de 2,99 a 24,12 s sin anuncio. El evento de Web Scrobbler identificó el vídeo y la pestaña correctos.
+With another tab active, *Dirty Disco* advanced from 2.99 to 24.12 seconds. Web Scrobbler identified the background video and tab. In the official SoundCloud widget, *Flickermood* by Forss advanced from 1.62 to 11.66 seconds. Windows reported the correct credit and Web Scrobbler emitted no events. A separate frame reader limited to `w.soundcloud.com` recovered the tab, link, `/tracks/293`, and credit. The widget API measured 1.87 to 11.91 seconds. The production companion observes the main document.
 
-En el widget oficial de SoundCloud, la pista pública «Flickermood» (Forss, ID 293) avanzó de 1,62 a 11,66 s y Windows informó `chrome.exe / Flickermood / Forss`. El receptor de Web Scrobbler registró cero eventos durante ese ensayo. En una segunda ejecución, una extensión de prueba con acceso limitado a `https://w.soundcloud.com/*` leyó el sitio del marco incrustado, la pestaña, la ruta de pista `/tracks/293`, el enlace de «Flickermood» y los mismos título y artista que Windows. La API del propio widget confirmó un avance de 1,87 a 11,91 s. La medida del reloj provino de la página de ensayo, no del script de la extensión.
+Anonymous Spotify Web and SoundCloud sessions encountered sign-in prompts. A 29.7-second Spotify preview advanced in Windows without a measurable media element in the companion. The source remained Chrome.
 
-En soundcloud.com, con perfiles anónimos, el botón de reproducción abrió la autenticación en las páginas de «Flickermood» de Forss, «Flight» de Tristam & Braken y «Capturing Artemis Return» de NASA. El control quedó deshabilitado y el reloj no avanzó. El conector de Web Scrobbler cargó en la página de «Flickermood», pero no hubo una reproducción que permitiera comprobar el evento. El resultado del widget es independiente de esta limitación. La reproducción desde la página principal con una cuenta iniciada queda sin comprobar.
+## Instagram and attribution limits
 
-## Instagram con la extensión de Lyrica
+Two public NASA reels exposed the document title Instagram without musical credits. Windows initially returned zero duration and a 1601 timestamp. Later readings supplied usable clocks. For the second reel, the page reported 1.70 seconds and Windows 1.78 seconds with matching durations of 79.479 seconds. Background detection also succeeded.
 
-En un perfil temporal de Chrome for Testing 158 se reprodujeron dos reels públicos de NASA. Los dos mostraron «Instagram» como título del documento, sin artista ni título musical en Media Session. En una lectura inicial, Windows comunicó duración cero y una marca de tiempo de 1601. En lecturas posteriores sí expuso tiempos utilizables. [Primer reel](https://www.instagram.com/reel/Dd1gQBsCWE8/) · [Segundo reel](https://www.instagram.com/reel/C4JFJPMpt85/)
+A competing unknown audible tab suspended attribution. A switch to a 38.605-second reel with the same title required new clock agreement. Pausing cleared the attribution. A YouTube control produced 3.16 seconds in the page and 3.21 seconds in Windows. Generated audio at 1.5× invalidated attribution until playback resumed and advanced at 1×. A muted tab still marked audible remained uncertain.
 
-Con la extensión de esta rama, el receptor local y el lector real de Windows, la etiqueta del segundo reel se resolvió a Instagram. El elemento de vídeo marcaba 1,70 s y Windows 1,78 s, con duración 79,479 s en ambos. También se identificó cuando la pestaña estaba en segundo plano. Al sonar otra pestaña de un sitio desconocido, el receptor retiró la atribución y la recuperó cuando cesó el otro audio. Al pasar a un reel de 38,605 s con el mismo título, el receptor esperó a que los relojes concordaran de nuevo. La pausa también retiró la atribución.
+The historical overlay test showed Chrome with Instagram and YouTube Music labels while artwork and lyric lookups were isolated. The website alone identifies neither the song nor its position in a reel. A bare Instagram title without artist or album is excluded from catalog queries. A credited song named Instagram remains eligible.
 
-La misma integración atribuyó a YouTube un vídeo público de Rick Astley con posiciones de 3,16 s en la página y 3,21 s en Windows. El protocolo comunica lecturas de reproducción para mostrar el sitio. En estas pruebas la etiqueta «Instagram» no identificó la canción del reel ni la posición de su fragmento en la grabación original.
+## References
 
-En la tarjeta de la aplicación, un reel público mostró **Chrome · Instagram** y «Dirty Disco» mostró **Chrome · YouTube Music**. En el ensayo visual se aislaron las consultas externas de portada y letras. La integración descarta como consulta de catálogo o letra el título desnudo «Instagram» que publica Chrome cuando faltan artista y álbum. Una canción llamada «Instagram» con artista identificado conserva su consulta normal.
-
-En las páginas principales de Spotify Web y SoundCloud, los controles condujeron al inicio de sesión en los perfiles de prueba anónimos. En la vista previa pública de Spotify, Windows sí indicó que el audio avanzaba durante una pista de 29,7 s. La página no expuso al complemento un elemento multimedia medible y la fuente quedó en Chrome. El lector de marcos de SoundCloud descrito en la prueba anterior era un prototipo independiente. La extensión de esta rama observa el documento principal de los sitios admitidos.
-
-En un perfil temporal de Chromium, con audio generado, cambiar a 1,5× retiró la atribución. Al volver a 1×, la extensión esperó a observar avance antes de confirmar el sitio. También mantuvo la lectura como incierta mientras la única pestaña silenciada del perfil seguía figurando como audible en Chrome.
+- [Web Scrobbler webhook](https://github.com/web-scrobbler/web-scrobbler/wiki/Webhook-API)
+- [Chrome tabs API](https://developer.chrome.com/docs/extensions/reference/api/tabs)
+- [Windows media properties](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmediaproperties)
+- [Webhook implementation](https://github.com/web-scrobbler/web-scrobbler/blob/master/src/core/scrobbler/webhook-scrobbler.ts)
+- [WebNowPlaying supported websites](https://wnp.keifufu.dev/supported-sites)
+- [WebNowPlaying CLI](https://wnp.keifufu.dev/cli/getting-started)
+- [Player definition](https://github.com/keifufu/WebNowPlaying-Library/blob/main/include/wnp.h)
+- [activeTab permission](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab)
+- [Chrome native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
+- [Content scripts](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts)
+- [Media Session](https://www.w3.org/TR/mediasession/)
+- [Audible tab indicator](https://developer.chrome.com/docs/extensions/reference/api/tabs#property-Tab-audible)
+- [Frame scripts](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#frames)
+- [YouTube connector](https://github.com/web-scrobbler/web-scrobbler/blob/master/src/connectors/youtube.ts)
+- [YouTube Music connector](https://github.com/web-scrobbler/web-scrobbler/blob/master/src/connectors/youtube-music.ts)
+- [Chrome diagnostic profiles](https://developer.chrome.com/blog/remote-debugging-port)
+- [First NASA reel](https://www.instagram.com/reel/Dd1gQBsCWE8/)
+- [Second NASA reel](https://www.instagram.com/reel/C4JFJPMpt85/)

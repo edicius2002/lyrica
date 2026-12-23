@@ -17,25 +17,25 @@ def set_title(title: str) -> str:
 
 def badge(slot):
     if not slot.song.title:
-        return slot.status or "Sin identificar", "#f0c990"
+        return slot.status or "Unidentified", "#f0c990"
     if slot.confirmed:
-        return slot.status or "✓  Confirmada por audio", "#94e9bf"
-    return slot.status or "Según la lista", "#f0c990"
+        return slot.status or "✓  Audio confirmed", "#94e9bf"
+    return slot.status or "From tracklist", "#f0c990"
 
 
 def lyric_label(slot):
     if not slot.song.title:
         return ""
     if not slot.ready:
-        return "Buscando letra..."
+        return "Finding lyrics..."
     lyrics = slot.lyrics
     if lyrics and lyrics.instrumental and lyrics.exact:
         return "Instrumental"
     if lyrics and lyrics.synced and lyrics.lines:
         return ""
     if lyrics and lyrics.plain:
-        return "Letra sin tiempos"
-    return "Letra no encontrada"
+        return "Untimed lyrics"
+    return "Lyrics unavailable"
 
 
 class Header:

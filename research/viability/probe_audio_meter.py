@@ -104,8 +104,8 @@ def peak(meter) -> float:
 
 def main() -> int:
     meter = open_meter()
-    print("leyendo el medidor 8 s — pon musica\n")
-    print(f"{'t':>5s}  {'pico':>6s}  nivel")
+    print("Reading the meter for eight seconds. Start playback.\n")
+    print(f"{'t':>5s}  {'peak':>6s}  level")
 
     samples, costs = [], []
     start = time.time()
@@ -121,14 +121,14 @@ def main() -> int:
 
     _release(meter)
     moving = max(samples) - min(samples)
-    print(f"\nlecturas          {len(samples)}")
-    print(f"coste por lectura median {statistics.median(costs):.4f} ms, "
-          f"peor {max(costs):.3f} ms")
-    print(f"rango observado   {min(samples):.3f} a {max(samples):.3f} "
-          f"(amplitud {moving:.3f})")
-    print(f"no nulas          {sum(1 for s in samples if s > 0.001)}/{len(samples)}")
-    print("\n-> util" if moving > 0.05 else
-          "\n-> plano: nada sonando, o el medidor no sigue esta salida")
+    print(f"\nreadings          {len(samples)}")
+    print(f"median read time {statistics.median(costs):.4f} ms, "
+          f"worst {max(costs):.3f} ms")
+    print(f"observed range   {min(samples):.3f} to {max(samples):.3f} "
+          f"(amplitude {moving:.3f})")
+    print(f"nonzero          {sum(1 for s in samples if s > 0.001)}/{len(samples)}")
+    print("\n-> usable" if moving > 0.05 else
+          "\n-> flat signal, check playback and output device")
     return 0
 
 

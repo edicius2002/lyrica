@@ -1,9 +1,4 @@
-"""Viabilidad SMTC (Windows Global System Media Transport Controls).
-
-Lista todas las sesiones de medios activas (Spotify app, Chrome, etc.),
-muestra metadata y monitorea la posición durante unos segundos para medir
-la precisión de actualización por fuente.
-"""
+"""List Windows media sessions and measure position updates by playback source."""
 import asyncio
 import sys
 import time
@@ -19,14 +14,14 @@ async def dump_sessions(seconds: float = 12.0, interval: float = 1.0):
     mgr = await SessionManager.request_async()
     sessions = mgr.get_sessions()
     if not sessions:
-        print("No hay sesiones de medios activas. Abre Spotify/Chrome y reproduce algo.")
+        print("No active media sessions. Start playback in Spotify or Chrome.")
         return
 
-    print(f"Sesiones activas: {len(sessions)}")
+    print(f"Active sessions: {len(sessions)}")
     for s in sessions:
         print(f"  - app: {s.source_app_user_model_id}")
 
-    print(f"\nMonitoreando {seconds:.0f}s (intervalo {interval}s)...\n")
+    print(f"\nMonitoring for {seconds:.0f}s (interval {interval}s)...\n")
     t_end = time.time() + seconds
     prev_pos = {}
     while time.time() < t_end:

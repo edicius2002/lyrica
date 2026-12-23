@@ -1,4 +1,4 @@
-# Repos externos de referencia (clones de terceros, no son parte del proyecto)
+# Third-party reference repositories
 repos/
 
 # Python
@@ -10,7 +10,7 @@ venv/
 dist/
 build/
 
-# Runtime / datos locales
+# Local runtime data
 mvp/cache/
 *.log
 
@@ -19,7 +19,7 @@ mvp/cache/
 .env.*
 !.env.example
 
-# Editor / SO
+# Editors and operating systems
 .vscode/
 .idea/
 Thumbs.db
@@ -28,14 +28,10 @@ desktop.ini
 # Agent worktrees: copies of the repository, not source.
 .claude/
 
-# Photographs taken while measuring. They are evidence for a report and for the
-# eye, not source, and they are re-takeable by running the probe beside them —
-# which is the half that is versioned (decision 5.3).
+# Local measurement captures
 research/shots/
 
-# Pages fetched by hand while working on a provider. Two of them reached a
-# commit and sat in the repository root for eleven days, one of which was a
-# Cloudflare interstitial and the other 1.7 MB of scraped HTML.
+# Local HTML captures
 *.html
 !docs/**/*.html
 !browser/chrome/listen.html

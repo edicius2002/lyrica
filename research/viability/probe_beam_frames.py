@@ -38,8 +38,8 @@ def main() -> int:
         chrome, SongColour(38, 0.8, 0.45, 38, False, (0, 0, 0)), (29, 24, 14))
     meter = create_meter()
 
-    print(f"{'panel':10s} {'estilo':>7s} {'segmentos':>10s} {'advance()':>22s} "
-          f"{'repintes':>9s}")
+    print(f"{'panel':10s} {'style':>7s} {'segments':>10s} {'advance()':>22s} "
+          f"{'repaints':>9s}")
     for label, width, height in SIZES:
         canvas = tk.Canvas(root, width=width, height=height)
         canvas.pack()
@@ -71,7 +71,7 @@ def main() -> int:
         canvas.destroy()
 
     # --- how evenly the loop actually ticks -------------------------------
-    print("\nintervalos reales del bucle, pidiendo 33 ms (30 Hz)")
+    print("\nObserved loop intervals, requested 33 ms (30 Hz)")
     canvas = tk.Canvas(root, width=1125, height=375)
     canvas.pack()
     beam = Beam(canvas, 1125, 375, 18, 1.25)
@@ -90,11 +90,11 @@ def main() -> int:
 
     gaps = [(b - a) * 1000 for a, b in itertools.pairwise(stamps)]
     gaps.sort()
-    print(f"  mediana {statistics.median(gaps):6.2f} ms   "
+    print(f"  median {statistics.median(gaps):6.2f} ms   "
           f"p95 {gaps[int(len(gaps) * .95)]:6.2f} ms   "
-          f"peor {gaps[-1]:6.2f} ms")
-    print(f"  desviacion {statistics.pstdev(gaps):5.2f} ms  "
-          f"-> {'estable' if statistics.pstdev(gaps) < 4 else 'IRREGULAR'}")
+          f"worst {gaps[-1]:6.2f} ms")
+    print(f"  deviation {statistics.pstdev(gaps):5.2f} ms  "
+          f"-> {'stable' if statistics.pstdev(gaps) < 4 else 'IRREGULAR'}")
 
     meter.close()
     root.destroy()
@@ -135,10 +135,10 @@ def measure_live() -> int:
     overlay.hotkeys.stop()
 
     gaps = sorted((b - a) * 1000 for a, b in it.pairwise(stamps))
-    print(f"\noverlay real, {len(stamps)} ticks en 8 s")
-    print(f"  mediana {statistics.median(gaps):6.2f} ms "
+    print(f"\nrunning overlay, {len(stamps)} ticks in 8 s")
+    print(f"  median {statistics.median(gaps):6.2f} ms "
           f"({1000 / statistics.median(gaps):5.1f} Hz)  "
-          f"desviacion {statistics.pstdev(gaps):5.2f} ms")
+          f"deviation {statistics.pstdev(gaps):5.2f} ms")
     return 0
 
 

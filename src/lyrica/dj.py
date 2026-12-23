@@ -573,7 +573,7 @@ class Player:
             self.replay.song = song
         else:
             self.replay = Slot(remembered_key(self.video_id, song), song,
-                               status="Audio guardado", confirmed=True)
+                               status="Saved match", confirmed=True)
             self._lookup(self.replay, "replay")
         return self.replay
 
@@ -597,9 +597,9 @@ class Player:
             # A guess can warm the caches but never replace a listed song.
             result = "listening"
         if not isinstance(result, Recognition):
-            status = {"listening": "Verificando..." if self.candidate else "Identificando...",
-                      "error": "Shazam no disponible",
-                      "miss": "Sin coincidencia"}.get(result)
+            status = {"listening": "Verifying..." if self.candidate else "Identifying...",
+                      "error": "Shazam unavailable",
+                      "miss": "No match"}.get(result)
             self.live = (Slot(f"dj/{self.video_id}/{result}", Segment(0, duration, "", ""),
                               ready=True, status=status) if status else None)
             return self.live
@@ -638,7 +638,7 @@ class Player:
                     self.pasted = None
                     if likely_set(title, duration):
                         self.searching = Slot(f"dj/{video_id}/search", Segment(0, duration, "", ""),
-                                              ready=True, status="Buscando canción...")
+                                              ready=True, status="Finding track...")
                     self.workers.submit("set", lambda _: WorkerResult(
                         0, "set", load(video_id, title, duration, chapters)))
         if not self.video_id:
@@ -654,7 +654,7 @@ class Player:
             elif result.kind == "set":
                 if self.searching and not result.value and duration >= 1200:
                     self.unlisted = Slot(f"dj/{video_id}/unlisted", self.searching.song,
-                                         ready=True, status="Set DJ · Sin lista")
+                                         ready=True, status="DJ set · No tracklist")
                 self.searching = None
                 self.slots = [Slot(s.key(video_id), s, ready=not s.title)
                               for s in result.value]
@@ -687,7 +687,7 @@ class Player:
             return live or listed
         listed.status = ""
         if live:
-            hint = {"error": "Error de audio", "miss": "Sin coincidencia"}
-            state = "Verificando" if self.candidate else hint.get(self.reading, "Escuchando")
-            listed.status = "Lista · " + state
+            hint = {"error": "Audio error", "miss": "No match"}
+            state = "Verifying" if self.candidate else hint.get(self.reading, "Listening")
+            listed.status = "Tracklist · " + state
         return self._review(listed)

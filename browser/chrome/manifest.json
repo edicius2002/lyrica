@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Lyrica",
-  "description": "Identifica el sitio que reproduce la pista de Chrome en Lyrica para Windows.",
+  "description": "Connect Chrome to Lyrica for Windows to display playback sources and identify tracks in YouTube DJ sets.",
   "version": "1.5.0",
   "minimum_chrome_version": "116",
-  "action": { "default_title": "Identificar canciones de este video con Shazam" },
+  "action": { "default_title": "Identify tracks in this video with Shazam" },
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   },

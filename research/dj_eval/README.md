@@ -1,48 +1,48 @@
-# Pruebas de sincronización de Lyrica para sets de DJ
+# DJ synchronization evaluation
 
-Ver también los [ensayos con videos y listas reales](REAL.md).
+This evaluation measures track selection and lyric timing separately. A continuous video represents one playback session. Each appearance of a track has its own position and correction. A tracklist can support advance retrieval, while audio evidence relates the set timeline to the underlying recording.
 
-La propuesta es conservar el video como sesión y guardar por separado cada aparición de una canción. Una lista de temas permite preparar las letras. La coincidencia acústica permite situar cada tema en su grabación original. La calibración debe actualizarse mientras avanza la mezcla. Si hay evidencia contradictoria, se puede ocultar temporalmente la letra.
+See also the [recorded-video evaluation](REAL.md) and [current DJ controls](../../docs/dj-sets.md).
 
-## Comparación sobre la misma mezcla
+## Controlled comparison
 
-La prueba de [comparación conjunta](combined.py) genera 54 segundos de audio sintético A/B/A con dos transiciones de cuatro segundos, entradas a mitad de cada grabación y velocidades de 1,04×, 0,96× y 1×. La melodía más fuerte define la referencia y el instante del empate se asigna a la entrante. Usa el cursor real de Lyrica con líneas ficticias cada 2,7 segundos. Se evalúa una vez por segundo. El reconocimiento usa los ocho segundos anteriores y proyecta la posición a velocidad normal. Este ensayo separa el efecto de elegir canción del ajuste dinámico que se prueba más abajo.
+The [combined test](combined.py) synthesizes a 54-second A/B/A mix with two four-second transitions, mid-recording starts, and playback speeds of 1.04×, 0.96×, and 1×. The louder melody determines the reference track. Ties favor the incoming track. Lyrica's lyric cursor evaluates fictional lines spaced 2.7 seconds apart once per second. Recognition uses the previous eight seconds and projects position at normal speed.
 
-Se repite el mismo audio con marcas de cambio en los segundos (16, 39), (18, 36) y (21, 34). Los cambios reales ocurren en 18 y 36. Los resultados suman 162 observaciones del mismo audio, no tres sets independientes. Cada fila distingue cuatro resultados mutuamente excluyentes.
+The test repeats the same audio with transition marks at (16, 39), (18, 36), and (21, 34) seconds. The actual transitions occur at 18 and 36 seconds. Each row covers 162 observations of one recording.
 
-| Método | Línea correcta | Mismo tema, otra línea | Tema equivocado | Sin letra |
-|---|---:|---:|---:|---:|
-| Solo lista | 24 | 128 | 10 | 0 |
-| Solo audio | 99 | 6 | 27 | 30 |
-| Coincidencia de lista y audio | 96 | 5 | 6 | 55 |
-| Coincidencia y ocultar ±4 s en cambios | 78 | 2 | 0 | 82 |
+| Method | Correct line | Correct track, incorrect line | Incorrect track | No lyrics |
+| --- | ---: | ---: | ---: | ---: |
+| Tracklist | 24 | 128 | 10 | 0 |
+| Audio | 99 | 6 | 27 | 30 |
+| Agreement between tracklist and audio | 96 | 5 | 6 | 55 |
+| Agreement with lyrics hidden within four seconds of transitions | 78 | 2 | 0 | 82 |
 
-Para este uso elegiría la coincidencia de lista y audio. Frente al audio solo se pierden tres observaciones de línea correcta y se evitan 21 de tema equivocado. El silencio fijo sale caro en esta mezcla corta. Si falta la lista, evaluaría exigir dos reconocimientos acústicos consecutivos compatibles. Esta última variante sigue pendiente de medición.
+Requiring agreement reduced incorrect-track observations by 21 at the cost of three correct lines relative to audio alone. Suppressing lyrics around every transition reduced coverage substantially. This comparison did not measure the separate two-window confirmation rule used for unlisted tracks.
 
-## Qué aporta cada componente
+## Component measurements
 
-- [Marcas de tiempo](tracklists/probe.py). Un CUE de un archivo obtuvo 3/3 temas, una lista pegada 4/6 y una descripción 4/4 con un falso positivo. Los capítulos ajenos a la música dieron dos falsos positivos más. En otra mezcla de seis minutos, con canciones desde el inicio, las marcas desplazadas −8 y +5 s acertaron el tema 347/360 s y la línea 112/360 s. Pasaron los ocho saltos. El identificador actual de YouTube produce una única clave para A/B/A. Incluir el inicio distingue las tres apariciones.
-- [Reconocimiento local](fingerprints/evaluate.py). El comparador de notas dominantes acertó 70/70 ventanas con melodía predominante y rechazó 10/10 desconocidas. En 10 mezclas a igual volumen eligió una canción cuatro veces. Usa diez melodías generadas y un catálogo pequeño. Este resultado no mide Panako ni música comercial. Requiere ocho segundos de señal y el cálculo tardó unos 217 ms de mediana en la máquina de prueba.
-- [Palabras](words/probe.py). Dos canciones inventadas, ventanas de 24 palabras y 30 semillas por caso. Con marcas simuladas de ±80 ms acertó tema y posición dentro de 250 ms en 238/240 casos resolubles. A ±400 ms bajó a 80/240. Rechazó los 120 casos ambiguos o desconocidos en ambas condiciones. Falta probar transcripción de canto real. Usaría esta señal para confirmar candidatos.
-- **Servicios externos**. La prueba en vivo del [ejemplo público de AudD](https://docs.audd.io/) devolvió Tears For Fears, *Everybody Wants To Rule The World*, posición 00:57, en 0,528 s en una única petición. El ejemplo de [AudD Enterprise](https://docs.audd.io/enterprise/) tiene tres coincidencias empatadas en el primer fragmento. El siguiente permite conservar una candidata por continuidad. [ACRCloud](https://docs.acrcloud.com/reference/identification-api/metadata/music) muestra intervalos en la muestra y en la grabación. Solo se probaron los tiempos de los ejemplos publicados de estos dos últimos servicios. No se midió su precisión en sets ni se enviaron archivos del usuario.
+- **[Timestamp parsing](tracklists/probe.py).** A single-file CUE yielded 3/3 tracks, pasted text 4/6, and a description 4/4 with one false positive. Unrelated chapters produced two additional false positives. In a separate six-minute mix, shifts of −8 and +5 seconds yielded the correct track for 347/360 seconds and the correct line for 112/360 seconds. All eight seeks passed. Including the start position distinguishes each A/B/A occurrence.
+- **[Local recognition](fingerprints/evaluate.py).** A dominant-note matcher identified 70/70 windows with one dominant melody and rejected 10/10 unknown windows. It selected a track in four of ten equal-volume mixtures. The experiment used ten generated melodies and a small catalog. Median computation time was approximately 217 ms per eight-second sample. Commercial recognition accuracy and Panako were outside the experiment.
+- **[Word alignment](words/probe.py).** Two fictional songs, 24-word windows, and 30 seeds per case yielded 238/240 resolvable matches within 250 ms at ±80 ms of timestamp noise. At ±400 ms the result fell to 80/240. Both settings rejected all 120 ambiguous or unknown cases. Real vocal transcription requires independent validation.
+- **External services.** A single [AudD public example](https://docs.audd.io/) request returned *Everybody Wants To Rule The World* by Tears For Fears at 00:57 in 0.528 seconds. The [AudD Enterprise example](https://docs.audd.io/enterprise/) showed three initial ties and one continuous candidate in the next interval. [ACRCloud metadata](https://docs.acrcloud.com/reference/identification-api/metadata/music) provides sample and recording intervals. These last two comparisons used published examples only. No user audio was submitted.
 
-## Reloj y saltos
+## Timing and discontinuities
 
-[Ensayo de tiempos](timing.py) con 30 semillas, tres minutos por escenario y 10 consultas por segundo. Supone que la pista ya está identificada. Desde el primer instante recibe posiciones correctas con ruido uniforme de ±80 ms cada 20 segundos, sin latencia de red ni de captura. Cada porcentaje mide coincidencia de la línea activa.
+The [timing simulation](timing.py) uses 30 seeds, three minutes per scenario, and ten evaluations per second. It assumes a known track and accurate position observations every 20 seconds from the initial instant, with uniform ±80 ms noise and no network or capture latency. Values indicate the percentage of observations with the correct active line.
 
-| Escenario | Ajuste fijo | Dos puntos iniciales | Últimos tres puntos | Últimos tres y reinicio |
-|---|---:|---:|---:|---:|
-| Normal | 98,62 % | 92,77 % | 98,37 % | 98,37 % |
-| +4 % | 21,50 % | 91,49 % | 96,96 % | 96,96 % |
-| −4 % | 21,79 % | 91,62 % | 97,17 % | 97,17 % |
-| Variación gradual de −4 % a +4 % | 60,29 % | 48,67 % | 94,94 % | 94,94 % |
-| Retroceso de 16 s | 50,94 % | 49,79 % | 77,07 % | 94,52 % |
+| Scenario | Fixed offset | First two points | Last three points | Last three with reset |
+| --- | ---: | ---: | ---: | ---: |
+| Normal speed | 98.62% | 92.77% | 98.37% | 98.37% |
+| +4% | 21.50% | 91.49% | 96.96% | 96.96% |
+| −4% | 21.79% | 91.62% | 97.17% | 97.17% |
+| Gradual change from −4% to +4% | 60.29% | 48.67% | 94.94% | 94.94% |
+| 16-second backward seek | 50.94% | 49.79% | 77.07% | 94.52% |
 
-El ensayo reinicia cuando el avance observado difiere más de 2,4 s de los 20 s esperados. En producción habría que verificar que el salto es real. Una observación falsa también puede disparar el reinicio. El reloj que hoy alinea letras de dos proveedores rechaza un 4 % de variación deliberadamente. Conviene mantener ese control y usar un reloj independiente para mezclas.
+The simulation resets when observed progress differs from 20 seconds by more than 2.4 seconds. A false observation can trigger the same reset as a seek. DJ alignment requires a separate clock because cross-provider lyric alignment deliberately rejects a 4% variation.
 
-## Cómo repetirlo
+## Reproduction
 
-Desde la raíz del repositorio, con Python 3.11 o superior, las dependencias del proyecto y NumPy, ejecutar en PowerShell estos ensayos sin red.
+Use Python 3.11 or later with the project dependencies, NumPy, and Node.js. Run the following offline checks from the repository root.
 
 ```powershell
 $env:PYTHONPATH = "src"
@@ -55,4 +55,4 @@ python -B research/dj_eval/combined.py
 node --test browser/chrome/tests/companion.test.mjs
 ```
 
-Antes de integrar el reconocimiento, repetir sobre mezclas autorizadas y anotadas a mano con temas fuera del catálogo, transiciones largas, voces aisladas y bases de otra canción. Medir por separado segundos de letra correcta, de canción equivocada, de línea fuera de tiempo y sin letra, además de latencia y coste por hora. Conservar la selección manual del tema cuando falte evidencia.
+Further evaluation should use authorized, manually annotated mixes with unknown tracks, long transitions, isolated vocals, and unrelated backing tracks. Report correct, mistimed, incorrect-track, and absent lyrics separately, along with latency and cost per hour.

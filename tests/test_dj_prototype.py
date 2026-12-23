@@ -69,13 +69,13 @@ def test_demo_expands_for_words_then_returns_to_player(overlay, monkeypatch):
     step(3.3)
     step(7)
     assert o._card_text == ("Reparations", "Yak")
-    assert o.canvas.itemcget(o._dj_header.status, "text") == "Según la lista"
+    assert o.canvas.itemcget(o._dj_header.status, "text") == "From tracklist"
     assert "1:04:24" in o.canvas.itemcget(o._dj_header.context, "text")
     assert o.height == o._thumb_size + o._card_y * 2
     step(9.5)
     assert o._compact and not o.lyrics
-    assert o._card_text == ("Luz de madrugada", "Vera Sur")
-    assert "Confirmada" in o.canvas.itemcget(o._dj_header.status, "text")
+    assert o._card_text == ("First Light", "Vera Sur")
+    assert "Audio confirmed" in o.canvas.itemcget(o._dj_header.status, "text")
     step(11.1)
     step(12)
     step(13)
