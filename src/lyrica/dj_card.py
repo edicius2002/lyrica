@@ -68,17 +68,19 @@ class Header:
             self.canvas.itemconfigure("dj", state="normal")
             self.canvas.itemconfigure(self.status, text=label, font=self.font, fill=tint)
             self.canvas.itemconfigure(self.context, font=self.font)
-            self.canvas.itemconfigure(self.delay, font=self.font,
-                                      state="normal" if slot.song.title else "hidden")
+            self.canvas.itemconfigure(self.delay, font=self.font)
             for bar in self.bars:
                 self.canvas.itemconfigure(bar, width=panel.chrome.px(3), fill=tint)
             self.canvas.tag_raise("dj")
         second = int(snap.live_position())
-        key = (second, panel.width, panel.palette.artist, panel._compact, panel.offset)
+        show_delay = bool(slot.song.title and panel._shown.can_sync)
+        key = (second, panel.width, panel.palette.artist, panel._compact, panel.offset, show_delay)
         if key != self.last:
             self.last = key
             value = f"{panel.offset:+.2f} s" if panel.offset else "0.00 s"
-            self.canvas.itemconfigure(self.delay, text=value, fill=panel.palette.artist)
+            self.canvas.itemconfigure(self.delay, text=value if show_delay else "",
+                                      state="normal" if show_delay else "hidden",
+                                      fill=panel.palette.artist)
             demo = "Demo  ·  " if slot.key.startswith("demo/") else ""
             name = set_title(snap.title) if slot.song.title else snap.artist or "YouTube"
             suffix = "  ·  " + clock(second)
@@ -107,7 +109,7 @@ class Header:
         self.canvas.coords(panel._title_item, self.x, self.mid - px(19) + dy)
         self.canvas.coords(panel._artist_item, self.x, self.mid + px(4) + dy)
 
-    def reveal_cover(self, image, photo, now):
+    def reveal_cover(self, image, photo, now, *, ready=False):
         from PIL import Image, ImageDraw
 
         sleeve = image.convert("RGBA")
@@ -115,7 +117,11 @@ class Header:
         ImageDraw.Draw(mask).rounded_rectangle(
             (0, 0, image.width - 1, image.height - 1), radius=image.width // 7, fill=255)
         sleeve.putalpha(mask)
-        self.cover = sleeve, photo, now
+        if ready:
+            photo.paste(sleeve)
+            self.cover = None
+        else:
+            self.cover = sleeve, photo, now
 
     def advance(self, panel, now, playing):
         px = panel.chrome.px

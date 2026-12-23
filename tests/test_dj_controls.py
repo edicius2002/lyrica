@@ -6,6 +6,7 @@ import pytest
 
 from lyrica import artwork, config, dj, dj_catalog
 from lyrica.browser_source import Recognition
+from lyrica.lyrics import Lyrics
 from lyrica.sessions import Snapshot
 
 VIDEO = "abcdefghijk"
@@ -22,7 +23,8 @@ def test_adjust_and_reopen_local_set_with_repeated_credits(overlay, monkeypatch,
     monkeypatch.setattr(o, "_library_sample", None)
     monkeypatch.setattr(o, "_dj", dj.Player())
     monkeypatch.setattr(artwork, "available", lambda: False)
-    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
+    song = Lyrics(synced=True, lines=[(0, "verse"), (10, "chorus")])
+    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: song)
     snap = Snapshot(ok=True, playing=True, app="Chrome.UserData.Profile3",
                     title="Marlon Hoffstadt B2B Malugi | Boiler Room London: Club Heart Broken",
                     artist="Boiler Room", duration=5005.121, position=3864,
@@ -35,7 +37,7 @@ def test_adjust_and_reopen_local_set_with_repeated_credits(overlay, monkeypatch,
 
     def draw():
         nonlocal now
-        for _ in range(3):
+        for _ in range(6):
             o._tick()
             now += .5
             o.root.update()
@@ -129,3 +131,127 @@ def test_unseen_set_from_music_chapters_without_catalog(title, monkeypatch, tmp_
     for rejected in ["Mix tutorial", "DJ podcast", "B2B interview", "Gaming festival gameplay"]:
         assert not dj.load(VIDEO, rejected, 1200, text)
     assert not dj.load(VIDEO, "Holiday", 1200, "0:00 A - One\n0:01 B - Two\n0:05 C - Three")
+
+
+def test_set_art_preloads_while_first_cover_is_blocked_and_hides_unsynced_delay(
+        overlay, monkeypatch, tmp_path):
+    from threading import Event
+    from time import monotonic, sleep
+
+    from test_artwork import encoded
+
+    from lyrica.browser_source import BrowserIdentity
+
+    o = overlay
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(o.root, "after", lambda *_: None)
+    monkeypatch.setattr(o, "_library", SimpleNamespace(updates=lambda: ()))
+    monkeypatch.setattr(o, "_library_sample", None)
+    monkeypatch.setattr(o, "_browser_source", SimpleNamespace(
+        identity_for=lambda _: BrowserIdentity("youtube", VIDEO)))
+    monkeypatch.setattr(o, "_dj", dj.Player())
+    snap = Snapshot(ok=True, playing=True, app="chrome.exe", title="Club session",
+                    duration=1500, position=50, updated_at=datetime.now(UTC))
+    monkeypatch.setattr(o.reader, "snapshot", snap)
+    slow, release, upcoming = Event(), Event(), Event()
+    red, blue = encoded(96, 96), encoded(96, 96, (20, 40, 220))
+    calls = []
+
+    def cover(artist, title, *args, **kwargs):
+        calls.append(title)
+        if title == "First":
+            slow.set()
+            release.wait(5)
+            return red
+        if title == "Second":
+            upcoming.set()
+            return blue
+        return None
+
+    monkeypatch.setattr(artwork, "dj_cover", cover)
+    try:
+        assert o._dj.import_text(VIDEO, 1500, "0:00 A - First\n5:00 B - Second\n10:00 C - Third")
+        first, second, third = o._dj.slots
+        first.ready = second.ready = third.ready = True
+        second.lyrics = Lyrics(plain="words", synced=False)
+        third.lyrics = Lyrics(instrumental=True)
+        config.save_offset(1.5, first.key)
+        o._tick()
+        assert slow.wait(1)
+        o._nudge(.25)
+        assert config.saved_offset(first.key) == 1.5
+        assert o.canvas.itemcget(o._dj_header.delay, "state") == "hidden"
+        assert upcoming.wait(1)
+        deadline = monotonic() + 2
+        while monotonic() < deadline and not o._dj.cover_for(second):
+            o._tick()
+            sleep(.01)
+        o.reader.snapshot = replace(snap, position=301)
+        o._tick()
+        assert o._shown.cover == blue and o._thumb_photo is not None
+        assert o._dj_header.cover is None  # prepared art is already opaque
+        assert calls.count("Second") == 1
+        release.set()
+        o._nudge(-.25)
+        assert config.saved_offset(second.key) == 0
+        assert o.canvas.itemcget(o._dj_header.delay, "state") == "hidden"
+        for _ in range(4):
+            sleep(.01)
+            o._tick()
+        assert o._shown.cover == blue
+        o.reader.snapshot = replace(snap, position=651)
+        o._tick()
+        o._nudge(.25)
+        assert config.saved_offset(third.key) == 0
+        assert o._thumb_photo is None
+        assert o.canvas.itemcget(o._dj_header.delay, "state") == "hidden"
+        third.lyrics = Lyrics(synced=True, lines=[(0, "voice")])
+        o._tick()
+        assert o.canvas.itemcget(o._dj_header.delay, "state") == "normal"
+    finally:
+        release.set()
+        o._dj.close()
+
+
+def test_dj_cover_uses_local_fallback_before_network(monkeypatch, tmp_path):
+    from test_artwork import encoded
+
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    data = encoded(120, 120)
+    artwork._digest("dj-deezer", "guest", "track").write_bytes(data)
+    monkeypatch.setattr(artwork, "best_cover_for_candidates",
+                        lambda *_a, **_k: pytest.fail("network before cached sleeve"))
+    assert artwork.dj_cover("Guest", "Track", []) == data
+
+
+def test_remix_and_guest_sleeves_require_matching_credits(monkeypatch):
+    url = "https://cdn-images.dzcdn.net/images/cover/" + "b" * 32 + "/500x500-0.jpg"
+    remix = {"title": "North (DJ Guest Remix)", "artist": {"name": "Other"},
+             "album": {"title": "North", "cover_big": url}}
+    assert artwork._dj_album([remix], "DJ Guest", "North") == url
+    assert artwork._dj_album([remix], "Guest", "North") is None
+    track = {"id": 42, "title": "Song", "artist": {"name": "Artist"},
+             "album": {"title": "Song", "cover_big": url}}
+    detail = {"id": 42, "contributors": [{"name": "Artist"}, {"name": "Guest"}]}
+    reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: detail)
+    monkeypatch.setattr(artwork.requests, "get", lambda *args, **kwargs: reply)
+    assert artwork._featured_sleeve([track], "Artist feat. Guest", "Song") == url
+    assert artwork._featured_sleeve([track], "Artist feat. Stranger", "Song") is None
+    detail["id"] = 99
+    assert artwork._featured_sleeve([track], "Artist ft. Guest", "Song") is None
+
+
+def test_no_delay_for_ordinary_track_without_timed_lyrics(overlay, monkeypatch):
+    from lyrica import app
+
+    snap = Snapshot(ok=True, title="Track", artist="Artist", playing=True)
+    track = app.Track(snapshot=snap, offset=.75, lyrics_state=app.LYRICS_ABSENT)
+    monkeypatch.setattr(overlay, "_shown", track)
+    monkeypatch.setattr(overlay, "_loading", track)
+    monkeypatch.setattr(overlay, "_library", None)
+    monkeypatch.setattr(overlay.reader, "snapshot", snap)
+    monkeypatch.setattr(config, "save_offset", lambda *_: pytest.fail("unexpected write"))
+    overlay.offset = .75
+    overlay._nudge(.25)
+    assert overlay.offset == .75
+    assert "+0.75" not in overlay._card_for(snap)[0]

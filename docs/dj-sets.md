@@ -37,7 +37,11 @@ Pulsa otra vez para detener la escucha. También se detiene al cerrar o recargar
 
 ## Ajuste por canción y portadas
 
+En un set, el desfase solo aparece y se puede editar cuando la canción tiene letra sincronizada. Si la letra falta o sigue cargando, Lyrica conserva el ajuste anterior sin mostrarlo ni modificarlo.
+
 Con Lyrica enfocada, usa las teclas **+** y **−** para adelantar o retrasar la letra en pasos de 0,25 s. También funcionan las del teclado numérico. Con **Ctrl** y los signos del teclado principal ajustas un segundo. El desfase aparece en la parte inferior derecha de la tarjeta con dos decimales y se guarda en el equipo por video y aparición de la canción, con un límite de ±30 segundos. Volver a cero borra la corrección. Las pruebas con **Ctrl+D** solo afectan a la demo.
+
+Lyrica prepara la portada del tema actual y la del siguiente tema identificado en la lista. Al cambiar de canción, la tarjeta muestra la portada preparada junto al título. Si la descarga sigue en curso, la imagen aparece al terminar.
 
 La imagen se busca por el artista y la versión del tema. Si el catálogo habitual carece de una portada válida, Lyrica envía el artista y el título a Deezer y prefiere la edición del sencillo. Si no puede verificar la coincidencia muestra una nota musical.
 

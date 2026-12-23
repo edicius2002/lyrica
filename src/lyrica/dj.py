@@ -6,7 +6,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from lyrica import config, dj_catalog, youtube
+from lyrica import artwork, config, dj_catalog, youtube
 from lyrica.browser_source import Recognition
 from lyrica.dj_words import align
 from lyrica.lyrics import Lyrics
@@ -307,11 +307,20 @@ def _resolve(video_id, song):
     return song, lyrics
 
 
+@dataclass
+class _Cover:
+    lane: str
+    data: bytes | None = None
+    art: tuple | None = None
+    shape: int | None = None
+
+
 class Player:
     """One bounded worker pool per overlay, independent of song changes in a set."""
 
     def __init__(self):
         self.workers = TrackWorkers()
+        self._covers = {}
         self.video_id = ""
         self.slots = []
         self.index = None
@@ -328,6 +337,7 @@ class Player:
 
     def reset(self):
         self.workers.new_track()
+        self._covers.clear()
         self.video_id = ""
         self.slots = []
         self.index = None
@@ -348,6 +358,43 @@ class Player:
         self.pasted = (video_id, songs)
         self.slots = [Slot(s.key(video_id), s, ready=not s.title) for s in songs]
         return True
+
+    def prepare_covers(self, slot, size, shape, build):
+        """Keep the playing and next credited sleeves ready, plus one for a seek back."""
+        self._prepare_cover(slot.song, size, shape, build)
+        if self.index is not None and self.slots[self.index] is slot:
+            for upcoming in self.slots[self.index + 1:self.index + 3]:
+                if upcoming.song.title:
+                    self._prepare_cover(upcoming.song, size, shape, build)
+                    break
+
+    def _prepare_cover(self, song, size, shape, build):
+        if not song.title:
+            return
+        credit = song.artist, song.title
+        if credit in self._covers:
+            self._covers[credit] = self._covers.pop(credit)
+            return
+        # Evict the least recently used entry. A slow download in another
+        # lane never holds up the next transition or a jump back.
+        if len(self._covers) == 3:
+            lane = self._covers.pop(next(iter(self._covers))).lane
+        else:
+            lane = f"cover-{len(self._covers)}"
+        entry = self._covers[credit] = _Cover(lane)
+
+        def fetch(cancelled):
+            readings = Snapshot(artist=song.artist, title=song.title).search_candidates()
+            data = artwork.dj_cover(*credit, readings, size=size)
+            if not data or cancelled.is_set():
+                return None
+            return WorkerResult(0, lane, (entry, data, build(data)), shape)
+
+        self.workers.submit(lane, fetch)
+
+    def cover_for(self, slot):
+        entry = self._covers.get((slot.song.artist, slot.song.title))
+        return entry if entry and entry.data else None
 
     def _queue(self, i):
         slot = self.slots[i]
@@ -427,7 +474,10 @@ class Player:
         if not self.video_id:
             return None
         for result in self.workers.drain():
-            if result.kind == "live":
+            if result.kind.startswith("cover-"):
+                entry, data, art = result.value
+                entry.data, entry.art, entry.shape = data, art, result.shape_gen
+            elif result.kind == "live":
                 slot, lyrics = result.value
                 slot.lyrics = lyrics
                 slot.ready = True

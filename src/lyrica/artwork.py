@@ -509,6 +509,7 @@ def _dj_album(results, artist, title):
         return re.sub(r"\bdeejay\b", "dj", fold(name))
 
     found = {}
+    remixes = set()
     for row in results:
         if not isinstance(row, dict):
             continue
@@ -518,28 +519,65 @@ def _dj_album(results, artist, title):
         name, track, release = credit.get("name"), row.get("title"), album.get("title")
         if not all(isinstance(s, str) and s.strip() for s in (name, track, release)):
             continue
-        if artist_key(name) != artist_key(artist) or fold(track) != fold(title):
-            continue
         url = album.get("cover_big")
         if (isinstance(url, str) and re.fullmatch(
                 r"https://[a-z0-9-]+\.dzcdn\.net/images/cover/[0-9a-f]{32}/[\w.-]+\.jpg", url)):
-            found.setdefault(fold(release), url)
+            if artist_key(name) == artist_key(artist) and fold(track) == fold(title):
+                found.setdefault(fold(release), url)
+            elif (fold(track) == fold(f"{title} ({artist} Remix)")
+                  and re.search(r"\([^()]+ remix\)$", track, re.IGNORECASE)):
+                # A DJ list can bill the remixer instead of the original act.
+                remixes.add(url)
+    if not found and len(remixes) == 1:
+        return next(iter(remixes))
     if fold(title) in found:
         return found[fold(title)]
     return next(iter(found.values())) if len(found) == 1 else None
 
 
+def _featured_sleeve(rows, artist, title):
+    """Search rows often omit guests. Verify the exact recording before using its art."""
+    parts = re.split(r"\s+(?:feat\.?|ft\.?|featuring)\s+", artist, maxsplit=1,
+                     flags=re.IGNORECASE)
+    if len(parts) != 2:
+        return None
+    main, guest = parts
+    url = _dj_album(rows, main, title)
+    if not url:
+        return None
+    for row in rows:
+        if (not isinstance(row, dict) or type(row.get("id")) is not int
+                or not isinstance(row.get("title"), str) or fold(row["title"]) != fold(title)
+                or not isinstance(row.get("album"), dict) or row["album"].get("cover_big") != url):
+            continue
+        reply = requests.get(f"https://api.deezer.com/track/{row['id']}",
+                             headers=HEADERS, timeout=4, allow_redirects=False)
+        reply.raise_for_status()
+        detail = reply.json()
+        if not isinstance(detail, dict) or detail.get("id") != row["id"]:
+            return None
+        credits = detail.get("contributors")
+        if not isinstance(credits, list):
+            return None
+        names = {fold(c["name"]) for c in credits if isinstance(c, dict)
+                 and isinstance(c.get("name"), str)}
+        return url if {fold(main), fold(guest)} <= names else None
+    return None
+
+
 def dj_cover(artist, title, candidates, *, size=600):
     """Only recording art. Never substitute the player thumbnail or another mix."""
+    path = _digest("dj-deezer", artist.casefold(), title.casefold())
+    cached = _read(path)
+    if cached and decode(cached) is not None:
+        return cached
     data = best_cover_for_candidates(candidates, "", size=size)
     if data and decode(data) is not None:
         return data
-    path = _digest("dj-deezer", artist.casefold(), title.casefold())
-    cached = _read(path)
-    if cached == b"":
+    # Earlier misses did not check remix credits or featured guests.
+    miss = _digest("dj-deezer-miss-v2", artist.casefold(), title.casefold())
+    if _read(miss) == b"":
         return None
-    if cached and decode(cached) is not None:
-        return cached
     try:
         reply = requests.get("https://api.deezer.com/search",
                              params={"q": f"{artist} {title}", "limit": 10},
@@ -548,9 +586,10 @@ def dj_cover(artist, title, candidates, *, size=600):
         payload = reply.json()
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
             return None
-        url = _dj_album(payload["data"], artist, title)
+        rows = payload["data"]
+        url = _dj_album(rows, artist, title) or _featured_sleeve(rows, artist, title)
         if not url:
-            path.write_bytes(b"")
+            miss.write_bytes(b"")
             return None
         image = requests.get(url, headers=HEADERS, timeout=6, allow_redirects=False)
         if image.status_code != 200 or not image.content or decode(image.content) is None:
