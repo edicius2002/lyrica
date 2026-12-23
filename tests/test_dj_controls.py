@@ -40,28 +40,30 @@ def test_adjust_and_reopen_local_set_with_repeated_credits(overlay, monkeypatch,
             now += .5
             o.root.update()
 
-    def press(index):
-        x = o._dj_header.centres[index]
-        y = o._dj_header.cy
-        event = SimpleNamespace(x=x, y=y, x_root=o.root.winfo_x() + x, y_root=o.root.winfo_y() + y)
-        o._drag_start(event)
-        o._drag_end(event)
+    def adjust(seconds):
+        o._nudge(seconds)
         draw()
 
     try:
         assert o._dj.import_text(video, snap.duration, listing)
         draw()
         first = o.track_key
-        press(1)
-        press(1)
+        header = o._dj_header
+        assert o.canvas.itemcget(header.delay, "text") == "0.00 s"
+        assert o.canvas.coords(header.context)[1] == o.canvas.coords(header.delay)[1]
+        assert o.canvas.bbox(header.context)[2] < o.canvas.bbox(header.delay)[0]
+        assert not any(o.canvas.type(item) == "oval" for item in o.canvas.find_withtag("dj"))
+        adjust(.25)
+        adjust(.25)
         assert o.offset == .5 and config.saved_offset(first) == .5
         assert o.canvas.itemcget(o._dj_header.delay, "text") == "+0.50 s"
         assert o.canvas.bbox(o._dj_header.status)[3] < o.canvas.bbox(o._dj_header.delay)[1]
         o.reader.snapshot = replace(snap, position=4155)
         draw()
         assert o.track_key != first and o.offset == 0
-        press(0)
+        adjust(-.25)
         assert o.offset == -.25
+        assert o.canvas.itemcget(header.delay, "text") == "-0.25 s"
         o._dj.close()
         o._dj = dj.Player()
         assert o._dj.import_text(video, snap.duration, listing)
@@ -71,7 +73,7 @@ def test_adjust_and_reopen_local_set_with_repeated_credits(overlay, monkeypatch,
         o.reader.snapshot = replace(snap, position=4155)
         draw()
         assert o.offset == -.25
-        press(1)
+        adjust(.25)
         assert o.offset == 0 and config.saved_offset(first) == .5
         o.reader.snapshot = replace(snap, position=0)
         draw()

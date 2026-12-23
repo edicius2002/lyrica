@@ -37,7 +37,7 @@ Pulsa otra vez para detener la escucha. También se detiene al cerrar o recargar
 
 ## Ajuste por canción y portadas
 
-Pulsa **+** para adelantar la letra y **−** para retrasarla en pasos de 0,25 s. Con el panel enfocado también sirven las teclas del teclado numérico y **Ctrl + signo** del teclado principal ajusta un segundo. El valor entre los botones se guarda en el equipo por video y aparición de la canción, con un límite de ±30 segundos. Volver a cero borra la corrección. Las pruebas con **Ctrl+D** solo afectan a la demo.
+Con Lyrica enfocada, usa las teclas **+** y **−** para adelantar o retrasar la letra en pasos de 0,25 s. También funcionan las del teclado numérico. Con **Ctrl** y los signos del teclado principal ajustas un segundo. El desfase aparece en la parte inferior derecha de la tarjeta con dos decimales y se guarda en el equipo por video y aparición de la canción, con un límite de ±30 segundos. Volver a cero borra la corrección. Las pruebas con **Ctrl+D** solo afectan a la demo.
 
 La imagen se busca por el artista y la versión del tema. Si el catálogo habitual carece de una portada válida, Lyrica envía el artista y el título a Deezer y prefiere la edición del sencillo. Si no puede verificar la coincidencia muestra una nota musical.
 

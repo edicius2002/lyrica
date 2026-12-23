@@ -967,8 +967,6 @@ class Overlay:
         self._drag_at = (self.root.winfo_x(), self.root.winfo_y())
         self._press_at = (e.x_root, e.y_root)
         self._press_y = e.y
-        self._delay_press = self._dj_header.hit(e.x_root - self._drag_at[0],
-                                                e.y_root - self._drag_at[1])
         self._moved = False
         self._dragging = True
         # The blur is *not* dropped here. Doing it on the press meant every
@@ -1019,13 +1017,6 @@ class Overlay:
         if was_dragging and SUSPEND_GLASS_WHILE_DRAGGING:
             chrome_mod.suspend_effects(self.root, self.chrome, False)
         if not self._moved:
-            if self._delay_press:
-                slot, step = self._delay_press
-                if (slot is self._shown.mix and self._dj_header.hit(
-                        _e.x_root - self.root.winfo_x(), _e.y_root - self.root.winfo_y())
-                        == self._delay_press):
-                    self._nudge(step)
-                return
             self._seek_to_line_at(self._press_y)
             return
         # Written when the hand stops, not while it moves: a drag issues

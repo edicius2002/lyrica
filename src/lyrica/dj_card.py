@@ -33,14 +33,7 @@ class Header:
         self.bars = [canvas.create_line(0, 0, 0, 0, capstyle="round", state="hidden", tags="dj")
                      for _ in range(5)]
         self.slot = self.scale = self.last = self.started = None
-        self.delay = canvas.create_text(0, 0, state="hidden", tags=("dj", "dj-delay"))
-        self.buttons = []
-        for sign in ("\u2212", "+"):
-            box = canvas.create_oval(0, 0, 0, 0, fill="#252735", outline="#555866",
-                                     state="hidden", tags=("dj", "dj-delay"))
-            label = canvas.create_text(0, 0, text=sign, fill="#f7f6fc",
-                                       state="hidden", tags=("dj", "dj-delay"))
-            self.buttons.append((box, label))
+        self.delay = canvas.create_text(0, 0, anchor="e", state="hidden", tags="dj")
         self.level = 0.0
         self._credit = None
         self.cover = None
@@ -75,10 +68,8 @@ class Header:
             self.canvas.itemconfigure("dj", state="normal")
             self.canvas.itemconfigure(self.status, text=label, font=self.font, fill=tint)
             self.canvas.itemconfigure(self.context, font=self.font)
-            self.canvas.itemconfigure("dj-delay", state="normal" if slot.song.title else "hidden")
-            self.canvas.itemconfigure(self.delay, font=("Segoe UI Semibold", -panel.chrome.px(14)))
-            for _, label in self.buttons:
-                self.canvas.itemconfigure(label, font=("Segoe UI Semibold", -panel.chrome.px(18)))
+            self.canvas.itemconfigure(self.delay, font=self.font,
+                                      state="normal" if slot.song.title else "hidden")
             for bar in self.bars:
                 self.canvas.itemconfigure(bar, width=panel.chrome.px(3), fill=tint)
             self.canvas.tag_raise("dj")
@@ -87,8 +78,7 @@ class Header:
         if key != self.last:
             self.last = key
             value = f"{panel.offset:+.2f} s" if panel.offset else "0.00 s"
-            self.canvas.itemconfigure(self.delay, text=value,
-                                      fill="#ffdb96" if panel.offset else panel.palette.title)
+            self.canvas.itemconfigure(self.delay, text=value, fill=panel.palette.artist)
             demo = "Demo  ·  " if slot.key.startswith("demo/") else ""
             name = set_title(snap.title) if slot.song.title else snap.artist or "YouTube"
             suffix = "  ·  " + clock(second)
@@ -106,26 +96,11 @@ class Header:
         self.x = left + size + px(14)
         self.mid = top + size // 2
         self.right = panel.width - px(20)
-        c.coords(self.context, self.x, top + size - px(7))
-        status_y = self.mid - px(16) if panel._shown.mix.song.title else self.mid
-        c.coords(self.status, self.right - px(40), status_y)
-        self.cy = self.mid + px(14)
-        self.radius = px(13)
-        cx = self.right - px(111)
-        c.coords(self.delay, cx, self.cy)
-        self.centres = (cx - px(54), cx + px(54))
-        for x, (box, label) in zip(self.centres, self.buttons, strict=True):
-            r = self.radius
-            c.coords(box, x - r, self.cy - r, x + r, self.cy + r)
-            c.coords(label, x, self.cy - px(1))
+        baseline = top + size - px(7)
+        c.coords(self.context, self.x, baseline)
+        c.coords(self.status, self.right - px(40), self.mid)
+        c.coords(self.delay, self.right - px(40), baseline)
         self._place_text(panel, 0)
-
-    def hit(self, x, y):
-        if self.slot and self.slot.song.title and abs(y - self.cy) <= self.radius:
-            for cx, step in zip(self.centres, (-.25, .25), strict=True):
-                if abs(cx - x) <= self.radius:
-                    return self.slot, step
-        return None
 
     def _place_text(self, panel, dy):
         px = panel.chrome.px
