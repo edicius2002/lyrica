@@ -20,7 +20,22 @@ def badge(slot):
         return slot.status or "Sin identificar", "#f0c990"
     if slot.confirmed:
         return slot.status or "✓  Confirmada por audio", "#94e9bf"
-    return "Según la lista", "#f0c990"
+    return slot.status or "Según la lista", "#f0c990"
+
+
+def lyric_label(slot):
+    if not slot.song.title:
+        return ""
+    if not slot.ready:
+        return "Buscando letra..."
+    lyrics = slot.lyrics
+    if lyrics and lyrics.instrumental and lyrics.exact:
+        return "Instrumental"
+    if lyrics and lyrics.synced and lyrics.lines:
+        return ""
+    if lyrics and lyrics.plain:
+        return "Letra sin tiempos"
+    return "Letra no encontrada"
 
 
 class Header:
@@ -34,6 +49,7 @@ class Header:
                      for _ in range(5)]
         self.slot = self.scale = self.last = self.started = None
         self.delay = canvas.create_text(0, 0, anchor="e", state="hidden", tags="dj")
+        self.availability = canvas.create_text(0, 0, anchor="e", state="hidden", tags="dj")
         self.level = 0.0
         self._credit = None
         self.cover = None
@@ -64,27 +80,38 @@ class Header:
             self.scale = panel.chrome.scale
             self.last = None
             self.font = tkfont.Font(root=panel.root, family="Segoe UI", size=-panel.chrome.px(13))
-            label, tint = badge(slot)
             self.canvas.itemconfigure("dj", state="normal")
-            self.canvas.itemconfigure(self.status, text=label, font=self.font, fill=tint)
             self.canvas.itemconfigure(self.context, font=self.font)
             self.canvas.itemconfigure(self.delay, font=self.font)
+            self.canvas.itemconfigure(self.availability, font=self.font)
             for bar in self.bars:
-                self.canvas.itemconfigure(bar, width=panel.chrome.px(3), fill=tint)
+                self.canvas.itemconfigure(bar, width=panel.chrome.px(3))
             self.canvas.tag_raise("dj")
         second = int(snap.live_position())
         show_delay = bool(slot.song.title and panel._shown.can_sync)
-        key = (second, panel.width, panel.palette.artist, panel._compact, panel.offset, show_delay)
+        label, tint = badge(slot)
+        availability = "" if show_delay else lyric_label(slot)
+        key = (second, panel.width, panel.palette.artist, panel._compact, panel.offset,
+               show_delay, availability, label, tint)
+        if self.last is None or self.last[-2:] != (label, tint):
+            self.canvas.itemconfigure(self.status, text=label, font=self.font, fill=tint)
+            for bar in self.bars:
+                self.canvas.itemconfigure(bar, fill=tint)
         if key != self.last:
             self.last = key
             value = f"{panel.offset:+.2f} s" if panel.offset else "0.00 s"
             self.canvas.itemconfigure(self.delay, text=value if show_delay else "",
                                       state="normal" if show_delay else "hidden",
                                       fill=panel.palette.artist)
+            self.canvas.itemconfigure(self.availability, text=availability,
+                                      state="normal" if availability else "hidden",
+                                      fill=panel.palette.artist)
             demo = "Demo  ·  " if slot.key.startswith("demo/") else ""
             name = set_title(snap.title) if slot.song.title else snap.artist or "YouTube"
             suffix = "  ·  " + clock(second)
-            room = panel.width - panel.chrome.px(310) - self.font.measure(suffix)
+            side = self.font.measure(availability or (value if show_delay else ""))
+            room = (panel.width - panel._thumb_size - panel.chrome.px(108)
+                    - side - self.font.measure(suffix))
             text = panel._fit(demo + name, self.font, max(0, room)) + suffix
             self.canvas.itemconfigure(self.context, text=text, fill=panel.palette.artist)
 
@@ -102,6 +129,7 @@ class Header:
         c.coords(self.context, self.x, baseline)
         c.coords(self.status, self.right - px(40), self.mid)
         c.coords(self.delay, self.right - px(40), baseline)
+        c.coords(self.availability, self.right - px(40), baseline)
         self._place_text(panel, 0)
 
     def _place_text(self, panel, dy):

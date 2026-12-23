@@ -43,6 +43,10 @@ Con Lyrica enfocada, usa las teclas **+** y **−** para adelantar o retrasar la
 
 Lyrica prepara la portada del tema actual y la del siguiente tema identificado en la lista. Al cambiar de canción, la tarjeta muestra la portada preparada junto al título. Si la descarga sigue en curso, la imagen aparece al terminar.
 
+La tarjeta separa el origen de la identificación del estado de la letra. **Según la lista** identifica una marca publicada. **Confirmada por audio** requiere dos muestras compatibles. **Audio guardado** indica una coincidencia anterior en ese intervalo.
+
+Si el catálogo devuelve una grabación compatible, Lyrica usa su duración y álbum para buscar la letra. La duración de la mezcla puede ser distinta. **Letra no encontrada** significa que los proveedores no devolvieron una letra compatible. **Instrumental** requiere una indicación explícita del proveedor en una coincidencia exacta. **Letra sin tiempos** identifica texto que no se puede sincronizar.
+
 La imagen se busca por el artista y la versión del tema. Si el catálogo habitual carece de una portada válida, Lyrica envía el artista y el título a Deezer y prefiere la edición del sencillo. Si no puede verificar la coincidencia muestra una nota musical.
 
 ## Listas manuales y tiempos

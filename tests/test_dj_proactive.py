@@ -157,3 +157,128 @@ def test_second_list_fills_only_holes_and_keeps_original_song_start():
     songs = dj._complete_list(base, other)
     assert [(s.start, s.end, s.title) for s in songs] == [
         (0, 120, "One"), (120, 180, ""), (180, 300, "Later"), (300, 600, "Two")]
+
+
+def test_adjacent_release_annotations_in_public_lists_are_one_occurrence(monkeypatch):
+    from lyrica import dj_catalog
+
+    text = """0:00 Pegassi - Spectral Bells (unreleased)
+2:00 Pegassi - Spectral Bells
+4:55 Karish - Drowning (unreleased)
+5:30 KARISH - Drowning
+8:12 Karish - Drowning (Guest Remix)
+10:00 Artist - unreleased
+11:00 Pegassi - Spectral Bells"""
+    monkeypatch.setattr(dj_catalog, "public", lambda *_: ("", text))
+    songs = dj.load(VIDEO, "DJ Set", 1800)
+    assert [(s.start, s.end, s.title) for s in songs] == [
+        (0, 295, "Spectral Bells"), (295, 492, "Drowning"),
+        (492, 600, "Drowning (Guest Remix)"), (600, 660, ""),
+        (660, 1800, "Spectral Bells")]
+    assert len(dj.parse("0:00 A - Same\n2:00 A - Same", 300)) == 2
+
+
+def test_replay_of_connected_windows_does_not_restart_the_card(monkeypatch):
+    calls = []
+    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: calls.append(1))
+    dj_history.history(VIDEO, 3600, SECOND)
+    later = Recognition("Artist", "One", 131, 62.55, first=(110, 40.5))
+    dj_history.history(VIDEO, 3600, later)
+    p = dj.Player()
+    try:
+        def show(at):
+            return p.observe(VIDEO, "Live from Ibiza", 3600, at)
+        show(102)
+        if p.history_job:
+            p.history_job.result(timeout=3)
+        first = show(103)
+        assert first.song.title == "One"
+        assert show(117) is first
+        assert show(137) is first
+        assert show(137).song.position(137) == pytest.approx(68.85)
+        assert not show(142).song.title
+    finally:
+        p.close()
+
+
+def test_credit_and_duration_are_checked_on_the_recording_not_the_video(monkeypatch):
+    from lyrica import dj_card
+
+    song = dj.Segment(0, 295, "Pegassi", "Spectral Bells")
+    match = (194, "Spectral Bells")
+    captured = []
+
+    def lookup(candidates, seconds, album):
+        captured.append((seconds, album))
+        return record
+
+    monkeypatch.setattr(dj, "fetch_for_candidates", lookup)
+    monkeypatch.setattr(artwork, "dj_reference", lambda *_: match)
+    record = Lyrics(synced=True, lines=[(2, "words")], resolved=("Pegassi", "Spectral Bells"))
+    assert dj._resolve(VIDEO, song)[1] is record
+    assert captured == [match]
+    for fields in [("Another", song.title), (song.artist, "Other"),
+                   (song.artist, "Spectral Bells (Guest Remix)")]:
+        record.resolved = fields
+        assert dj._resolve(VIDEO, song)[1] is None
+    record.resolved = (song.artist, song.title)
+    record.lines = [(250, "wrong version")]
+    assert dj._resolve(VIDEO, song)[1] is None
+    slot = dj.Slot("a", song)
+    assert dj_card.lyric_label(slot) == "Buscando letra..."
+    slot.ready = True
+    assert dj_card.lyric_label(slot) == "Letra no encontrada"
+    slot.lyrics = Lyrics(plain="Text")
+    assert dj_card.lyric_label(slot) == "Letra sin tiempos"
+    record = Lyrics(instrumental=True, exact=False)
+    assert dj._resolve(VIDEO, song)[1] is None
+    record.exact = True
+    slot.lyrics = dj._resolve(VIDEO, song)[1]
+    assert dj_card.lyric_label(slot) == "Instrumental"
+
+
+def test_named_remixes_cannot_borrow_the_original_or_a_different_remix(monkeypatch):
+    song = dj.Segment(10, 210, "B", "Water (First Remix)")
+    result = Lyrics(synced=True, lines=[(1, "hello")])
+    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: result)
+    for title in ["Water", "Water (Other Remix)", "Water (Radio Edit)"]:
+        result.resolved = ("B", title)
+        assert dj._recording_lyrics(song) is None
+    result.resolved = ("B", song.title)
+    assert dj._recording_lyrics(song) is result
+
+
+def test_deezer_credits_and_duration_must_match_the_same_edition():
+    url = "https://cdn-images.dzcdn.net/images/cover/" + "a" * 32 + "/500.jpg"
+    one = {"artist": {"name": "A"}, "title": "Title", "duration": 185,
+           "album": {"title": "Release", "cover_big": url}}
+    rows = [one, dict(one, title="Title (Live)", duration=200)]
+    assert artwork._remember_dj_release(rows, "A", "Title", url) == (185, "Release")
+    assert artwork.dj_reference("A", "Title") == (185, "Release")
+    assert not artwork.dj_reference("B", "Title")
+    assert not artwork._dj_release([*rows, dict(one, duration=254)], "A", "Title", url)
+
+
+def test_candidate_keeps_list_identity_until_two_matches(monkeypatch):
+    from lyrica import dj_card
+
+    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
+    player = dj.Player()
+    try:
+        assert player.import_text(VIDEO, 3600, "0:00 Listed - Existing")
+        listed = player.observe(VIDEO, "Session", 3600, 112, recognition=FIRST)
+        assert listed.song.title == "Existing" and "Verificando" in dj_card.badge(listed)[0]
+        live = player.observe(VIDEO, "Session", 3600, 122, recognition=SECOND)
+        assert live.song.title == "One" and "Confirmada" in dj_card.badge(live)[0]
+        assert player.observe(VIDEO, "Session", 3600, 210, recognition="error") is listed
+        assert "Error" in dj_card.badge(listed)[0]
+        player.observe(VIDEO, "Session", 3600, 215)
+        assert dj_card.badge(listed)[0].endswith("la lista")
+    finally:
+        player.close()
+
+
+def test_public_remixer_field_does_not_become_the_song_title():
+    songs = dj._public_tracks("8:12 Blow ya mind - (Nato Rework) (unreleased)", 900)
+    assert songs[0].artist == "Nato"
+    assert songs[0].title == "Blow ya mind (Nato Rework)"

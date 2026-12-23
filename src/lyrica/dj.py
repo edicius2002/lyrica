@@ -8,11 +8,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from lyrica import artwork, config, dj_catalog, youtube
+from lyrica.artist_names import release_artist_relation
 from lyrica.browser_source import Recognition
 from lyrica.dj_history import history
 from lyrica.dj_words import align
 from lyrica.lyrics import Lyrics
 from lyrica.providers import fetch_for_candidates
+from lyrica.providers.identity import validate_identity, version_qualifiers
 from lyrica.sessions.base import Snapshot
 from lyrica.textmatch import fold
 from lyrica.workers import TrackWorkers, WorkerResult
@@ -233,12 +235,41 @@ def _automatic(video_id, title, duration, chapters):
         return songs
     if duration >= 1200:
         primary, extra = dj_catalog.public(video_id, duration, public_title)
-        first = parse(primary, duration)
-        second = parse(extra, duration)
+        first = _public_tracks(primary, duration)
+        second = _public_tracks(extra, duration)
         if len({(s.artist, s.title) for s in second if s.title}) < 3:
             return first
         return _complete_list(first, second)
     return []
+
+
+def _public_tracks(text, duration):
+    """A release annotation and its adjacent catalog credit may mark one play."""
+    songs = []
+    annotated = False
+    for song in parse(text, duration):
+        title = re.sub(r"\s+\(unreleased\)$", "", song.title, flags=re.IGNORECASE)
+        flagged = title != song.title
+        if flagged:
+            title = title.rstrip(" -\u2013\u2014")
+        # Some contributors put the track in the artist field and the
+        # remixer in parentheses. Keep the edition in the lookup title.
+        remix = re.fullmatch(r"\((.+?) (remix|rework|bootleg|edit)\)", title, re.IGNORECASE)
+        if remix and song.artist:
+            song = replace(song, artist=remix[1], title=f"{song.artist} {title}")
+        elif title.casefold() in {"unreleased", "(unreleased)", "unknown track"}:
+            song = replace(song, artist="", title="")
+        elif flagged:
+            song = replace(song, title=title)
+        if (songs and song.title and annotated != flagged and songs[-1].end == song.start
+                and fold(songs[-1].artist) == fold(song.artist)
+                and fold(songs[-1].title) == fold(song.title)):
+            songs[-1] = replace(songs[-1], end=song.end)
+            annotated = False
+        else:
+            songs.append(song)
+            annotated = flagged
+    return songs
 
 
 def _complete_list(first, second):
@@ -298,6 +329,7 @@ class Slot:
     ready: bool = False
     status: str = ""
     confirmed: bool = False
+    reviewed: bool = False
 
 
 def remembered_key(video: str, song: Segment) -> str:
@@ -321,10 +353,31 @@ def remembered_key(video: str, song: Segment) -> str:
     return matches[0] if len(matches) == 1 else key
 
 
-def _resolve(video_id, song):
+def _recording_lyrics(song, reference=None):
     readings = Snapshot(artist=song.artist, title=song.title).search_candidates()
-    # Neither the video duration nor the chapter length is the release duration.
-    lyrics = fetch_for_candidates(readings, 0, "")
+    seconds, album = reference or (0, "")
+    lyrics = fetch_for_candidates(readings, seconds, album)
+    if not lyrics or (lyrics.instrumental and not lyrics.exact):
+        return None
+    if lyrics.resolved:
+        artist, title = lyrics.resolved
+        identity = validate_identity(requested_artist=song.artist, requested_title=song.title,
+                                     returned_artist=artist, returned_title=title)
+        if (not identity.accepted or release_artist_relation(song.artist, artist) == "mismatch"
+                or version_qualifiers(song.title) != version_qualifiers(title)):
+            return None
+        # Two named remixes can share the same base title and the "remix" tag.
+        if (re.search(r"\b(?:remix|rework|bootleg|mix|edit)\b", song.title, re.IGNORECASE)
+                and fold(song.title) != fold(title)):
+            return None
+    if seconds and lyrics.lines and lyrics.lines[-1][0] > seconds + 5:
+        return None
+    return lyrics
+
+
+def _resolve(video_id, song):
+    reference = artwork.dj_reference(song.artist, song.title)
+    lyrics = _recording_lyrics(song, reference)
     if lyrics and lyrics.words:
         try:
             raw = _read(directory() / f"{video_id}.words.json")
@@ -351,7 +404,8 @@ def _recording(hit, end):
 
 def _same_recording(song, hit):
     return ((song.artist, song.title) == (hit.artist, hit.title)
-            and song.start <= hit.at < song.end
+            and song.start <= hit.at
+            and (hit.at < song.end or (hit.first is not None and hit.first[0] < song.end))
             and abs(song.position(hit.at) - hit.offset) < 4)
 
 
@@ -475,14 +529,36 @@ class Player:
 
         def lookup(cancelled):
             try:
-                lyrics = fetch_for_candidates(
-                    Snapshot(artist=song.artist, title=song.title).search_candidates(), 0, "")
+                reference = artwork.dj_reference(song.artist, song.title)
+                lyrics = _recording_lyrics(song, reference)
             except Exception:  # noqa: BLE001 - retain the identified song without lyrics
                 logger.warning("DJ lyric lookup failed")
                 lyrics = None
             return WorkerResult(0, lane, (slot, lyrics))
 
         self.workers.submit(lane, lookup)
+
+    def _review(self, slot):
+        # The cover lookup can finish after the first lyric query. On a miss
+        # make one more attempt with the verified recording length and album.
+        if not slot.ready or slot.reviewed or not slot.song.title:
+            return slot
+        entry = self.cover_for(slot)
+        if not entry or (slot.lyrics and slot.lyrics.is_definitive):
+            return slot
+        slot.reviewed = True
+        song = slot.song
+        lane = "verify-" + entry.lane
+
+        def check(cancelled):
+            reference = artwork.dj_reference(song.artist, song.title, upgrade=True)
+            if not reference or cancelled.is_set():
+                return None
+            lyrics = _recording_lyrics(song, reference)
+            return WorkerResult(0, lane, (slot, lyrics)) if lyrics else None
+
+        self.workers.submit(lane, check)
+        return slot
 
     def _remembered(self, at, duration):
         if self.history_job and self.history_job.done():
@@ -506,6 +582,11 @@ class Player:
             result = "listening"
         if result == self.reading:
             return self.live
+        if isinstance(result, Recognition):
+            stage = "candidate" if result.candidate else "paired" if result.first else "legacy"
+            logger.info("DJ audio %s at %.1fs", stage, result.at)
+        else:
+            logger.info("DJ audio %s", result or "off")
         previous, prepared = self.live, self.candidate
         self.candidate = None
         self.reading = result
@@ -516,7 +597,8 @@ class Player:
             # A guess can warm the caches but never replace a listed song.
             result = "listening"
         if not isinstance(result, Recognition):
-            status = {"listening": "Identificando...", "error": "Shazam no disponible",
+            status = {"listening": "Verificando..." if self.candidate else "Identificando...",
+                      "error": "Shazam no disponible",
                       "miss": "Sin coincidencia"}.get(result)
             self.live = (Slot(f"dj/{self.video_id}/{result}", Segment(0, duration, "", ""),
                               ready=True, status=status) if status else None)
@@ -565,7 +647,7 @@ class Player:
             if result.kind.startswith("cover-"):
                 entry, data, art = result.value
                 entry.data, entry.art, entry.shape = data, art, result.shape_gen
-            elif result.kind in ("live", "replay"):
+            elif result.kind in ("live", "replay") or result.kind.startswith("verify-"):
                 slot, lyrics = result.value
                 slot.lyrics = lyrics
                 slot.ready = True
@@ -592,7 +674,7 @@ class Player:
                         and fold(song.title) == fold(live.song.title)):
                     live.key = listed.key
                     break
-            return live
+            return self._review(live)
         if not self.slots:
             return live or self.searching or self.unlisted
         i = max(0, bisect_right(self.slots, at, key=lambda s: s.song.start) - 1)
@@ -600,4 +682,12 @@ class Player:
             self.index = i
             for j in range(i, min(i + 3, len(self.slots))):
                 self._queue(j)
-        return self.slots[i] if self.slots[i].song.title or not live else live
+        listed = self.slots[i]
+        if not listed.song.title:
+            return live or listed
+        listed.status = ""
+        if live:
+            hint = {"error": "Error de audio", "miss": "Sin coincidencia"}
+            state = "Verificando" if self.candidate else hint.get(self.reading, "Escuchando")
+            listed.status = "Lista · " + state
+        return self._review(listed)
