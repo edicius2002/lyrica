@@ -13,11 +13,11 @@ test("the stable extension ID and top-level host grants match the receiver contr
   const hash = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex");
   const id = Array.from(hash.slice(0, 32), n => String.fromCharCode(97 + parseInt(n, 16))).join("");
   assert.equal(id, "phhhhehmkpmlioankefdhckklhllikim");
-  assert.deepEqual(manifest.permissions, ["storage"]);
+  assert.deepEqual(manifest.permissions, ["storage", "tabCapture", "offscreen"]);
   const hosts = ["instagram.com", "www.instagram.com", "youtube.com", "www.youtube.com",
     "music.youtube.com", "open.spotify.com", "soundcloud.com", "www.soundcloud.com"];
   const matches = hosts.map(host => "https://" + host + "/*");
-  assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*", ...matches]);
+  assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*", "https://amp.shazam.com/*", ...matches]);
   assert.equal(manifest.content_scripts.length, 1);
   assert.deepEqual(manifest.content_scripts[0].matches, matches);
   assert.equal(manifest.content_scripts[0].all_frames, false);
@@ -284,4 +284,22 @@ test("audible competitors, including muted tabs retained by Windows, prevent att
   await updated();
   assert.deepEqual(posted.at(-1).tabs, []);
   assert.equal(posted.at(-1).uncertain, true);
+});
+
+test("only confirmed YouTube videos relay public chapter titles, never links or captions", () => {
+  const p = pageFixture();
+  p.location.href = "https://www.youtube.com/watch?v=aaaaaaaaaaa";
+  p.media.duration = 800;
+  p.media.closest = () => ({ matches: () => false, querySelector: () => ({ href: p.location.href }) });
+  p.session.metadata = { title: "New DJ mix", chapterInfo: [
+    { startTime: 0, title: "A - B" }, { startTime: 60, title: "C - D" },
+    { startTime: 120, title: "E - F" }, { startTime: 180, title: "https://example.org/" }
+  ] };
+  p.read();
+  p.advance(250, .25); assert.equal(p.read().chapters, undefined);
+  p.advance(250, .5);
+  assert.equal(p.read().chapters, "0:00 A - B\n1:00 C - D\n2:00 E - F\n3:00 ID - ID");
+  p.session.metadata.chapterInfo = [];
+  p.media.textTracks = [{ kind: "captions", cues: [{ startTime: 0, text: "hello" }] }];
+  assert.equal(p.read().chapters, undefined);
 });

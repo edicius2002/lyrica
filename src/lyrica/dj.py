@@ -1,0 +1,374 @@
+"""YouTube DJ sets. Keep the player's clock and identity separate from each song."""
+import json
+import logging
+import re
+from bisect import bisect_right
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from lyrica import config, dj_catalog, youtube
+from lyrica.browser_source import Recognition
+from lyrica.dj_words import align
+from lyrica.lyrics import Lyrics
+from lyrica.providers import fetch_for_candidates
+from lyrica.sessions.base import Snapshot
+from lyrica.textmatch import fold
+from lyrica.workers import TrackWorkers, WorkerResult
+
+logger = logging.getLogger(__name__)
+_VIDEO = re.compile(r"[a-zA-Z0-9_-]{11}")
+_TIME = r"(?:(?:\d{1,3}):)?\d{1,3}:[0-5]\d"
+_MIX = re.compile(r"\b(?:dj\s*(?:set|mix)|mega\s*(?:mix|mashup)|mix|mashup|"
+                  r"boiler room|festival|full set|live set|sesión|session|nonstop|enganchados)\b",
+                  re.IGNORECASE)
+_SKIP = {"id", "unknown", "?", "???", "intro", "outro", "sponsor", "interview", "ad"}
+_VERSION = re.compile(r"\b(?:remix|mix|edit|version|live|acoustic|extended|dub|"
+                      r"acapella|instrumental|bootleg|rework|mashup|radio)\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Segment:
+    start: float
+    end: float
+    artist: str
+    title: str
+    # Absolute video second and the corresponding second of the reference recording.
+    anchors: tuple[tuple[float, float], ...] = ()
+
+    def key(self, video_id: str) -> str:
+        return f"dj/{video_id}/{self.start:.3f}/{self.artist}/{self.title}"
+
+    def _clock(self, at: float) -> tuple[float, float]:
+        pts = self.anchors
+        if not pts:
+            return -self.start, 1.0
+        i = max(0, bisect_right(pts, at, key=lambda p: p[0]) - 1)
+        x, y = pts[i]
+        # An implausible slope marks an edit. Don't stretch time across a loop.
+        for j in (i + 1, i - 1):
+            if 0 <= j < len(pts):
+                u, v = pts[j]
+                rate = (v - y) / (u - x)
+                if .88 <= rate <= 1.12:
+                    return y - rate * x, rate
+        return y - x, 1.0
+
+    def position(self, video: float) -> float:
+        offset, rate = self._clock(video)
+        return offset + video * rate
+
+    def seek(self, song: float, now: float) -> float | None:
+        candidates = []
+        for at in (self.start, *(x for x, _ in self.anchors)):
+            offset, rate = self._clock(at)
+            video = (song - offset) / rate
+            if self.start <= video < self.end and abs(self.position(video) - song) < .01:
+                candidates.append(video)
+        return min(candidates, key=lambda t: abs(t - now), default=None)
+
+
+def _credit(label: str) -> tuple[str, str]:
+    label = label.strip(" -–—|")
+    # MixesDB puts the record label last. Retain the edition of the recording.
+    tail = re.search(r"\s+\[([^\[\]]{1,100})\]$", label)
+    if tail and not _VERSION.search(tail[1]):
+        label = label[:tail.start()]
+    fields = re.split(r"\s+[-–—|/]\s+", label, maxsplit=1)
+    if (len(fields) != 2 or "://" in label or "www." in label.casefold()
+            or any(not s.strip() or s.casefold() in _SKIP or len(s) > 200 for s in fields)):
+        return "", ""
+    return Snapshot(artist=fields[0], title=fields[1]).norm_artist_title()
+
+
+def parse(text: str, duration: float) -> list[Segment]:
+    """Read timed chapters or a single-file CUE. Unknown rows end the preceding song."""
+    rows = {}
+    cue = bool(re.search(r"(?im)^\s*TRACK\s+\d+\s+AUDIO", text))
+    if cue and len(re.findall(r"(?im)^\s*FILE\s", text)) > 1:
+        return []
+    artist = title = ""
+    for raw in text.splitlines()[:2000]:
+        line = raw.strip()
+        if not line or len(line) > 600:
+            continue
+        if cue:
+            tag, _, value = line.partition(" ")
+            if tag.upper() == "TRACK":
+                artist = title = ""
+            elif tag.upper() == "PERFORMER":
+                artist = value.strip().strip('"')
+            elif tag.upper() == "TITLE":
+                title = value.strip().strip('"')
+            match = re.fullmatch(r"INDEX\s+01\s+(\d{1,4}):([0-5]\d):(\d\d)", line, re.IGNORECASE)
+            if not match or int(match[3]) >= 75:
+                continue
+            at = int(match[1]) * 60 + int(match[2]) + int(match[3]) / 75
+            label = f"{artist} - {title}"
+        else:
+            line = re.sub(r"^\d+[.)]\s+", "", line)
+            if match := re.fullmatch(rf"\[?({_TIME})\]?\s+(.+)", line):
+                stamp, label = match.groups()
+            elif match := re.fullmatch(rf"(.+?)\s+\[({_TIME})\]", line):
+                label, stamp = match.groups()
+            else:
+                continue
+            parts = [int(s) for s in stamp.split(":")]
+            if len(parts) == 3 and parts[1] >= 60:
+                continue
+            at = sum(n * 60**i for i, n in enumerate(reversed(parts)))
+        if 0 <= at < duration:
+            credit = _credit(label)
+            rows[at] = credit if rows.get(at, credit) == credit else ("", "")
+    times = sorted(rows)
+    return [Segment(start, end, *rows[start])
+            for start, end in zip(times, [*times[1:], duration], strict=False)]
+
+
+def directory() -> Path:
+    return config.cache_root() / "dj"
+
+
+def _read(path: Path) -> str:
+    if path.is_file() and path.stat().st_size <= 2_000_000:
+        return path.read_text(encoding="utf-8-sig")
+    return ""
+
+
+def _anchors(rows, song):
+    points = {}
+    for x, y in rows:
+        if (type(x) in (int, float) and type(y) in (int, float)
+                and song.start <= x < song.end and 0 <= y < 86400):
+            points[x] = y
+    return tuple(sorted(points.items()))
+
+
+def _merge(video_id, duration, songs, data):
+    # Match by recording AND overlap. The start of a detected passage is seldom
+    # the exact chapter boundary. Never borrow a repeated song's other anchors.
+    catalog = {}
+    by_key = data.get("anchors", {})
+    for detected in parse(data.get("tracklist", ""), duration):
+        if detected.title:
+            name = (fold(detected.artist), fold(detected.title))
+            pts = _anchors(by_key.get(detected.key(video_id), []), detected)
+            catalog.setdefault(name, []).extend(pts)
+    result = []
+    for song in songs:
+        name = fold(song.artist), fold(song.title)
+        pts = by_key.get(song.key(video_id), catalog.get(name, []))
+        result.append(replace(song, anchors=_anchors(pts, song)))
+    return result
+
+
+def likely_set(title: str, duration: float) -> bool:
+    return duration >= 300 and bool(_MIX.search(title) or (
+        duration >= 1200 and re.search(r"(?i)(?:\bat\b|[@|]).*\b20\d\d\b", title)))
+
+
+def load(video_id: str, title: str, duration: float, chapters: str = "") -> list[Segment]:
+    """Local imports win. Only ask for public metadata on likely DJ videos."""
+    if not _VIDEO.fullmatch(video_id) or not 0 < duration < 86400:
+        return []
+    base = directory() / video_id
+    try:
+        local = _read(base.with_suffix(".txt")) or _read(base.with_suffix(".cue"))
+        raw = _read(base.with_suffix(".sync.json"))
+        data = json.loads(raw) if raw else {}
+        if local or data.get("tracklist"):
+            songs = parse(local or data["tracklist"], duration)
+        elif likely_set(title, duration) or (chapters and duration >= 1200):
+            songs = parse(chapters, duration)
+            if len({(s.artist, s.title) for s in songs if s.title}) < 3:
+                if not likely_set(title, duration):
+                    return []
+                listing = dj_catalog.bundled(video_id, duration)
+                songs = parse(listing or youtube.description_for(video_id), duration)
+                if (duration >= 1200 and not listing
+                        and len({(s.artist, s.title) for s in songs if s.title}) < 3):
+                    songs = parse(dj_catalog.public(video_id, duration), duration)
+                elif not listing and len({(s.artist, s.title) for s in songs if s.title}) < 3:
+                    return []
+        else:
+            songs = []
+        if data:
+            songs = _merge(video_id, duration, songs, data)
+        if songs and songs[0].start > 0:
+            songs.insert(0, Segment(0, songs[0].start, "", ""))
+        return songs if any(s.title for s in songs) else []
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        logger.warning("Could not read DJ tracklist for %s", video_id)
+        return []
+
+
+@dataclass
+class Slot:
+    key: str
+    song: Segment
+    lyrics: Lyrics | None = None
+    ready: bool = False
+    status: str = ""
+    confirmed: bool = False
+
+
+def _resolve(video_id, song):
+    readings = Snapshot(artist=song.artist, title=song.title).search_candidates()
+    # Neither the video duration nor the chapter length is the release duration.
+    lyrics = fetch_for_candidates(readings, 0, "")
+    if lyrics and lyrics.words:
+        try:
+            raw = _read(directory() / f"{video_id}.words.json")
+            if raw:
+                heard = [(x, w) for x, w in json.loads(raw)
+                         if song.start <= x < song.end and isinstance(w, str)]
+                points = align(lyrics, sorted(heard))
+                if points:
+                    # Don't let a contradictory transcription replace an audio lock.
+                    if not song.anchors or all(abs(song.position(x) - y) < 1.5 for x, y in points):
+                        song = replace(song, anchors=points)
+        except (OSError, ValueError, TypeError, RecursionError):
+            logger.warning("Invalid timed transcript for DJ video %s", video_id)
+    return song, lyrics
+
+
+class Player:
+    """One bounded worker pool per overlay, independent of song changes in a set."""
+
+    def __init__(self):
+        self.workers = TrackWorkers()
+        self.video_id = ""
+        self.slots = []
+        self.index = None
+        self.pending = {}
+        self.pasted = None
+        self.chapters = ""
+        self.live = None
+        self.reading = None
+        self.searching = None
+
+    def close(self):
+        self.workers.close()
+
+    def reset(self):
+        self.workers.new_track()
+        self.video_id = ""
+        self.slots = []
+        self.index = None
+        self.pending.clear()
+        self.live = self.reading = self.searching = None
+
+    def import_text(self, video_id, duration, text):
+        """A deliberate paste replaces this set in memory until the video changes."""
+        if not _VIDEO.fullmatch(video_id) or len(text) > 200_000:
+            return False
+        songs = parse(text, duration)
+        if not any(s.title for s in songs):
+            return False
+        if songs[0].start > 0:
+            songs.insert(0, Segment(0, songs[0].start, "", ""))
+        self.reset()
+        self.video_id = video_id
+        self.pasted = (video_id, songs)
+        self.slots = [Slot(s.key(video_id), s, ready=not s.title) for s in songs]
+        return True
+
+    def _queue(self, i):
+        slot = self.slots[i]
+        lane = f"dj-{i % 3}"
+        if slot.ready or self.pending.get(lane) == i:
+            return
+        self.pending[lane] = i
+        video = self.video_id
+
+        def fetch(cancelled):
+            try:
+                answer = _resolve(video, slot.song)
+            except Exception:  # noqa: BLE001 - finish the slot even when a provider fails
+                logger.warning("DJ lyric lookup failed for segment %d", i)
+                answer = slot.song, None
+            return WorkerResult(i, lane, answer)
+
+        self.workers.submit(lane, fetch)
+
+    def _listen(self, result, duration, at):
+        if isinstance(result, Recognition) and not result.at <= at < result.at + 38:
+            result = "listening"
+        if result == self.reading:
+            return self.live
+        previous = self.live
+        self.reading = result
+        if not isinstance(result, Recognition):
+            status = {"listening": "Identificando...", "error": "Shazam no disponible",
+                      "miss": "Sin coincidencia"}.get(result)
+            self.live = (Slot(f"dj/{self.video_id}/{result}", Segment(0, duration, "", ""),
+                              ready=True, status=status) if status else None)
+            return self.live
+        x, y = result.at, result.offset
+        end = min(duration, x + 38)
+        if previous and previous.song.title:
+            prior = previous.song
+            if ((prior.artist, prior.title) == (result.artist, result.title)
+                    and prior.start <= x < prior.end and abs(prior.position(x) - y) < 4
+                    and x > prior.anchors[-1][0]):
+                points = (*prior.anchors[-5:], (x, y))
+                previous.song = replace(prior, end=end, anchors=points)
+                return previous
+        song = Segment(max(0, x - y), end, result.artist, result.title, ((x, y),))
+        self.live = slot = Slot(song.key(self.video_id), song, confirmed=True)
+
+        def lookup(cancelled):
+            try:
+                lyrics = fetch_for_candidates(
+                    Snapshot(artist=song.artist, title=song.title).search_candidates(), 0, "")
+            except Exception:  # noqa: BLE001 - retain the identified song without lyrics
+                logger.warning("Live DJ lyric lookup failed")
+                lyrics = None
+            return WorkerResult(0, "live", (slot, lyrics))
+
+        self.workers.submit("live", lookup)
+        return slot
+
+    def observe(self, video_id: str, title: str, duration: float, at: float,
+                chapters: str = "", recognition: Recognition | str | None = None) -> Slot | None:
+        if video_id != self.video_id or (chapters and not self.chapters and not self.slots):
+            self.reset()
+            self.chapters = chapters
+            if _VIDEO.fullmatch(video_id) and duration > 0:
+                self.video_id = video_id
+                if self.pasted and self.pasted[0] == video_id:
+                    self.slots = [Slot(s.key(video_id), s, ready=not s.title)
+                                  for s in self.pasted[1]]
+                else:
+                    self.pasted = None
+                    if likely_set(title, duration):
+                        self.searching = Slot(f"dj/{video_id}/search", Segment(0, duration, "", ""),
+                                              ready=True, status="Buscando canción...")
+                    self.workers.submit("set", lambda _: WorkerResult(
+                        0, "set", load(video_id, title, duration, chapters)))
+        if not self.video_id:
+            return None
+        for result in self.workers.drain():
+            if result.kind == "live":
+                slot, lyrics = result.value
+                slot.lyrics = lyrics
+                slot.ready = True
+            elif result.kind == "set":
+                self.searching = None
+                self.slots = [Slot(s.key(video_id), s, ready=not s.title)
+                              for s in result.value]
+            else:
+                self.pending.pop(result.kind, None)
+                slot = self.slots[result.gen]
+                slot.song, slot.lyrics = result.value
+                slot.ready = True
+        live = self._listen(recognition, duration, at)
+        if live and live.song.title:
+            return live
+        if not self.slots:
+            return live or self.searching
+        i = max(0, bisect_right(self.slots, at, key=lambda s: s.song.start) - 1)
+        if self.index != i:
+            self.index = i
+            for j in range(i, min(i + 3, len(self.slots))):
+                self._queue(j)
+        return self.slots[i] if self.slots[i].song.title or not live else live

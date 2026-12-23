@@ -38,3 +38,4 @@ research/shots/
 # Cloudflare interstitial and the other 1.7 MB of scraped HTML.
 *.html
 !docs/**/*.html
+!browser/chrome/listen.html

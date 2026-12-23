@@ -61,9 +61,38 @@ def _seconds(value: object) -> float | None:
 
 
 @dataclass(frozen=True)
+class Recognition:
+    artist: str
+    title: str
+    at: float
+    offset: float
+
+
+def _recognition(value, source, video, position):
+    if value is None:
+        return None
+    if source != "youtube" or not video or position is None:
+        raise ValueError("missing YouTube timeline")
+    if value in ("listening", "miss", "error"):
+        return value
+    if not isinstance(value, dict) or value.keys() != {"artist", "title", "at", "offset"}:
+        raise ValueError("invalid recognition")
+    for field in (value["artist"], value["title"]):
+        if (not isinstance(field, str) or not field.strip() or len(field) > 200
+                or "://" in field or not field.isprintable()):
+            raise ValueError("invalid recording")
+    at, offset = _seconds(value["at"]), _seconds(value["offset"])
+    if at is None or offset is None or offset > 86400 or not 0 <= position - at < 38:
+        raise ValueError("invalid recording time")
+    return Recognition(value["artist"], value["title"], at, offset)
+
+
+@dataclass(frozen=True)
 class BrowserIdentity:
     source: str
     external_id: str = ""
+    chapters: str = ""
+    recognition: Recognition | str | None = None
 
     @property
     def label(self) -> str:
@@ -80,8 +109,9 @@ class _Tab:
     @classmethod
     def parse(cls, item: dict, version: int):
         required = {"site", "title", "artist", "duration", "position"}
+        optional = {"external_id", "chapters", "recognition"} if version == 2 else set()
         if (not isinstance(item, dict) or not required <= item.keys()
-                or (item.keys() - required) - ({"external_id"} if version == 2 else set())):
+                or (item.keys() - required) - optional):
             raise ValueError("invalid tab")
         site = item["site"]
         if not isinstance(site, str) or site not in _SOURCES:
@@ -94,8 +124,16 @@ class _Tab:
         for field in (item["title"], item["artist"]):
             if not isinstance(field, str) or len(field) > 256 or "://" in field:
                 raise ValueError("invalid metadata")
-        return cls(BrowserIdentity(source, external_id), _credits(item["title"], item["artist"]),
-                   _seconds(item["duration"]) or None, _seconds(item["position"]))
+        chapters = item.get("chapters", "")
+        if (not isinstance(chapters, str) or len(chapters) > 12000
+                or (chapters and (source != "youtube" or not external_id
+                                  or "://" in chapters or "\x00" in chapters))):
+            raise ValueError("invalid chapter metadata")
+        position = _seconds(item["position"])
+        result = _recognition(item.get("recognition"), source, external_id, position)
+        return cls(BrowserIdentity(source, external_id, chapters, result),
+                   _credits(item["title"], item["artist"]), _seconds(item["duration"]) or None,
+                   position)
 
 
 @dataclass(frozen=True)

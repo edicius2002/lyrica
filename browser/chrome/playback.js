@@ -75,6 +75,9 @@
       if (!player || player.matches(".ad-showing, .ad-interrupting")) return "";
       // Navigation can change the address before the old video has stopped.
       const evidence = [];
+      const watch = player.closest?.("ytd-watch-flexy[video-id]");
+      const watchId = watch?.getAttribute("video-id");
+      if (watchId) evidence.push(watchId);
       const playerLink = videoId(urlOf(player.querySelector("a.ytp-title-link")?.href));
       if (playerLink) evidence.push(playerLink);
       for (const image of metadata?.artwork || []) {
@@ -124,6 +127,25 @@
     return "";
   }
 
+  function chapters(media, metadata) {
+    if (!Number.isFinite(media.duration) || media.duration < 300) return;
+    // Only player-provided chapter metadata. Never collect captions or page text.
+    let rows = metadata?.chapterInfo;
+    if (!rows?.length) {
+      rows = Array.from(media.textTracks || []).find(t => t.kind === "chapters")?.cues;
+    }
+    if (!rows || rows.length < 3 || rows.length > 200) return;
+    const lines = [];
+    for (const row of rows) {
+      if (!Number.isFinite(row.startTime) || row.startTime < 0 || row.startTime >= media.duration) return;
+      const at = Math.floor(row.startTime);
+      const label = text(row.title || row.text || "").replace(/\s+/g, " ");
+      lines.push(Math.floor(at / 60) + ":" + String(at % 60).padStart(2, "0") + " " + (label || "ID - ID"));
+    }
+    const result = lines.join("\n");
+    return result.length <= 12000 ? result : undefined;
+  }
+
   function measure() {
     monitorPlayback = true;
     const playing = Array.from(document.querySelectorAll("audio, video")).filter(isPlaying);
@@ -141,11 +163,13 @@
       sample.id = id;
       sample.idPosition = media.currentTime;
     }
+    const confirmed = media.currentTime > sample.idPosition + 0.01 ? id : "";
     return {
       title,
       artist: text(session?.metadata?.artist),
       page: location.href,
-      external_id: media.currentTime > sample.idPosition + 0.01 ? id : "",
+      external_id: confirmed,
+      chapters: confirmed && videoId(urlOf(location.href)) ? chapters(media, session?.metadata) : undefined,
       position: media.currentTime,
       duration: media.duration > 0 && media.duration <= Number.MAX_SAFE_INTEGER ? media.duration : null
     };

@@ -349,6 +349,29 @@ track whose entire description is the page title “Instagram” is displayed wi
 lookup. A reel's site label alone cannot identify the music in the clip or
 where the clip starts in the song.
 
+### DJ sets on YouTube
+
+Focus the Lyrica panel and press **Ctrl+D** to try a 22-second local demo.
+Press it again to return to playback early. You can also launch a fresh
+instance with `Lyrica.exe --demo-dj`.
+
+Lyrica automatically displays the current track, its source and the set clock.
+The panel expands upward for synced lyrics. For likely DJ sets of at least
+20 minutes without a usable local listing or chapters, it can send the confirmed
+YouTube video ID to WhatsTheID. Set `LYRICA_DJ_PUBLIC_LISTS=0` to disable that lookup.
+
+On Chrome 116 or later, click Lyrica in the extensions menu on a playing YouTube
+video to identify songs by audio. The extension processes ten-second windows in
+Chrome and sends acoustic fingerprints to Shazam, which can identify the track.
+Click again to stop. Switching videos also stops recognition. No microphone is used.
+The integration uses an unofficial endpoint and may stop working if it changes.
+
+The Chrome companion can relay timed chapter names for confirmed YouTube videos.
+Lyrica can also read a timed tracklist pasted with Ctrl+V, a local CUE file, or a
+description retrieved with your YouTube API key. The DJ panel prepares the next
+two songs, keeps offsets per appearance and supports optional offline alignment.
+See the [DJ setup and audio indexing guide](docs/dj-sets.md).
+
 ### Videos that open with an intro (optional)
 
 A lyric timeline is anchored to the release. A music video is not — it opens
@@ -369,7 +392,7 @@ agreed within seven seconds.
 setx LYRICA_YOUTUBE_KEY "your-key-here"
 ```
 
-The key is only used to work out *which* video is playing, which Windows does
+The key can also work out *which* video is playing, which Windows does
 not publish: Lyrica searches for the title the player reports and keeps the
 result whose length matches, then asks SponsorBlock about it. That question goes
 through SponsorBlock's hashed-prefix endpoint, so the service is told four

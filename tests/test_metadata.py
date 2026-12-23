@@ -336,7 +336,10 @@ class Aligning:
     def __init__(self, lyrics, position, key="chrome.exe|A|B", cuts=None):
         from types import SimpleNamespace
 
+        from lyrica.app import Overlay, Track
         from lyrica.sponsorblock import Cuts
+        self._shown = self._loading = Track()
+        self._song_position = Overlay._song_position.__get__(self)
         self.lyrics = lyrics
         self._cuts = cuts or Cuts()
         self.offset = 0.0

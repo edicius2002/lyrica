@@ -1,3 +1,4 @@
+if (typeof importScripts === "function") importScripts("recognition.js");
 const endpoint = "http://127.0.0.1:43829/v1/tabs";
 const sites = new Map([
   ["instagram.com", "Instagram"],
@@ -30,7 +31,9 @@ async function readTab(tab) {
       if (reading.page !== undefined && reading.page !== tab.url) return null;
       const { title, artist, duration, position } = reading;
       const external_id = reading.page === tab.url ? reading.external_id || "" : "";
-      return { site, title, artist, duration, position, external_id };
+      const tabData = { site, title, artist, duration, position, external_id };
+      if (site === "YouTube" && external_id && reading.chapters) tabData.chapters = reading.chapters;
+      return tabData;
     }
   } catch {
     // Includes tabs opened before installation, or closed during measurement.
@@ -68,7 +71,13 @@ async function publish(tabs, uncertain) {
   });
   try {
     if (performance.now() >= legacyUntil) {
-      const response = await send({ version: 2, client, sequence, tabs, uncertain });
+      // Only one unambiguous tab may contribute a bounded chapter list.
+      const basic = tabs.map(({ chapters, recognition, ...rest }) => rest);
+      const extra = !uncertain && tabs.length === 1 && (tabs[0].chapters || tabs[0].recognition);
+      let response = await send({ version: 2, client, sequence, tabs: extra ? tabs : basic, uncertain });
+      if (extra && response.status === 400) {
+        response = await send({ version: 2, client, sequence, tabs: basic, uncertain });
+      }
       if (response.status !== 400) return;
       // Installed v1 overlays reject the new schema. Probe again after an upgrade.
       legacyUntil = performance.now() + 60_000;
@@ -106,11 +115,16 @@ async function refresh() {
   let audible = false;
   try {
     const all = await chrome.tabs.query({ audible: true });
+    // Tab capture reroutes sound through the extension's offscreen document.
+    if (typeof captureTab === "function") await captureTab(all);
     const playing = all.filter(tab => !tab.mutedInfo?.muted);
     audible = all.length > 0;
     const readings = playing.length <= 16 ? await Promise.all(playing.map(readTab)) : [];
     if (started !== revision) return;
     const tabs = readings.filter(Boolean);
+    if (all.length === 1 && tabs.length === 1 && typeof attachRecognition === "function") {
+      attachRecognition(all[0], tabs[0]);
+    }
     // Windows can retain a playing tab as its media session after Chrome mutes it.
     await publish(tabs, tabs.length !== all.length);
   } finally {
