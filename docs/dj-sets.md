@@ -8,6 +8,10 @@ Lyrica displays the current track above the set title and video clock. The panel
 2. Play a YouTube set at normal speed in one audible tab. Expand the description if YouTube has truncated the tracklist.
 3. Check the source label on the card. Lyrica can identify a track from a list without capturing audio. For missing or uncertain entries, [enable audio recognition](#audio-recognition) for that video.
 
+If Lyrica misses a set, focus the panel while the YouTube video is playing and press `Ctrl` + `M`. Lyrica remembers the video ID locally. Press the same shortcut to remove the tag and restore automatic detection. The shortcut requires a confirmed video ID and leaves audio capture off unless you have already enabled it.
+
+The DJ card stays visible even when the tracklist search finds nothing. If Chrome briefly loses the ID during a pause or seek, the same playback session can keep its card. The retained display alone cannot authorize seeking, tagging or pasting a list.
+
 For an example, open [Boiler Room London at 1:04:24](https://www.youtube.com/watch?v=j6QqIbRPQ34&t=3864s). The bundled [MixMachina listing](https://www.mixmachina.com/set/marlon-hoffstadt-b2b-malugi-boiler-room-london-club-heart-br-j6QqIbRPQ34/) places *Reparations* by Yak between 1:04:20 and 1:09:10. Published timestamps can vary.
 
 For a local demonstration, focus Lyrica and press `Ctrl` + `D`. The 22-second sequence shows a search, a tracklist match, and a fictional track with synchronized lyrics. Press the shortcut again to exit early. The demonstration leaves playback and saved offsets unchanged. With Lyrica closed, run `Lyrica.exe --demo-dj` for the same sequence.
@@ -53,6 +57,8 @@ Press `Enter` to align the first line with the current position. Selecting a lin
 ## Manual tracklists
 
 Copy a timed list and press `Ctrl` + `V` with the overlay focused on an identified video. Lyrica reads the clipboard on that command and keeps the pasted list in memory.
+
+For a list you have permission to copy from a site such as 1001Tracklists or MixMachina, you can also paste tab-separated columns in the order time, artist, title. A leading track number and a trailing label are optional. Each row needs its own start time. Lyrica does not need a login or an automated request to that site.
 
 For reuse, save a UTF-8 file at `%LOCALAPPDATA%\Lyrica\dj\VIDEO_ID.txt`. Replace `VIDEO_ID` with the eleven characters after `watch?v=`. If `LYRICA_CACHE_DIR` is set, use its `dj` subdirectory. A single-file `VIDEO_ID.cue` with `PERFORMER`, `TITLE`, and `INDEX 01` for each track is also supported.
 

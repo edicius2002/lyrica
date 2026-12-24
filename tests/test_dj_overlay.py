@@ -8,6 +8,72 @@ from lyrica.lyrics import Lyrics
 from lyrica.sessions import Snapshot
 
 
+def test_set_card_survives_missing_chrome_samples(overlay, monkeypatch, tmp_path):
+    from lyrica import app
+
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(app.artwork, "available", lambda: False)
+    monkeypatch.setattr(overlay.root, "after", lambda *_: None)
+    monkeypatch.setattr(overlay, "_library", None)
+    monkeypatch.setattr(overlay, "_library_sample", None)
+    monkeypatch.setattr(overlay, "_dj", dj.Player())
+    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
+    normal = []
+    monkeypatch.setattr(overlay, "_observe_source_track", normal.append)
+    video = BrowserIdentity("youtube", "abcdefghijk")
+    monkeypatch.setattr(overlay, "_browser_source", SimpleNamespace(
+        identity_for=lambda _: identity, label_for=lambda _: "YouTube"))
+    snap = Snapshot(ok=True, playing=True, app="chrome.exe", title="Sunset",
+                    duration=1800, position=150, observation_id="one", updated_at=datetime.now(UTC))
+    monkeypatch.setattr(overlay.reader, "snapshot", snap)
+    try:
+        assert overlay._dj.import_text(video.external_id, 1800, "0:00 A - First")
+        for identity in (video, None, BrowserIdentity("youtube"), video):
+            overlay.reader.snapshot = replace(snap)
+            overlay._tick()
+            assert not normal
+            assert overlay._shown.mix and overlay._shown.mix.song.title == "First"
+            assert overlay._dj_header.slot is overlay._shown.mix
+            if identity != video:
+                assert not overlay._video_for_mix(overlay.reader.snapshot)
+        identity = None
+        overlay.reader.snapshot = replace(snap, observation_id="two")
+        overlay._tick()
+        assert normal == [overlay.reader.snapshot]
+    finally:
+        overlay._dj.close()
+
+
+def test_description_tag_can_arrive_late_and_disappear(overlay, monkeypatch, tmp_path):
+    from lyrica import app
+
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(app.artwork, "available", lambda: False)
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: ("", ""))
+    monkeypatch.setattr(overlay, "_dj", dj.Player())
+    monkeypatch.setattr(overlay, "_library_sample", None)
+    monkeypatch.setattr(overlay, "_browser_source",
+                        SimpleNamespace(identity_for=lambda _: identity))
+    snap = Snapshot(ok=True, playing=True, app="chrome.exe", title="Sunset", duration=900)
+    try:
+        identity = BrowserIdentity("youtube", "abcdefghijk")
+        assert overlay._observe_mix(snap) is None
+        identity = replace(identity, dj_set=True)
+        slot = overlay._observe_mix(replace(snap))
+        assert slot is not None
+        identity = replace(identity, dj_set=False)
+        assert overlay._observe_mix(replace(snap)) is slot
+        identity = replace(identity, external_id="abcdefghij0")
+        assert overlay._observe_mix(replace(snap)) is None
+        monkeypatch.setattr(overlay.reader, "snapshot", replace(snap))
+        overlay._toggle_mix_tag()
+        assert overlay._observe_mix(overlay.reader.snapshot)
+        overlay._toggle_mix_tag()
+        assert overlay._observe_mix(overlay.reader.snapshot) is None
+    finally:
+        overlay._dj.close()
+
+
 def test_dj_playback_uses_real_transport_and_local_per_appearance_offsets(
         overlay, monkeypatch, tmp_path):
     from lyrica import app as a

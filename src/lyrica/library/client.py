@@ -496,6 +496,10 @@ class LibraryClient:
         self._writer.join(timeout=4)
         self._sync.join(timeout=1)
 
+    def dj_listing(self, body, *, write=False):
+        """Called only by the DJ listing worker, never on the UI thread."""
+        return self._api("PUT" if write else "POST", "/v1/dj-listings", body)
+
     def edit(self, request, session, value):
         self._writes.put(("edit", request, session, value))
 

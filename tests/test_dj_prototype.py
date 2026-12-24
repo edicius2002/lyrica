@@ -14,7 +14,7 @@ SET = Snapshot(app="Chrome.UserData.Profile3", artist="Boiler Room",
 
 def test_boiler_room_boundaries_without_network(tmp_path, monkeypatch):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: 1 / 0)
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: 1 / 0)
     assert dj_catalog.local_id(SET) == VIDEO
     for change in (dict(title="Another"), dict(artist="Other"), dict(duration=5000)):
         assert not dj_catalog.local_id(replace(SET, **change))

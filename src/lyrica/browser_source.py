@@ -109,6 +109,7 @@ class BrowserIdentity:
     external_id: str = ""
     chapters: str = ""
     recognition: Recognition | str | None = None
+    dj_set: bool = False
 
     @property
     def label(self) -> str:
@@ -125,7 +126,7 @@ class _Tab:
     @classmethod
     def parse(cls, item: dict, version: int):
         required = {"site", "title", "artist", "duration", "position"}
-        optional = {"external_id", "chapters", "recognition"} if version == 2 else set()
+        optional = {"external_id", "chapters", "recognition", "dj_set"} if version == 2 else set()
         if (not isinstance(item, dict) or not required <= item.keys()
                 or (item.keys() - required) - optional):
             raise ValueError("invalid tab")
@@ -146,8 +147,11 @@ class _Tab:
                                   or "://" in chapters or "\x00" in chapters))):
             raise ValueError("invalid chapter metadata")
         position = _seconds(item["position"])
+        tagged = item.get("dj_set", False)
+        if not isinstance(tagged, bool) or (tagged and (source != "youtube" or not external_id)):
+            raise ValueError("invalid DJ set tag")
         result = _recognition(item.get("recognition"), source, external_id, position)
-        return cls(BrowserIdentity(source, external_id, chapters, result),
+        return cls(BrowserIdentity(source, external_id, chapters, result, tagged),
                    _credits(item["title"], item["artist"]), _seconds(item["duration"]) or None,
                    position)
 

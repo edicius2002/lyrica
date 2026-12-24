@@ -14,7 +14,7 @@ from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from lyrica import artwork, providers, sponsorblock
+from lyrica import artwork, dj_cache, providers, sponsorblock
 from lyrica.library.contract import MAX_PLAYER_COVER_BYTES, can_bind_player_cover, normalize_request
 from lyrica.library.store import LEASE_SECONDS, MAX_LOOKUPS, BusyError, ProviderCache, Store
 from lyrica.providers.base import OutcomeKind
@@ -278,6 +278,11 @@ def make_server(library, token, port=43830):
                 return 401, {"error": "authentication required"}
             if self.command == "POST" and self.path == "/v1/resolve":
                 return library.resolve(self.body())
+            if self.path == "/v1/dj-listings" and self.command in ("POST", "PUT"):
+                write = self.command == "PUT"
+                body = self.body(dj_cache.MAX_BODY if write else MAX_BODY)
+                with library.store.transaction(write=write) as db:
+                    return dj_cache.exchange(db, body, write=write)
             if self.command == "PUT" and self.path == "/v1/player-cover":
                 return library.save_player_cover(self.body(MAX_COVER_BODY))
             path, _, query = self.path.partition("?")

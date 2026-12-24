@@ -550,6 +550,7 @@ class Overlay:
         self._library_sample = None
         self._dj_chapters = ""
         self._dj_recognition = None
+        self._dj_tagged = False
         self._demo = None
         self._library_check_at = 0.0
         self._library_request = None
@@ -563,7 +564,7 @@ class Overlay:
         self.track_key = ""
         self.fetch_gen = 0
         self._workers = TrackWorkers()
-        self._dj = dj.Player() if os.getenv("LYRICA_DJ_SETS") != "0" else None
+        self._dj = dj.Player(self._library) if os.getenv("LYRICA_DJ_SETS") != "0" else None
         self.offset = 0.0 if self._library else config.saved_offset()
         self.line_index = -1
 
@@ -745,6 +746,7 @@ class Overlay:
         self.root.bind("<Control-minus>", lambda e: self._nudge(-1.0))
         self.root.bind("<Return>", lambda e: self._align())
         self.root.bind("<Control-v>", lambda e: self._paste_mix())
+        self.root.bind("<Control-m>", lambda e: self._toggle_mix_tag())
         self.root.bind("<Control-d>", lambda e: self._toggle_demo())
         # Size. These are the fallback: they need the overlay focused, which
         # means clicking it, which seeks. The global shortcuts are what anyone
@@ -1074,6 +1076,38 @@ class Overlay:
         if display and (not request or request["source"] in ("", "youtube")):
             return dj_catalog.local_id(snap)
         return ""
+
+    def _toggle_mix_tag(self):
+        if not self._demo:
+            video = self._video_for_mix(self.reader.snapshot)
+            if video:
+                self._dj.toggle_tag(video)
+
+    def _observe_mix(self, snap: Snapshot) -> dj.Slot | None:
+        video = self._video_for_mix(snap, display=True)
+        if not video and not self._dj.video_id:
+            return None
+        reading = self._dj_recognition
+        duration = snap.duration
+        previous = self._loading.snapshot
+        # Chrome drops the video ID while pausing, seeking or resampling. Keep
+        # the existing display only. Controls still require _video_for_mix.
+        if (not video and snap.ok and not snap.session_ambiguous and self._loading.mix
+                and snap.playback_key() == previous.playback_key()
+                and (not snap.duration or abs(snap.duration - previous.duration) <= 1)
+                and (self._library_request or {}).get("source", "") in ("", "youtube")):
+            video = self._dj.video_id
+            reading = self._dj.reading
+            duration = duration or previous.duration
+        previous_candidate = self._dj.candidate
+        mix = self._dj.observe(video, snap.title, duration, snap.live_position(),
+                               self._dj_chapters, reading, channel=snap.artist,
+                               tagged=self._dj_tagged)
+        candidate = self._dj.candidate
+        if candidate and candidate is not previous_candidate and artwork.available():
+            self._dj.prepare_covers(candidate, max(600, self._thumb_size * 4),
+                                    self._shape_gen, self._art_builder())
+        return mix
 
     def _paste_mix(self):
         if self._demo:
@@ -3355,6 +3389,7 @@ class Overlay:
         identity = self._browser_source.identity_for(snap) if self._browser_source else None
         self._dj_chapters = getattr(identity, "chapters", "")
         self._dj_recognition = getattr(identity, "recognition", None)
+        self._dj_tagged = getattr(identity, "dj_set", False)
         try:
             self._library_request = playback_request(snap, identity)
         except ValueError:
@@ -3396,15 +3431,8 @@ class Overlay:
         if self._demo and not preview:
             self._demo = None
         snap, mix = preview or (self.reader.snapshot, None)
-        video = self._video_for_mix(snap, display=True)
-        if not preview and self._dj and (video or self._dj.video_id):
-            previous_candidate = self._dj.candidate
-            mix = self._dj.observe(video, snap.title, snap.duration, snap.live_position(),
-                                   self._dj_chapters, self._dj_recognition)
-            candidate = self._dj.candidate
-            if candidate and candidate is not previous_candidate and artwork.available():
-                self._dj.prepare_covers(candidate, max(600, self._thumb_size * 4),
-                                        self._shape_gen, self._art_builder())
+        if not preview and self._dj:
+            mix = self._observe_mix(snap)
         if mix:
             if (mix is not self._loading.mix or snap.playback_key() != self._fetching_key
                     or (self._shown is self._loading and self.track_key != mix.key)):
