@@ -564,7 +564,7 @@ class Overlay:
         self.track_key = ""
         self.fetch_gen = 0
         self._workers = TrackWorkers()
-        self._dj = dj.Player() if os.getenv("LYRICA_DJ_SETS") != "0" else None
+        self._dj = dj.Player(self._library) if os.getenv("LYRICA_DJ_SETS") != "0" else None
         self.offset = 0.0 if self._library else config.saved_offset()
         self.line_index = -1
 

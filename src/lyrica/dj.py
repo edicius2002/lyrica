@@ -1,13 +1,14 @@
 """YouTube DJ sets. Keep the player's clock and identity separate from each song."""
 import json
 import logging
+import os
 import re
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from lyrica import artwork, config, dj_catalog, youtube
+from lyrica import artwork, config, dj_cache, dj_catalog, youtube
 from lyrica.artist_names import release_artist_relation
 from lyrica.browser_source import Recognition
 from lyrica.dj_history import history
@@ -140,6 +141,12 @@ def parse(text: str, duration: float, *, set_title: str = "") -> list[Segment]:
             at = int(match[1]) * 60 + int(match[2]) + int(match[3]) / 75
             label = f"{artist} - {title}"
         else:
+            # Pasted table rows can include a track number and a trailing label.
+            fields = line.split("\t")
+            if len(fields) >= 4 and fields[0].isdigit():
+                fields = fields[1:]
+            if len(fields) >= 3 and re.fullmatch(_TIME, fields[0]):
+                line = f"{fields[0]} {fields[1].strip()} - {fields[2].strip()}"
             line = re.sub(r"^(?:\d+[.)]|[-*\u2022\u25b6])\s*", "", line)
             if match := re.fullmatch(rf"\[?({_TIME})\]?\s+(.+)", line):
                 stamp, label = match.groups()
@@ -226,7 +233,7 @@ def likely_set(title: str, duration: float, channel: str = "", *, tagged: bool =
                           r"(?:\bat\b|[@|]).*\b20\d\d\b", title)))
 
 
-def _automatic(video_id, title, duration, chapters, as_set):
+def _automatic(video_id, title, duration, chapters, as_set, library):
     if duration < 300 or _NON_MUSIC.search(title):
         return []
     known = dj_catalog.bundled(video_id, duration)
@@ -243,21 +250,65 @@ def _automatic(video_id, title, duration, chapters, as_set):
         return parse(known, duration)
     if not likely:
         return []
-    description = youtube.description_for(video_id)
-    public_title = ""
-    if not description and duration >= 1200:
-        description, public_title = dj_catalog.video_info(video_id, duration)
+    public = duration >= 1200 and os.getenv("LYRICA_DJ_PUBLIC_LISTS") != "0"
+    profile = "public"
+    if youtube.api_key():
+        profile = "api" if os.getenv("LYRICA_DJ_COMMENTS") == "0" else "comments"
+    key = dict(video=video_id, seconds=round(duration), profile=profile)
+    # Disabled public lookups must also avoid sending the video to the Pi.
+    shared = library if public else None
+    cacheable = public or profile != "public"
+    if cacheable:
+        cached = dj_cache.read(key, shared)
+        if cached is not None:
+            return [Segment(start, min(end, duration), artist, name)
+                    for start, end, artist, name in cached if start < duration]
+    songs, complete = _lookup_listing(video_id, title, duration, public)
+    if cacheable and (songs or complete):
+        dj_cache.save(key, songs, shared)
+    return songs
+
+
+def _comment_tracks(text, duration, title):
+    # Each comment stands on its own. Ignore contacts, prose and external links.
+    lines = [line for line in text.splitlines() if "@" not in line and "://" not in line]
+    songs = parse("\n".join(lines), duration, set_title=title)
+    credits = {(fold(s.artist), fold(s.title)) for s in songs
+               if s.artist and s.title and s.end - s.start >= 30}
+    if len(credits) < 3:
+        return []
+    return songs
+
+
+def _lookup_listing(video_id, title, duration, public):
+    metadata = (dj_cache.metadata(video_id, duration, "api", lambda: youtube.metadata_for(video_id))
+                if youtube.api_key() else youtube.metadata_for(video_id))
+    complete = metadata is not None
+    description, public_title = metadata or ("", "")
+    if not description and not public_title and public:
+        description, public_title = dj_cache.metadata(
+            video_id, duration, "page", lambda: dj_catalog.video_info(video_id, duration))
     songs = parse(description, duration, set_title=title)
     if len({(s.artist, s.title) for s in songs if s.title}) >= 3:
-        return songs
-    if duration >= 1200:
+        return songs, True
+    if metadata is not None:
+        for page in youtube.comment_pages(video_id):
+            if page is None:
+                complete = False
+                break
+            best = max((_comment_tracks(text, duration, title) for text in page),
+                       key=lambda rows: sum(bool(song.title) for song in rows), default=[])
+            if best:
+                return best, True
+    if public:
         primary, extra = dj_catalog.public(video_id, duration, public_title)
-        first = _public_tracks(primary, duration)
-        second = _public_tracks(extra, duration)
+        complete = complete and primary is not None and extra is not None and bool(public_title)
+        first = _public_tracks(primary or "", duration)
+        second = _public_tracks(extra or "", duration)
         if len({(s.artist, s.title) for s in second if s.title}) < 3:
-            return first
-        return _complete_list(first, second)
-    return []
+            return first, complete
+        return _complete_list(first, second), complete
+    return [], complete
 
 
 def _public_tracks(text, duration):
@@ -316,7 +367,7 @@ def _complete_list(first, second):
 
 
 def load(video_id: str, title: str, duration: float, chapters: str = "", *,
-         as_set: bool = False) -> list[Segment]:
+         as_set: bool = False, library=None) -> list[Segment]:
     """Local imports win. Only ask for public metadata on likely DJ videos."""
     if not _VIDEO.fullmatch(video_id) or not 0 < duration < 86400:
         return []
@@ -328,7 +379,7 @@ def load(video_id: str, title: str, duration: float, chapters: str = "", *,
         if local or data.get("tracklist"):
             songs = parse(local or data["tracklist"], duration, set_title=title if local else "")
         else:
-            songs = _automatic(video_id, title, duration, chapters, as_set)
+            songs = _automatic(video_id, title, duration, chapters, as_set, library)
         if data:
             songs = _merge(video_id, duration, songs, data)
         if songs and songs[0].start > 0:
@@ -438,7 +489,8 @@ class _Cover:
 class Player:
     """One bounded worker pool per overlay, independent of song changes in a set."""
 
-    def __init__(self):
+    def __init__(self, library=None):
+        self.library = library
         self.workers = TrackWorkers()
         saved = config.settings().get("dj_sets", [])
         if not isinstance(saved, list):
@@ -670,7 +722,8 @@ class Player:
             self.chapters = chapters
             as_set = bool(self.searching or self.unlisted)
             self.workers.submit("set", lambda _: WorkerResult(
-                0, "set", load(video_id, title, duration, chapters, as_set=as_set)))
+                0, "set", load(video_id, title, duration, chapters, as_set=as_set,
+                               library=self.library)))
 
     def observe(self, video_id: str, title: str, duration: float, at: float,
                 chapters: str = "", recognition: Recognition | str | None = None, *,

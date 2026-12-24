@@ -49,7 +49,7 @@ def test_description_tag_can_arrive_late_and_disappear(overlay, monkeypatch, tmp
 
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(app.artwork, "available", lambda: False)
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: "")
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: ("", ""))
     monkeypatch.setattr(overlay, "_dj", dj.Player())
     monkeypatch.setattr(overlay, "_library_sample", None)
     monkeypatch.setattr(overlay, "_browser_source",

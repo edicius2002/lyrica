@@ -125,7 +125,7 @@ def test_unseen_set_from_music_chapters_without_catalog(title, monkeypatch, tmp_
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(dj_catalog, "_SETS", {})
     monkeypatch.setattr(dj_catalog, "public", lambda *_: pytest.fail("unexpected lookup"))
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: pytest.fail("unneeded lookup"))
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: pytest.fail("unneeded lookup"))
     text = "▶ 0:00 A - North\n02. [4:10] B - South\n10:15 C - Sun\n15:00 D - Moon"
     assert len(dj.load(VIDEO, title, 1200, text)) == 4
     for rejected in ["Mix tutorial", "DJ podcast", "B2B interview", "Gaming festival gameplay"]:

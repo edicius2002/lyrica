@@ -4,7 +4,11 @@
 
 ## Tracklist selection
 
-Lyrica considers local imports, playback chapters, bundled lists, and timestamped descriptions. The Chrome companion reads chapter data and timed description entries for the current video. The optional YouTube Data API integration can retrieve descriptions separately.
+Local imports, playback chapters and bundled lists take priority. Lyrica then checks the local cache and, when configured, the private library. A new chapter list can replace an empty search result while a set is playing.
+
+The [YouTube Data API](https://developers.google.com/youtube/data/getting-started) is optional. Enable it in your Google Cloud project, restrict a personal API key to YouTube Data API v3 and set `LYRICA_YOUTUBE_KEY` in the desktop application's private `.env` file. Restart Lyrica. Keep the key out of the extension, repository and library database.
+
+For an identified set, Lyrica uses the confirmed video ID directly. One `videos.list` request retrieves its title and description. If the description lacks three distinct credits, Lyrica can check up to two pages of 100 top-level [comments](https://developers.google.com/youtube/data/reference/rest/v3/commentThreads/list), ordered by relevance. Each candidate list must come from one comment on that video and contain at least three distinct credits lasting 30 seconds or more. Lyrica stops at the first page with a usable list. These steps use at most three [quota units](https://developers.google.com/youtube/data/determine_quota_cost) per uncached lookup. DJ lookups do not require a text search. Without a key, the companion and public tracklist services still work.
 
 For videos of at least five minutes, Lyrica checks the title for DJ mixes, B2B performances, live sets, festivals and radio sessions. The Chrome companion also checks the current video's description for `#Set`, `#DJSet`, `#DJMix`, `#LiveSet` and `#FullSet`. It sends a yes/no signal for these tags alongside any timed entries. The description itself stays in Chrome.
 
@@ -14,7 +18,12 @@ Bundled examples include Boiler Room London, Malugi at Awakenings, MCR-T at Hung
 
 For a likely set of at least 20 minutes with insufficient metadata, Lyrica can check the public YouTube page. It verifies the ID and duration before accepting data. The parser supports [explicit time ranges](https://www.youtube.com/watch?v=ihSEfhrt_Dg) and can infer title-first credits when the set artist consistently appears on the right.
 
-If the available listing remains insufficient, Lyrica can query [WhatsTheID](https://whatstheid.com/) with the video ID and [SetDigger](https://www.setdigger.com/) with the verified public title in parallel. Each service receives the connection IP address. Without a verified title, only an existing local SetDigger entry is eligible.
+If a set of at least 20 minutes still lacks a list, Lyrica checks two services in parallel. Each service receives the connection IP address.
+
+- [WhatsTheID MCP](https://whatstheid.com/developers/mcp) accepts the video ID. Lyrica requires the matching ID and duration and uses only verified identifications with exact timestamps.
+- [SetDigger](https://www.setdigger.com/claude/) receives a lookup based on the verified public title. If the direct listing is missing, the MCP search can suggest up to three other pages. Only a timed listing bound to the exact video qualifies. Untimed preview tracks cannot establish a position.
+
+The built-in MCP client makes read-only calls. It needs no AI subscription, model, paid scan or service login. Lyrica limits each provider to 10 calls per minute and 100 per hour per process. Multiple devices may share a provider's IP limit. A rate limit delays further calls to that provider. Shazam remains a separate manual action.
 
 For [Intercell](https://www.youtube.com/watch?v=VTfAxGkQi0o), the [SetDigger listing](https://www.setdigger.com/setlists/funk-tribu-b2b-pegassi-at-intercell-klokgebouw-2025) identifies the exact video. Lyrica excludes related videos and requires three distinct credits from SetDigger. The more complete list supplies the timeline. The other source can fill gaps with entries that start inside them. Isolated supplementary marks expire after three minutes.
 
@@ -35,17 +44,27 @@ The default root is `%LOCALAPPDATA%\Lyrica`. Use `LYRICA_CACHE_DIR` to configure
 | --- | --- |
 | `dj/<id>.heard.json` | Up to 384 confirmed pairs, track credits, video duration, and save time. Entries older than 30 days are ignored. |
 | `dj/<id>.setdigger.json` | Public listing reusable for seven days for the same video ID and duration. |
+| `dj/listings.sqlite` | Public track intervals, YouTube titles and timed description lines for seven days. Completed searches without a list expire after six hours. |
 | `dj/<id>.sync.json` | Optional recording positions from audio indexing. Online recognition preserves imported lists and existing indexes. |
 | `cache` and `covers` | Lyrics and artwork. |
 | `settings.json` | Local offsets for individual appearances and video IDs tagged as sets with `Ctrl` + `M`. |
 
 The recognition history contains metadata and timing evidence. Lyrica does not persist the captured audio or fingerprints. To remove the history for a video, close Lyrica and remove its `.heard.json` file. DJ history and per-occurrence offsets remain local when the [shared library](pi-library.md) is enabled.
 
+## Private library cache
+
+Update and restart the [library service](pi-library.md) on the Pi to enable sharing. The service creates its SQLite table on first use. The desktop reads and writes through authenticated `POST` and `PUT` requests to `/v1/dj-listings`. Older servers and offline connections fall back to local lookups. Each entry is scoped to a YouTube ID, rounded duration and lookup configuration. Reuse preserves the original expiry. Expired rows are ignored and removed during later writes.
+
+Only public artist names, titles and time intervals accompany the cache key and expiry. Raw comments, YouTube descriptions, keys, manual imports, tags, offsets, audio and fingerprints stay out of the shared DJ cache. Only use trusted devices with the private library token.
+
 ## Controls
 
 | Setting or action | Effect |
 | --- | --- |
-| `LYRICA_DJ_PUBLIC_LISTS=0` | Disable public page lookups. A separately configured YouTube Data API key remains independent. |
+| `LYRICA_DJ_PUBLIC_LISTS=0` | Disable public page lookups, MCP and DJ library sharing. A separately configured YouTube Data API key remains independent. |
+| `LYRICA_DJ_COMMENTS=0` | Skip comment queries while retaining YouTube metadata lookup. |
+| `LYRICA_DJ_MCP=0` | Use the original public listing pages without MCP. |
+| `LYRICA_DJ_SHARED_CACHE=0` | Keep public DJ listings local even when the library is configured. |
 | `LYRICA_DJ_HISTORY=0` | Disable recognition history reads and writes. |
 | `LYRICA_DJ_SETS=0` | Disable desktop DJ mode. |
 | Select the active Chrome extension again | Stop audio recognition for the selected video. |

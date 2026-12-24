@@ -34,11 +34,10 @@ logger = logging.getLogger(__name__)
 
 SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
 VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
+COMMENTS_URL = "https://www.googleapis.com/youtube/v3/commentThreads"
 HEADERS = {"User-Agent": "lyrica/0.2.7 (personal overlay)"}
 
-# How many candidates the length check gets to choose between. A search costs a
-# hundred quota units against a free allowance of ten thousand a day, so the
-# limit that matters is the number of searches, not their width.
+# Text searches have a separate daily quota. DJ lookups already know the ID.
 CANDIDATES = 5
 
 # How far a candidate's length may be from the session's before it is refused.
@@ -74,10 +73,15 @@ def _path(key: str) -> Path:
 
 def _get(url: str, params: dict) -> dict | None:
     try:
-        r = requests.get(url, params=params, headers=HEADERS, timeout=8)
+        r = requests.get(url, params=params, headers=HEADERS, timeout=8, allow_redirects=False)
+        if r.status_code == 403 and url == COMMENTS_URL:
+            errors = r.json().get("error", {}).get("errors", [])
+            if any(e.get("reason") == "commentsDisabled" for e in errors):
+                return {"items": []}
         r.raise_for_status()
-        return r.json()
-    except (requests.RequestException, ValueError):
+        result = r.json()
+        return result if isinstance(result, dict) and r.status_code == 200 else None
+    except (requests.RequestException, ValueError, AttributeError, TypeError, RecursionError):
         # Deliberately quiet about the response: a rejected key comes back in
         # the body, and this goes to a log file.
         logger.debug("youtube lookup failed")
@@ -136,14 +140,53 @@ def video_id_for(title: str, duration: float) -> str | None:
     return best
 
 
-def description_for(video_id: str) -> str:
-    """Public chapter text of the video confirmed by the browser companion."""
+def metadata_for(video_id: str) -> tuple[str, str] | None:
+    """Public description and title for a confirmed ID. None is a failed request."""
     key = api_key()
     if not key or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-        return ""
+        return "", ""
     reply = _get(VIDEOS_URL, {"part": "snippet", "id": video_id,
-                              "fields": "items(id,snippet(description))", "key": key})
-    for item in (reply or {}).get("items", []):
-        if item.get("id") == video_id:
-            return item.get("snippet", {}).get("description") or ""
-    return ""
+                              "fields": "items(id,snippet(title,description))", "key": key})
+    if not reply or not isinstance(reply.get("items"), list):
+        return None
+    for item in reply["items"]:
+        if isinstance(item, dict) and item.get("id") == video_id:
+            snippet = item.get("snippet")
+            if isinstance(snippet, dict):
+                text, title = snippet.get("description", ""), snippet.get("title", "")
+                if isinstance(text, str) and isinstance(title, str):
+                    return text[:24000], title[:250]
+    return "", ""
+
+
+def comment_pages(video_id: str):
+    """At most 200 public top-level comments. No authors, replies or stored raw text."""
+    key = api_key()
+    if (not key or os.getenv("LYRICA_DJ_COMMENTS") == "0"
+            or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id)):
+        return
+    params = {"part": "snippet", "videoId": video_id, "key": key,
+              "order": "relevance", "textFormat": "plainText", "maxResults": 100,
+              "fields": ("nextPageToken,items(snippet(videoId,"
+                         "topLevelComment(snippet(textDisplay))))")}
+    for _ in range(2):
+        page = _get(COMMENTS_URL, params)
+        if not page or not isinstance(page.get("items"), list):
+            yield None
+            return
+        candidates = []
+        for item in page["items"][:100]:
+            try:
+                snippet = item["snippet"]
+                if snippet["videoId"] != video_id:
+                    continue
+                text = snippet["topLevelComment"]["snippet"]["textDisplay"]
+                if isinstance(text, str) and text.count(":") >= 3:
+                    candidates.append(text[:10000])
+            except (KeyError, TypeError):
+                continue
+        yield candidates
+        token = page.get("nextPageToken")
+        if not isinstance(token, str) or not 0 < len(token) <= 1024:
+            return
+        params = dict(params, pageToken=token)

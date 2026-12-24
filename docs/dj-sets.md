@@ -58,6 +58,8 @@ Press `Enter` to align the first line with the current position. Selecting a lin
 
 Copy a timed list and press `Ctrl` + `V` with the overlay focused on an identified video. Lyrica reads the clipboard on that command and keeps the pasted list in memory.
 
+For a list you have permission to copy from a site such as 1001Tracklists or MixMachina, you can also paste tab-separated columns in the order time, artist, title. A leading track number and a trailing label are optional. Each row needs its own start time. Lyrica does not need a login or an automated request to that site.
+
 For reuse, save a UTF-8 file at `%LOCALAPPDATA%\Lyrica\dj\VIDEO_ID.txt`. Replace `VIDEO_ID` with the eleven characters after `watch?v=`. If `LYRICA_CACHE_DIR` is set, use its `dj` subdirectory. A single-file `VIDEO_ID.cue` with `PERFORMER`, `TITLE`, and `INDEX 01` for each track is also supported.
 
 ```text

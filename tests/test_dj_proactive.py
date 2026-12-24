@@ -17,7 +17,7 @@ def offline(tmp_path, monkeypatch):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("LYRICA_DJ_PUBLIC_LISTS", "0")
     monkeypatch.delenv("LYRICA_DJ_HISTORY", raising=False)
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: "")
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: ("", ""))
 
 
 def test_report_distinguishes_pending_hit_and_consistent_windows():
@@ -169,6 +169,8 @@ def test_adjacent_release_annotations_in_public_lists_are_one_occurrence(monkeyp
 8:12 Karish - Drowning (Guest Remix)
 10:00 Artist - unreleased
 11:00 Pegassi - Spectral Bells"""
+    monkeypatch.setenv("LYRICA_DJ_PUBLIC_LISTS", "1")
+    monkeypatch.setattr(dj_catalog, "video_info", lambda *_: ("", "DJ set"))
     monkeypatch.setattr(dj_catalog, "public", lambda *_: ("", text))
     songs = dj.load(VIDEO, "DJ Set", 1800)
     assert [(s.start, s.end, s.title) for s in songs] == [

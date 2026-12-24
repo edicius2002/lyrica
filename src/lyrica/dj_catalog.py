@@ -6,13 +6,12 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 import requests
 
-from lyrica import config
+from lyrica import config, dj_mcp
 from lyrica.sessions import Snapshot
 
 logger = logging.getLogger(__name__)
@@ -132,7 +131,6 @@ def _video_info(page, video, duration):
         return "", ""
 
 
-@lru_cache(maxsize=32)
 def _watch_info(video, duration):
     # Read only public page metadata, without cookies, redirects or media requests.
     with requests.get("https://www.youtube.com/watch", params={"v": video},
@@ -196,18 +194,15 @@ def _parse_setdigger(page, video, duration):
     return ""
 
 
-@lru_cache(maxsize=32)
-def _setdigger(video, duration, title):
-    # Derive the slug from public YouTube metadata, never from the window caption.
-    slug = re.sub("[^a-z0-9]+", "-", title.lower()).strip("-")
-    if not slug:
-        return ""
+def _setdigger_page(video, duration, slug):
     try:
         with requests.get("https://www.setdigger.com/setlists/" + slug,
                           timeout=(3, 6), allow_redirects=False, stream=True,
                           headers={"User-Agent": "Lyrica DJ prototype"}) as reply:
-            if reply.status_code != 200:
+            if reply.status_code == 404:
                 return ""
+            if reply.status_code != 200:
+                return None
             page = bytearray()
             for block in reply.iter_content(32768):
                 page.extend(block)
@@ -216,7 +211,24 @@ def _setdigger(video, duration, title):
             return _parse_setdigger(page.decode("utf-8"), video, duration)
     except (requests.RequestException, ValueError, OSError):
         logger.info("DJ SetDigger unavailable")
-        return ""
+        return None
+
+
+def _setdigger(video, duration, title):
+    # Only public YouTube metadata may be sent to a third-party search.
+    slug = re.sub("[^a-z0-9]+", "-", title.lower()).strip("-")
+    rows = _setdigger_page(video, duration, slug) if slug else ""
+    if rows != "" or os.getenv("LYRICA_DJ_MCP") == "0":
+        return rows
+    candidates = dj_mcp.setdigger_slugs(title)
+    if candidates is None:
+        return None
+    for candidate in candidates:
+        if candidate != slug:
+            rows = _setdigger_page(video, duration, candidate)
+            if rows != "":
+                return rows
+    return ""
 
 
 class _Listing(HTMLParser):
@@ -269,8 +281,10 @@ def _timed_rows(rows, duration):
     return "\n".join(lines)
 
 
-@lru_cache(maxsize=32)
 def _public(video, duration):
+    if os.getenv("LYRICA_DJ_MCP") != "0":
+        rows = dj_mcp.whats_rows(video, duration)
+        return _timed_rows(rows, duration) if rows is not None else None
     host = "whatstheid.com"
     path = f"/mix/youtube/{video}"
     url = "https://" + host + path
@@ -285,8 +299,10 @@ def _public(video, duration):
                         return ""
                     url = response.headers["Location"]
                     continue
-                if response.status_code != 200:
+                if response.status_code == 404:
                     return ""
+                if response.status_code != 200:
+                    return None
                 page = bytearray()
                 for block in response.iter_content(32768):
                     page.extend(block)
@@ -295,7 +311,7 @@ def _public(video, duration):
                 return _parse_page(page.decode("utf-8"), duration)
     except (requests.RequestException, ValueError, OSError):
         logger.info("DJ public listing unavailable")
-    return ""
+    return None
 
 
 def _additional(video, duration, title):

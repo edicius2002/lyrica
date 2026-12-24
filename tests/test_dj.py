@@ -91,9 +91,9 @@ def test_auto_mix_requires_evidence_and_valid_video_id(monkeypatch, tmp_path):
 
     def describe(key):
         calls.append(key)
-        return chapters
+        return chapters, ""
 
-    monkeypatch.setattr(dj.youtube, "description_for", describe)
+    monkeypatch.setattr(dj.youtube, "metadata_for", describe)
     assert not dj.load("../bad", "DJ set", 900)
     assert not dj.load(VIDEO, "Camera setup", 900)
     assert not calls
@@ -124,7 +124,7 @@ def test_indexed_recording_is_used_without_a_published_tracklist(tmp_path, monke
     data = {"tracklist": "1:00 Mar - Viento\n2:00 ID - ID",
             "anchors": {song.key(VIDEO): [[65, 40], [85, 60.8]]}}
     (dj.directory() / f"{VIDEO}.sync.json").write_text(json.dumps(data))
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: pytest.fail("unneeded API call"))
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: pytest.fail("unneeded API call"))
     items = dj.load(VIDEO, title, 1000)
     assert not items[0].title and not items[2].title
     assert items[1].position(90) == pytest.approx(66)
@@ -150,20 +150,20 @@ def test_youtube_only_returns_the_description_of_the_requested_video(monkeypatch
     monkeypatch.setattr(dj.youtube, "_get", lambda *_: {"items": [
         {"id": "other", "snippet": {"description": "not ours"}},
         {"id": VIDEO, "snippet": {"description": "our chapters"}}]})
-    assert dj.youtube.description_for(VIDEO) == "our chapters"
-    assert not dj.youtube.description_for("other")
+    assert dj.youtube.metadata_for(VIDEO) == ("our chapters", "")
+    assert dj.youtube.metadata_for("other") == ("", "")
 
 
 def test_auto_mix_does_not_override_a_normal_song_with_three_generic_labels(monkeypatch, tmp_path):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: (
-        "0:00 Intro\n0:30 Camera - Setup\n1:20 ID - ID\n3:20 Outro"))
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: (
+        "0:00 Intro\n0:30 Camera - Setup\n1:20 ID - ID\n3:20 Outro", ""))
     assert not dj.load(VIDEO, "Mix tutorial", 900)
 
 
 def test_native_chapters_can_identify_a_set_without_sending_a_query(tmp_path, monkeypatch):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: pytest.fail("unneeded API call"))
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: pytest.fail("unneeded API call"))
     native = "0:00 A - Test\n02:00 B - Test\n5:30 C - Test"
     assert len(dj.load(VIDEO, "House DJ Set", 900, native)) == 3
     assert not dj.load(VIDEO, "Home movies", 900, native)
@@ -171,7 +171,7 @@ def test_native_chapters_can_identify_a_set_without_sending_a_query(tmp_path, mo
 
 def test_ranged_chapters_with_title_first_and_uncredited_gaps(monkeypatch, tmp_path):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: pytest.fail("unneeded lookup"))
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: pytest.fail("unneeded lookup"))
     rows = """00:00 - 01:00 North - Guest
     01:00 - 03:00 South - DJ Example
     37:10 - 41:00 CLUBHOUSE - MCR-T & Six Sex & Victoria
@@ -191,7 +191,7 @@ def test_likely_live_set_keeps_dj_card_without_a_list_and_accepts_late_chapters(
         monkeypatch, tmp_path):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: "")
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: ("", ""))
     monkeypatch.setenv("LYRICA_DJ_PUBLIC_LISTS", "0")
     p = dj.Player()
     try:
@@ -211,7 +211,7 @@ def test_likely_live_set_keeps_dj_card_without_a_list_and_accepts_late_chapters(
 
 def test_short_dj_set_keeps_card_when_search_finishes(monkeypatch, tmp_path):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: "")
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: ("", ""))
     player = dj.Player()
     try:
         def observe():
@@ -237,8 +237,8 @@ def test_short_dj_set_keeps_card_when_search_finishes(monkeypatch, tmp_path):
 ])
 def test_set_signals_reach_card_and_tracklist_search(title, channel, monkeypatch, tmp_path):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: (
-        "0:00 A - First\n2:00 B - Second\n4:00 C - Third"))
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: (
+        "0:00 A - First\n2:00 B - Second\n4:00 C - Third", ""))
     monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
     player = dj.Player()
     try:
@@ -263,7 +263,7 @@ def test_set_signals_exclude_spoken_content_and_individual_editions():
 
 def test_marked_set_survives_restart_without_a_list(monkeypatch, tmp_path):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: "")
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: ("", ""))
     player = dj.Player()
     try:
         assert player.observe(VIDEO, "Sunset", 900, 42) is None
@@ -289,7 +289,7 @@ def test_marked_set_survives_restart_without_a_list(monkeypatch, tmp_path):
 def test_late_chapters_do_not_restart_live_card(monkeypatch, tmp_path):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
-    monkeypatch.setattr(dj.youtube, "description_for", lambda _: "")
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: ("", ""))
     player = dj.Player()
     hit = dj.Recognition("A", "First", 40, 10)
     try:
