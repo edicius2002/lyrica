@@ -25,10 +25,16 @@ _TIME = r"(?:(?:\d{1,3}):)?\d{1,3}:[0-5]\d"
 _NON_MUSIC = re.compile(
     r"\b(?:podcast|tutorial|interview|entrevista|walkthrough|gameplay|documentary|"
     r"masterclass|audiobook|webinar|product review|reaction|how to)\b", re.IGNORECASE)
-_MIX = re.compile(r"\b(?:dj[\s-]*(?:set|mix)|mega\s*(?:mix|mashup)|mix|mashup|"
+_MIX = re.compile(r"\b(?:dj[\s-]*(?:set|mix)|mega\s*(?:mix|mashup)|mashup|"
                   r"b2b|back to back|live (?:at|from)|radio show|guest mix|set completo|"
-                  r"boiler room|festival|full set|live set|sesión|session|nonstop|enganchados)\b",
+                  r"boiler room|festival|(?:full|live)[\s-]*set|sesi[oó]n|session|nonstop|"
+                  r"enganchados|set en vivo|set de dj)\b|#set\b|\[\s*set\s*\]|\(\s*set\s*\)",
                   re.IGNORECASE)
+_SET_CHANNELS = {"boiler room", "hor berlin", "intercell", "awakenings", "hungry4",
+                 "cercle", "mixmag", "tomorrowland", "kiosk radio", "f2f digital tv", "amebe"}
+_SET_EVENT = re.compile(r"\b(?:intercell|h[oö]r berlin|awakenings|tomorrowland|kiosk radio|"
+                        r"f2f|face 2 face|fun club by exil)\b",
+                        re.IGNORECASE)
 _SKIP = {"id", "unknown", "?", "???", "intro", "outro", "sponsor", "interview", "ad"}
 _VERSION = re.compile(r"\b(?:remix|mix|edit|version|live|acoustic|extended|dub|"
                       r"acapella|instrumental|bootleg|rework|mashup|radio)\b", re.IGNORECASE)
@@ -204,16 +210,27 @@ def _merge(video_id, duration, songs, data):
     return result
 
 
-def likely_set(title: str, duration: float) -> bool:
-    return duration >= 300 and not _NON_MUSIC.search(title) and bool(_MIX.search(title) or (
-        duration >= 1200 and re.search(r"(?i)(?:\bat\b|[@|]).*\b20\d\d\b", title)))
+def likely_set(title: str, duration: float, channel: str = "", *, tagged: bool = False) -> bool:
+    if duration < 300 or _NON_MUSIC.search(title):
+        return False
+    if tagged or _MIX.search(title):
+        return True
+    # Don't mistake an individual recording's edition for a full mix.
+    if re.search(r"(?i)\bmix\b", title) and not re.search(
+            r"(?i)\b(?:original|extended|club|radio|dub|vocal|instrumental) mix\b", title):
+        return True
+    # Event channels also publish short clips of individual performances.
+    return duration >= 1200 and (
+        fold(channel) in _SET_CHANNELS or bool(_SET_EVENT.search(title))
+        or bool(re.search(r"(?i)\b(?:techno|house|trance|hardstyle|reggaeton|vinyl) set\b|"
+                          r"(?:\bat\b|[@|]).*\b20\d\d\b", title)))
 
 
-def _automatic(video_id, title, duration, chapters):
+def _automatic(video_id, title, duration, chapters, as_set):
     if duration < 300 or _NON_MUSIC.search(title):
         return []
     known = dj_catalog.bundled(video_id, duration)
-    likely = likely_set(title, duration)
+    likely = as_set or likely_set(title, duration)
     songs = parse(chapters, duration, set_title=title)
     credits = {(fold(s.artist), fold(s.title)) for s in songs if s.title}
     # Unlabelled uploads need a credible sequence of music-length chapters.
@@ -298,7 +315,8 @@ def _complete_list(first, second):
     return result
 
 
-def load(video_id: str, title: str, duration: float, chapters: str = "") -> list[Segment]:
+def load(video_id: str, title: str, duration: float, chapters: str = "", *,
+         as_set: bool = False) -> list[Segment]:
     """Local imports win. Only ask for public metadata on likely DJ videos."""
     if not _VIDEO.fullmatch(video_id) or not 0 < duration < 86400:
         return []
@@ -310,7 +328,7 @@ def load(video_id: str, title: str, duration: float, chapters: str = "") -> list
         if local or data.get("tracklist"):
             songs = parse(local or data["tracklist"], duration, set_title=title if local else "")
         else:
-            songs = _automatic(video_id, title, duration, chapters)
+            songs = _automatic(video_id, title, duration, chapters, as_set)
         if data:
             songs = _merge(video_id, duration, songs, data)
         if songs and songs[0].start > 0:
@@ -422,6 +440,11 @@ class Player:
 
     def __init__(self):
         self.workers = TrackWorkers()
+        saved = config.settings().get("dj_sets", [])
+        if not isinstance(saved, list):
+            saved = []
+        self.tagged = {v for v in saved if isinstance(v, str) and _VIDEO.fullmatch(v)}
+        self._signals = None
         self._covers = {}
         self.disk = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dj-history")
         self.history_job = None
@@ -444,6 +467,7 @@ class Player:
 
     def reset(self):
         self.workers.new_track()
+        self._signals = None
         self._covers.clear()
         self.history_job = self.candidate = self.replay = None
         self.heard = []
@@ -452,6 +476,15 @@ class Player:
         self.index = None
         self.pending.clear()
         self.live = self.reading = self.searching = self.unlisted = None
+
+    def toggle_tag(self, video_id: str) -> None:
+        """Toggle a local override for this video only. Removing it restores detection."""
+        if not _VIDEO.fullmatch(video_id):
+            return
+        self.tagged.symmetric_difference_update({video_id})
+        config.save_setting("dj_sets", sorted(self.tagged))
+        if self.video_id == video_id and not self.slots:
+            self.reset()
 
     def import_text(self, video_id, duration, text):
         """A deliberate paste replaces this set in memory until the video changes."""
@@ -622,12 +655,28 @@ class Player:
             self._lookup(self.live, "live")
         return self.live
 
-    def observe(self, video_id: str, title: str, duration: float, at: float,
-                chapters: str = "", recognition: Recognition | str | None = None) -> Slot | None:
-        if video_id != self.video_id or (chapters and chapters != self.chapters
-                                         and not self.slots):
-            self.reset()
+    def _check_listing(self, title, duration, channel, tagged, chapters):
+        """A late tag or chapter list can upgrade the card without restarting live audio."""
+        video_id = self.video_id
+        signals = title, channel, duration, tagged
+        refresh = self._signals is None or (chapters and chapters != self.chapters)
+        if signals != self._signals and not (self.searching or self.unlisted):
+            if video_id in self.tagged or likely_set(title, duration, channel, tagged=tagged):
+                self.searching = Slot(f"dj/{video_id}/search", Segment(0, duration, "", ""),
+                                      ready=True, status="Finding track...")
+                refresh = True
+        self._signals = signals
+        if refresh:
             self.chapters = chapters
+            as_set = bool(self.searching or self.unlisted)
+            self.workers.submit("set", lambda _: WorkerResult(
+                0, "set", load(video_id, title, duration, chapters, as_set=as_set)))
+
+    def observe(self, video_id: str, title: str, duration: float, at: float,
+                chapters: str = "", recognition: Recognition | str | None = None, *,
+                channel: str = "", tagged: bool = False) -> Slot | None:
+        if video_id != self.video_id:
+            self.reset()
             if _VIDEO.fullmatch(video_id) and duration > 0:
                 self.video_id = video_id
                 self.history_job = self.disk.submit(history, video_id, duration)
@@ -636,13 +685,10 @@ class Player:
                                   for s in self.pasted[1]]
                 else:
                     self.pasted = None
-                    if likely_set(title, duration):
-                        self.searching = Slot(f"dj/{video_id}/search", Segment(0, duration, "", ""),
-                                              ready=True, status="Finding track...")
-                    self.workers.submit("set", lambda _: WorkerResult(
-                        0, "set", load(video_id, title, duration, chapters)))
         if not self.video_id:
             return None
+        if not self.slots:
+            self._check_listing(title, duration, channel, tagged, chapters)
         for result in self.workers.drain():
             if result.kind.startswith("cover-"):
                 entry, data, art = result.value
@@ -652,9 +698,9 @@ class Player:
                 slot.lyrics = lyrics
                 slot.ready = True
             elif result.kind == "set":
-                if self.searching and not result.value and duration >= 1200:
-                    self.unlisted = Slot(f"dj/{video_id}/unlisted", self.searching.song,
-                                         ready=True, status="DJ set · No tracklist")
+                if self.searching and not result.value:
+                    self.unlisted = self.searching
+                    self.unlisted.status = "DJ set · No tracklist"
                 self.searching = None
                 self.slots = [Slot(s.key(video_id), s, ready=not s.title)
                               for s in result.value]

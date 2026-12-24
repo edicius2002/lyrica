@@ -127,16 +127,20 @@
     return "";
   }
 
-  function timedDescription(media, id) {
+  function videoDescription(media, id) {
     // Confine the scan to this video's own description, even during SPA navigation.
     const watch = media.closest("ytd-watch-flexy[video-id]");
     if (watch?.getAttribute?.("video-id") !== id) return;
     const description = watch.querySelector("#description-inline-expander #attributed-description-text")
       || watch.querySelector("#description-inline-expander #description-text");
+    return description?.textContent?.slice(0, 24000);
+  }
+
+  function timedDescription(media, description) {
     if (!description) return;
     const rows = [];
     let credits = 0;
-    for (const raw of description.textContent.slice(0, 24000).split(/\r?\n/)) {
+    for (const raw of description.split(/\r?\n/)) {
       const line = raw.trim().replace(/^(?:\d+[.)]|[-*\u2022\u25b6])\s*/, "");
       const match = line.match(/^\[?((?:\d{1,2}:)?\d{1,3}:[0-5]\d)\]?\s+(.+)$/);
       if (!match) continue;
@@ -151,14 +155,13 @@
     return credits >= 3 && result.length <= 12000 ? result : undefined;
   }
 
-  function chapters(media, metadata, id) {
-    if (!Number.isFinite(media.duration) || media.duration < 300) return;
+  function chapters(media, metadata, description) {
     // Prefer structured player chapters. Do not read captions or comments.
     let rows = metadata?.chapterInfo;
     if (!rows?.length) {
       rows = Array.from(media.textTracks || []).find(t => t.kind === "chapters")?.cues;
     }
-    if (!rows || rows.length < 3 || rows.length > 200) return timedDescription(media, id);
+    if (!rows || rows.length < 3 || rows.length > 200) return timedDescription(media, description);
     const lines = [];
     for (const row of rows) {
       if (!Number.isFinite(row.startTime) || row.startTime < 0 || row.startTime >= media.duration) return;
@@ -169,7 +172,7 @@
     }
     const result = lines.join("\n");
     if (lines.filter(l => /\s[-|\u2013\u2014/]\s/.test(l)).length < 3) {
-      return timedDescription(media, id) || (result.length <= 12000 ? result : undefined);
+      return timedDescription(media, description) || (result.length <= 12000 ? result : undefined);
     }
     return result.length <= 12000 ? result : undefined;
   }
@@ -192,12 +195,16 @@
       sample.idPosition = media.currentTime;
     }
     const confirmed = media.currentTime > sample.idPosition + 0.01 ? id : "";
+    const checkSet = confirmed && videoId(urlOf(location.href)) &&
+      Number.isFinite(media.duration) && media.duration >= 300;
+    const description = checkSet ? videoDescription(media, confirmed) : undefined;
     return {
       title,
       artist: text(session?.metadata?.artist),
       page: location.href,
       external_id: confirmed,
-      chapters: confirmed && videoId(urlOf(location.href)) ? chapters(media, session?.metadata, confirmed) : undefined,
+      chapters: checkSet ? chapters(media, session?.metadata, description) : undefined,
+      dj_set: /(?:^|\s)#(?:set|djset|djmix|liveset|fullset)\b/i.test(description || "") || undefined,
       position: media.currentTime,
       duration: media.duration > 0 && media.duration <= Number.MAX_SAFE_INTEGER ? media.duration : null
     };

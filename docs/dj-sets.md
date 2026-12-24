@@ -8,6 +8,10 @@ Lyrica displays the current track above the set title and video clock. The panel
 2. Play a YouTube set at normal speed in one audible tab. Expand the description if YouTube has truncated the tracklist.
 3. Check the source label on the card. Lyrica can identify a track from a list without capturing audio. For missing or uncertain entries, [enable audio recognition](#audio-recognition) for that video.
 
+If Lyrica misses a set, focus the panel while the YouTube video is playing and press `Ctrl` + `M`. Lyrica remembers the video ID locally. Press the same shortcut to remove the tag and restore automatic detection. The shortcut requires a confirmed video ID and leaves audio capture off unless you have already enabled it.
+
+The DJ card stays visible even when the tracklist search finds nothing. If Chrome briefly loses the ID during a pause or seek, the same playback session can keep its card. The retained display alone cannot authorize seeking, tagging or pasting a list.
+
 For an example, open [Boiler Room London at 1:04:24](https://www.youtube.com/watch?v=j6QqIbRPQ34&t=3864s). The bundled [MixMachina listing](https://www.mixmachina.com/set/marlon-hoffstadt-b2b-malugi-boiler-room-london-club-heart-br-j6QqIbRPQ34/) places *Reparations* by Yak between 1:04:20 and 1:09:10. Published timestamps can vary.
 
 For a local demonstration, focus Lyrica and press `Ctrl` + `D`. The 22-second sequence shows a search, a tracklist match, and a fictional track with synchronized lyrics. Press the shortcut again to exit early. The demonstration leaves playback and saved offsets unchanged. With Lyrica closed, run `Lyrica.exe --demo-dj` for the same sequence.

@@ -284,6 +284,13 @@ test("audible competitors, including muted tabs retained by Windows, prevent att
   await updated();
   assert.deepEqual(posted.at(-1).tabs, []);
   assert.equal(posted.at(-1).uncertain, true);
+  known.url = "https://www.youtube.com/watch?v=aaaaaaaaaaa";
+  reading = { page: known.url, external_id: "aaaaaaaaaaa", dj_set: true };
+  await updated();
+  assert.equal(posted.at(-1).tabs[0].dj_set, true);
+  audible.push(unknown);
+  await updated();
+  assert.equal(posted.at(-1).tabs[0].dj_set, undefined);
 });
 
 test("only confirmed YouTube videos relay public chapter titles, never links or captions", () => {
@@ -321,6 +328,15 @@ test("unseen sets relay only timed credits from the current YouTube description"
   const sample = p.read();
   assert.equal(sample.external_id, "65dLci0zbIw");
   assert.equal(sample.chapters, "0:00:00 Artist A - North\n4:12 Duo B – Amore\n9:02 Artist C - Endlessly (Remix)\n10:00 ID - ID\n11:10 ID - ID\n12:00 ID - ID");
+  desc.textContent = "A note #DJSetup";
+  assert.equal(p.read().dj_set, undefined);
+  for (const tag of ["#set", "#DJSet", "#DJMix", "#LiveSet", "#FullSet"]) {
+    desc.textContent = "A note " + tag;
+    assert.equal(p.read().dj_set, true);
+  }
+  assert.equal(JSON.stringify(p.read()).includes("A note"), false);
+  desc.textContent += "\n0:00 A - One\n2:00 B - Two\n4:00 C - Three";
   watch.getAttribute = () => "bbbbbbbbbbb";
   assert.equal(p.read().chapters, undefined);
+  assert.equal(p.read().dj_set, undefined);
 });

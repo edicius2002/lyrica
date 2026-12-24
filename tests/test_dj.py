@@ -209,6 +209,97 @@ def test_likely_live_set_keeps_dj_card_without_a_list_and_accepts_late_chapters(
         p.close()
 
 
+def test_short_dj_set_keeps_card_when_search_finishes(monkeypatch, tmp_path):
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(dj.youtube, "description_for", lambda _: "")
+    player = dj.Player()
+    try:
+        def observe():
+            return player.observe(VIDEO, "Sunset DJ Set", 900, 42)
+
+        observe()
+        wait_for(lambda: (observe(), player.searching is None)[1])
+        slot = observe()
+        assert slot and "No tracklist" in slot.status
+    finally:
+        player.close()
+
+
+@pytest.mark.parametrize("title,channel", [
+    ("CLOUDY F2F ADRIÁN MILLS F2F AZYR | FACE 2 FACE: ADE", "F2F DIGITAL TV"),
+    ("GALOPP | Fun Club by EXIL | Playground Edition in Zurich", "amebe"),
+    ("Sunset [SET]", ""),
+    ("Bajo el sol #DJSET", ""),
+    ("Sesion de verano", ""),
+    ("Noche en Lima", "HÖR BERLIN"),
+    ("Guest | Intercell", ""),
+    ("Sunrise", "Boiler Room"),
+])
+def test_set_signals_reach_card_and_tracklist_search(title, channel, monkeypatch, tmp_path):
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(dj.youtube, "description_for", lambda _: (
+        "0:00 A - First\n2:00 B - Second\n4:00 C - Third"))
+    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
+    player = dj.Player()
+    try:
+        def observe():
+            return player.observe(VIDEO, title, 1800, 42, channel=channel)
+
+        assert observe() is not None
+        assert wait_for(lambda: observe().song.title) == "First"
+    finally:
+        player.close()
+
+
+def test_set_signals_exclude_spoken_content_and_individual_editions():
+    assert not dj.likely_set("Guest interview", 3600, "Boiler Room")
+    assert not dj.likely_set("A - First (Extended Mix)", 380)
+    assert not dj.likely_set("Sunrise", 200, "Intercell")
+    assert not dj.likely_set("How to set up a camera", 1800)
+    assert not dj.likely_set("Sunrise", 1800, "Boiler Room Fans")
+    assert not dj.likely_set("Face to face meeting", 3600)
+    assert not dj.likely_set("F2F interview", 3600, "F2F DIGITAL TV")
+
+
+def test_marked_set_survives_restart_without_a_list(monkeypatch, tmp_path):
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(dj.youtube, "description_for", lambda _: "")
+    player = dj.Player()
+    try:
+        assert player.observe(VIDEO, "Sunset", 900, 42) is None
+        player.toggle_tag(VIDEO)
+        assert player.observe(VIDEO, "Sunset", 900, 42)
+    finally:
+        player.close()
+    player = dj.Player()
+    try:
+        def observe():
+            return player.observe(VIDEO, "Sunset", 900, 42)
+
+        observe()
+        wait_for(lambda: (observe(), player.searching is None)[1])
+        assert observe().status.endswith("No tracklist")
+        assert player.observe("abcdefghij0", "Sunset", 900, 42) is None
+        player.toggle_tag(VIDEO)
+        assert observe() is None
+    finally:
+        player.close()
+
+
+def test_late_chapters_do_not_restart_live_card(monkeypatch, tmp_path):
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
+    monkeypatch.setattr(dj.youtube, "description_for", lambda _: "")
+    player = dj.Player()
+    hit = dj.Recognition("A", "First", 40, 10)
+    try:
+        slot = player.observe(VIDEO, "DJ set", 900, 45, recognition=hit)
+        chapters = "0:00 A - First\n2:00 B - Second\n4:00 C - Third"
+        assert player.observe(VIDEO, "DJ set", 900, 46, chapters, hit) is slot
+    finally:
+        player.close()
+
+
 def test_public_video_description_requires_matching_id_and_duration():
     import json
 

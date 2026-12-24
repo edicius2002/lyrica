@@ -6,7 +6,9 @@
 
 Lyrica considers local imports, playback chapters, bundled lists, and timestamped descriptions. The Chrome companion reads chapter data and timed description entries for the current video. The optional YouTube Data API integration can retrieve descriptions separately.
 
-Signals include B2B performances, live sets, festivals, and radio sessions. For a generic title, chapter-based detection requires at least 15 minutes, three distinct artists, three distinct titles, and three intervals of 30 seconds to 15 minutes. The classifier excludes titles associated with interviews, tutorials, and podcasts.
+For videos of at least five minutes, Lyrica checks the title for DJ mixes, B2B performances, live sets, festivals and radio sessions. The Chrome companion also checks the current video's description for `#Set`, `#DJSet`, `#DJMix`, `#LiveSet` and `#FullSet`. It sends a yes/no signal for these tags alongside any timed entries. The description itself stays in Chrome.
+
+For videos of at least 20 minutes, matching channel names also count as evidence. These include Boiler Room, HÖR Berlin, Intercell, Awakenings, Hungry4, Cercle, Mixmag, Tomorrowland, Kiosk Radio, F2F DIGITAL TV and amebe. Automatic detection excludes titles associated with interviews, tutorials and podcasts. Without a title, channel or tag signal, chapter-based detection requires at least 15 minutes, three distinct artists, three distinct titles and three intervals of 30 seconds to 15 minutes.
 
 Bundled examples include Boiler Room London, Malugi at Awakenings, MCR-T at Hungry4, and Six Sex with MCR-T in Ibiza. For a known Chrome session without a video ID, an exact title and channel match with a duration within one second allows display and local adjustments. Seeking requires a confirmed ID.
 
@@ -35,7 +37,7 @@ The default root is `%LOCALAPPDATA%\Lyrica`. Use `LYRICA_CACHE_DIR` to configure
 | `dj/<id>.setdigger.json` | Public listing reusable for seven days for the same video ID and duration. |
 | `dj/<id>.sync.json` | Optional recording positions from audio indexing. Online recognition preserves imported lists and existing indexes. |
 | `cache` and `covers` | Lyrics and artwork. |
-| `settings.json` | Local offsets for individual appearances within a set. |
+| `settings.json` | Local offsets for individual appearances and video IDs tagged as sets with `Ctrl` + `M`. |
 
 The recognition history contains metadata and timing evidence. Lyrica does not persist the captured audio or fingerprints. To remove the history for a video, close Lyrica and remove its `.heard.json` file. DJ history and per-occurrence offsets remain local when the [shared library](pi-library.md) is enabled.
 

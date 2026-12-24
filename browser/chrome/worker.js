@@ -32,7 +32,10 @@ async function readTab(tab) {
       const { title, artist, duration, position } = reading;
       const external_id = reading.page === tab.url ? reading.external_id || "" : "";
       const tabData = { site, title, artist, duration, position, external_id };
-      if (site === "YouTube" && external_id && reading.chapters) tabData.chapters = reading.chapters;
+      if (site === "YouTube" && external_id) {
+        if (reading.chapters) tabData.chapters = reading.chapters;
+        if (reading.dj_set === true) tabData.dj_set = true;
+      }
       return tabData;
     }
   } catch {
@@ -72,9 +75,16 @@ async function publish(tabs, uncertain) {
   try {
     if (performance.now() >= legacyUntil) {
       // Only one unambiguous tab may contribute a bounded chapter list.
-      const basic = tabs.map(({ chapters, recognition, ...rest }) => rest);
-      const extra = !uncertain && tabs.length === 1 && (tabs[0].chapters || tabs[0].recognition);
+      const basic = tabs.map(({ chapters, recognition, dj_set, ...rest }) => rest);
+      const extra = !uncertain && tabs.length === 1 &&
+        (tabs[0].chapters || tabs[0].recognition || tabs[0].dj_set);
       let response = await send({ version: 2, client, sequence, tabs: extra ? tabs : basic, uncertain });
+      // Preserve chapters and recognition on desktops predating set tags.
+      if (response.status === 400 && extra && tabs[0].dj_set) {
+        const { dj_set, ...tab } = tabs[0];
+        tabs = [tab];
+        response = await send({ version: 2, client, sequence, tabs, uncertain });
+      }
       // An older desktop knows the four-field confirmed reading only.
       const reading = extra && tabs[0].recognition;
       if (response.status === 400 && (reading?.candidate || reading?.first)) {

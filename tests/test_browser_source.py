@@ -263,6 +263,17 @@ def test_shutdown_during_incomplete_post_closes_listener_and_discards_live_data(
         assert receiver.label_for(snap()) == ""
 
 
+def test_only_confirmed_youtube_can_attach_a_set_tag(observations):
+    reports, publish, _ = observations
+    data = tab(site="YouTube") | {"external_id": "aaaaaaaaaaa", "dj_set": True}
+    publish(data, version=2)
+    assert reports.identity_for(snap()).dj_set
+    assert not reports.identity_for(snap(duration=0)).dj_set
+    for extra in ({"external_id": ""}, {"site": "YouTube Music"}, {"dj_set": 1}):
+        with pytest.raises(ValueError):
+            bs._report(payload(data | extra, version=2), 0)
+
+
 def test_only_confirmed_youtube_can_attach_chapters(observations):
     reports, publish, _ = observations
     rows = "0:00 A - B\n1:00 C - D\n2:00 E - F"
