@@ -234,6 +234,7 @@ def test_short_dj_set_keeps_card_when_search_finishes(monkeypatch, tmp_path):
     ("Noche en Lima", "HÖR BERLIN"),
     ("Guest | Intercell", ""),
     ("Sunrise", "Boiler Room"),
+    ("Fred again.. - Rooftop Live (Arun’s Roof, London)", "Fred again . ."),
 ])
 def test_set_signals_reach_card_and_tracklist_search(title, channel, monkeypatch, tmp_path):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
@@ -259,6 +260,8 @@ def test_set_signals_exclude_spoken_content_and_individual_editions():
     assert not dj.likely_set("Sunrise", 1800, "Boiler Room Fans")
     assert not dj.likely_set("Face to face meeting", 3600)
     assert not dj.likely_set("F2F interview", 3600, "F2F DIGITAL TV")
+    assert not dj.likely_set("A - Rooftop Live", 480)
+    assert not dj.likely_set("A - Live (London)", 3600)
 
 
 def test_marked_set_survives_restart_without_a_list(monkeypatch, tmp_path):

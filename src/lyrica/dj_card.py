@@ -35,7 +35,7 @@ def lyric_label(slot):
         return ""
     if lyrics and lyrics.plain:
         return "Untimed lyrics"
-    return "Lyrics unavailable"
+    return ""
 
 
 class Header:
