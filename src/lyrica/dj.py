@@ -34,7 +34,7 @@ _MIX = re.compile(r"\b(?:dj[\s-]*(?:set|mix)|mega\s*(?:mix|mashup)|mashup|"
 _SET_CHANNELS = {"boiler room", "hor berlin", "intercell", "awakenings", "hungry4",
                  "cercle", "mixmag", "tomorrowland", "kiosk radio", "f2f digital tv", "amebe"}
 _SET_EVENT = re.compile(r"\b(?:intercell|h[oö]r berlin|awakenings|tomorrowland|kiosk radio|"
-                        r"f2f|face 2 face|fun club by exil)\b",
+                        r"f2f|face 2 face|fun club by exil|rooftop live)\b",
                         re.IGNORECASE)
 _SKIP = {"id", "unknown", "?", "???", "intro", "outro", "sponsor", "interview", "ad"}
 _VERSION = re.compile(r"\b(?:remix|mix|edit|version|live|acoustic|extended|dub|"

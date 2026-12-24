@@ -229,7 +229,9 @@ def test_credit_and_duration_are_checked_on_the_recording_not_the_video(monkeypa
     slot = dj.Slot("a", song)
     assert dj_card.lyric_label(slot) == "Finding lyrics..."
     slot.ready = True
-    assert dj_card.lyric_label(slot) == "Lyrics unavailable"
+    assert dj_card.lyric_label(slot) == ""
+    slot.lyrics = Lyrics()
+    assert dj_card.lyric_label(slot) == ""
     slot.lyrics = Lyrics(plain="Text")
     assert dj_card.lyric_label(slot) == "Untimed lyrics"
     record = Lyrics(instrumental=True, exact=False)
