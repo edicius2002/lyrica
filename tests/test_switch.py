@@ -450,7 +450,7 @@ def test_a_seek_does_not_outlive_the_song_it_was_made_on(panel):
     # song had played as long as the position clicked in the last one.
     from lyrica import app as A
 
-    panel._awaiting_seek = (180.0, 0.0)
+    panel._awaiting_seek = A._PendingSeek(180.0, 0.0, A.SEEK_GRACE_S)
     panel._loading = A.Track(gen=2, snapshot=_snap("B", "b", "k|B"),
                              lyrics_state=A.LYRICS_ABSENT, searched=True)
     panel._promote()

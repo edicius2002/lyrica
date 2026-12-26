@@ -10,6 +10,7 @@ everywhere for the platform selection to run at all.
 import asyncio
 import hashlib
 import logging
+import math
 import sys
 import threading
 import time
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 # A missed display deadline clears stale lyrics. The broker still owns the
 # pending operation until it delivers a terminal result.
 READ_TIMEOUT_S = 5.0
+MEDIA_WAIT_S = 0.1  # Shared budget for newly discovered metadata, across all players.
 CURRENT_HINT_TIMEOUT_S = 0.25  # The playing records are already ready to display.
 FALLBACK_POLL_S = 5.0
 AUDIO_SAMPLE_S = 0.5
@@ -91,6 +93,9 @@ class WindowsSessionReader(SessionReader):
         self._previous_sessions: list[Snapshot] = []
         self._spotify: SpotifyObservation | None = None
         self._spotify_session = None
+        self._metadata = {}
+        self._obsolete = set()
+        self._action_reads = set()
 
     @staticmethod
     def available() -> bool:
@@ -223,6 +228,8 @@ class WindowsSessionReader(SessionReader):
             pass
 
     def _release_manager(self):
+        for key in list(self._metadata):
+            self._discard_metadata(key)
         if self._notifications is not None:
             self._notifications.close()
         self._notifications = None
@@ -258,7 +265,8 @@ class WindowsSessionReader(SessionReader):
                             await read
 
                 delay = RETRY_INITIAL_S
-                retry = self.interval if self.snapshot.library_pending else None
+                reread = self.snapshot.library_pending or self._metadata or self._action_reads
+                retry = self.interval if reread else None
                 if self._competing_audio:
                     retry = min(retry or AUDIO_SAMPLE_S, AUDIO_SAMPLE_S)
                 await self._notifications.wait(
@@ -301,7 +309,7 @@ class WindowsSessionReader(SessionReader):
         else:
             sessions = self._manager.get_sessions()
             cache = None
-        records = await self._records(sessions, cache)
+        records = await self._records(sessions, cache, display=True)
         self._retain_continuation([snapshot for _, snapshot, _ in records])
         records = await self._audible_candidates(records)
         if not records:
@@ -390,33 +398,105 @@ class WindowsSessionReader(SessionReader):
         return hashlib.sha1(
             evidence.encode("utf-8"), usedforsecurity=False).hexdigest()
 
-    async def _records(
-            self, sessions, cache=None, check=None) -> list[tuple[object, Snapshot, str]]:
+    def _discard_metadata(self, key):
+        _, task = self._metadata.pop(key)
+        self._obsolete.discard(key)
+        if task.done():
+            if not task.cancelled():
+                task.exception()  # Observe failures from a projection that disappeared.
+        else:
+            task.cancel()
+
+    async def _start_metadata(self, sessions, cache):
+        active = {id(session) for session in sessions}
+        for key in self._metadata.keys() - active:
+            self._discard_metadata(key)
+        if self._notifications:
+            self._obsolete.update(self._metadata.keys() & self._notifications.changed_media)
+        fresh = []
+        for session in sessions:
+            key = id(session)
+            if key in self._obsolete and self._metadata[key][1].done():
+                self._discard_metadata(key)
+            if key in self._metadata or key in self._action_reads:
+                continue
+            try:
+                app = session.source_app_user_model_id or ""
+            except (OSError, RuntimeError):
+                continue
+            if cache is not None and key in cache and not is_spotify_app(app):
+                continue
+            task = asyncio.create_task(_winrt_call(session.try_get_media_properties_async))
+            self._metadata[key] = (app, task)
+            fresh.append(task)
+        if fresh:
+            # Only new calls get a wait budget. Slow calls retain one slot until
+            # completion, so timeline events for other players stay responsive.
+            await asyncio.wait(fresh, timeout=min(MEDIA_WAIT_S, READ_TIMEOUT_S / 2))
+
+    async def _fresh_media(self, session, check):
+        key = id(session)
+        app = session.source_app_user_model_id or ""
+        if key in self._action_reads or any(a == app for a, _ in self._metadata.values()):
+            return None
+        self._action_reads.add(key)
+        try:
+            return await _winrt_call(session.try_get_media_properties_async, check=check)
+        finally:
+            self._action_reads.discard(key)
+
+    async def _records(self, sessions, cache=None, check=None, *, display=False,
+                       target_app=None) -> list[tuple[object, Snapshot, str]]:
+        if display:
+            sessions = list(sessions)
+            await self._start_metadata(sessions, cache)
+        unresolved = set()
         records = []
         for session in sessions:
+            app = None
             try:
                 if check is not None:
                     check()
+                app = session.source_app_user_model_id or ""
+                if target_app is not None and app != target_app:
+                    continue
                 playback = session.get_playback_info()
+                rate = getattr(playback, "playback_rate", None)
+                if not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
+                    rate = 1.0
                 status = (playback.playback_status.name
                           if playback and playback.playback_status else "")
-                app = session.source_app_user_model_id or ""
                 # A timeline event can precede the next metadata event. Bypass
                 # the local cache so every native Spotify pair comes from fresh
                 # getters on this one projection, in either publication order.
                 fields = (cache.get(id(session)) if cache is not None
                           and not is_spotify_app(app) else None)
                 if fields is None:
-                    media = await _winrt_call(session.try_get_media_properties_async,
-                                              check=check)
+                    if display:
+                        key = id(session)
+                        pending = self._metadata.get(key)
+                        if not pending or not pending[1].done() or key in self._obsolete:
+                            unresolved.add(app)
+                            continue
+                        _, task = self._metadata.pop(key)
+                        if task.cancelled():
+                            unresolved.add(app)
+                            continue
+                        media = task.result()
+                    else:
+                        media = await self._fresh_media(session, check)
+                        if media is None:
+                            unresolved.add(app)
+                            continue
                     fields = ((media.artist or "").strip(), (media.title or "").strip(),
                               (media.album_title or "").strip(), getattr(media, "track_number", 0))
                     if cache is not None:
                         cache[id(session)] = fields
                 timeline = session.get_timeline_properties()
-            except TimeoutError:
-                raise
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError) as exc:
+                if isinstance(exc, TimeoutError) and not display:
+                    raise
+                unresolved.add(app)
                 logger.debug("media session disappeared while being read", exc_info=True)
                 continue
             artist, title, album, track_number = fields
@@ -434,13 +514,18 @@ class WindowsSessionReader(SessionReader):
                 position=timeline.position.total_seconds(),
                 updated_at=updated,
                 playing=(status == "PLAYING"),
+                playback_rate=rate,
                 ok=bool(title),
                 session_id=self._session_id(app, artist, title, album, duration, track_number),
             )
             if snapshot.ok:
                 records.append((session, snapshot, status))
+            else:
+                unresolved.add(app)
         counts = Counter(snapshot.session_id for _, snapshot, _ in records)
-        return [(session, replace(snapshot, session_ambiguous=counts[snapshot.session_id] > 1),
+        return [(session, replace(snapshot, session_ambiguous=(
+                    counts[snapshot.session_id] > 1 or snapshot.app in unresolved
+                    or None in unresolved)),
                  status) for session, snapshot, status in records]
 
     async def _resolve_session(self, snapshot: Snapshot, check=None):
@@ -452,9 +537,11 @@ class WindowsSessionReader(SessionReader):
             return None
         if check is not None:
             check()
-        records = await self._records(self._manager.get_sessions(), check=check)
-        matches = [session for session, candidate, _status in records
-                   if candidate.session_id == snapshot.session_id]
+        records = await self._records(self._manager.get_sessions(), check=check,
+                                      target_app=snapshot.app)
+        matches = [session for session, candidate, _ in records
+                   if candidate.session_id == snapshot.session_id
+                   and not candidate.session_ambiguous]
         return matches[0] if len(matches) == 1 else None
 
     def _current_observation(self, snapshot: Snapshot) -> bool:
@@ -468,7 +555,9 @@ class WindowsSessionReader(SessionReader):
     async def _matching_media(self, session, snapshot: Snapshot, check=None):
         """Recheck track identity immediately before acting on a session."""
         try:
-            media = await _winrt_call(session.try_get_media_properties_async, check=check)
+            media = await self._fresh_media(session, check)
+            if media is None:
+                return None
             timeline = session.get_timeline_properties()
         except TimeoutError:
             raise

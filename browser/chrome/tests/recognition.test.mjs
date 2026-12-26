@@ -3,7 +3,7 @@ import {readFileSync} from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import {initSync} from "../vendor/shazamio-core/shazamio-core.mjs";
-import {signature, identify, consistent} from "../fingerprint.mjs";
+import {signature, identify, consistent, scan} from "../fingerprint.mjs";
 
 const read = path => readFileSync(new URL("../" + path, import.meta.url));
 initSync(read("vendor/shazamio-core/shazamio-core_bg.wasm"));
@@ -76,7 +76,6 @@ test("capture starts only on click, binds to one video, and stops on navigation"
 });
 
 test("scan prepares a second sample before the first response and needs two clocks", async () => {
-  const {scan} = await import("../fingerprint.mjs");
   const sent = [], fetched = [];
   let reads = 0;
   await scan({
@@ -95,7 +94,6 @@ test("scan prepares a second sample before the first response and needs two cloc
 });
 
 test("a rejected sample or changed title never forms a confirmed pair", async () => {
-  const {scan} = await import("../fingerprint.mjs");
   for (const seek of [false, true]) {
     let cursor = 0;
     const sent = [];
@@ -107,4 +105,56 @@ test("a rejected sample or changed title never forms a confirmed pair", async ()
     });
     assert.ok(sent.every(item => item.candidate));
   }
+});
+
+test("only an accepted miss can reuse the next window and it still needs a new pair", async () => {
+  for (const accepted of [true, false]) {
+    let cursor = 0;
+    const requests = [], sent = [], waits = [];
+    await scan({
+      running: () => true,
+      read: async () => ({sig:{}, at:cursor++ * 10}),
+      lookup: async (_, at) => {
+        requests.push(at);
+        return at === 0 ? "miss" : {artist:"A", title:"Track", at, offset:at};
+      },
+      publish: async result => {
+        sent.push(result);
+        if (sent.length === 3) return "stop";
+        return result === "miss" ? accepted : true;
+      },
+      delay: async ms => waits.push(ms)
+    });
+    const first = accepted ? 10 : 20;
+    assert.deepEqual(requests, [0, first, first + 10]);
+    assert.deepEqual(waits, [1200]);
+    assert.equal(sent[1].candidate, true);
+    assert.deepEqual(sent[2].first, [first, first]);
+  }
+});
+
+test("the 50 s error cooldown overlaps a discarded read and blocks fresh sampling", async () => {
+  let finishRead, finishCooldown;
+  const events = [];
+  let reads = 0;
+  const scanning = scan({
+    running: () => true,
+    read: async () => {
+      events.push(++reads);
+      if (reads === 1) return {sig:{}, at:0};
+      if (reads === 2) return new Promise(resolve => { finishRead = resolve; });
+      return "stop";
+    },
+    lookup: async () => { throw Error("offline"); },
+    publish: async result => { events.push(result); return true; },
+    delay: ms => new Promise(resolve => { events.push(ms); finishCooldown = resolve; })
+  });
+  await new Promise(setImmediate);
+  assert.deepEqual(events, [1, 2, 50000, "error"]);
+  finishRead({sig:{}, at:10});
+  await new Promise(setImmediate);
+  assert.equal(reads, 2);
+  finishCooldown();
+  await scanning;
+  assert.deepEqual(events, [1, 2, 50000, "error", 3]);
 });

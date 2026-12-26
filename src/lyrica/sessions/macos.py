@@ -95,8 +95,13 @@ class MacSessionReader(SessionReader):
                 self.snapshot = Snapshot()
             self._stop.wait(self.interval)
 
-    def seek(self, seconds: float) -> bool:
+    def seek(self, seconds: float, snapshot: Snapshot | None = None) -> bool:
         """Ask the player to jump. **Unverified**, like the rest of this reader."""
+        if snapshot is not None:
+            current = self._read()
+            if (not current.ok or not snapshot.ok
+                    or current.playback_key() != snapshot.playback_key()):
+                return False
         try:
             result = subprocess.run(  # noqa: S603 — fixed argv, no shell
                 [CLI, "seek", f"{max(0.0, seconds):.3f}"],

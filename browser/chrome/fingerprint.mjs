@@ -45,7 +45,7 @@ export async function identify(sig, at) {
 }
 
 // One network request at a time. While awaiting the first response, sample
-// the next independent window locally. Discard it on a miss, error or seek.
+// the next independent window locally. A miss can still leave a valid window.
 export async function scan({read, lookup, publish, delay, running}) {
   let previous, pending;
   while (running()) {
@@ -64,6 +64,9 @@ export async function scan({read, lookup, publish, delay, running}) {
       if (!previous) pending = read().catch(() => null);
       match = await response;
     }
+    // Start backing off as soon as the failure arrives. The speculative read
+    // can finish locally during the cooldown, but never goes to the service.
+    const cooldown = match === "error" ? delay(50000) : null;
     const paired = consistent(previous, match);
     const hit = match && typeof match === "object";
     const result = !hit ? match : paired
@@ -73,9 +76,11 @@ export async function scan({read, lookup, publish, delay, running}) {
     if (accepted === "stop") break;
     previous = accepted && hit ? match : undefined;
     if (!previous || paired) {
-      if (pending && await pending === "stop") break;
-      pending = undefined;
-      await delay(match === "error" ? 50000 : paired ? 9000 : 1200);
+      if (!(accepted && match === "miss")) {
+        if (pending && await pending === "stop") break;
+        pending = undefined;
+      }
+      await (cooldown ?? delay(paired ? 9000 : 1200));
     }
   }
 }

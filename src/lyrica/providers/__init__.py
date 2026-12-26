@@ -93,6 +93,7 @@ PROVIDERS: list[LyricsProvider] = [
     LrclibProvider(),
     NeteaseProvider(),
 ]
+_LOG_PROVIDERS = frozenset(provider.name for provider in PROVIDERS)
 
 # Nothing may hold a track's lyrics hostage. Every provider has its own request
 # timeout, but a stalled connection that never returns would otherwise leave the
@@ -518,10 +519,19 @@ def _candidate_is_complete(best: Lyrics | None) -> bool:
     return not staged_source_exists or _staged(best)
 
 
+def _duration_band(seconds: float) -> str:
+    if seconds <= 0:
+        return "unknown"
+    if seconds < 60:
+        return "lt60"
+    return "60-600" if seconds <= 600 else "gt600"
+
+
 def _ask_one(provider: LyricsProvider, artist: str, title: str,
              duration: float, album: str, raw_title: str = "",
              artist_reading: ArtistReading | None = None):
-    started = time.perf_counter()
+    started = time.monotonic()
+    level = logging.INFO
     try:
         if hasattr(provider, "lookup"):
             outcome = provider.lookup(SongQuery(
@@ -530,18 +540,15 @@ def _ask_one(provider: LyricsProvider, artist: str, title: str,
             result = provider.fetch(artist, title, duration, album)
             outcome = (ProviderOutcome.hit(result)
                        if result is not None else ProviderOutcome.no_match())
-    except Exception:
-        # One broken source must not deny the track lyrics that another source
-        # has. Logged with its traceback and kept retryable rather than turned
-        # into evidence that the song has no lyrics there.
-        logger.exception("provider %s failed for %r - %r",
-                         provider.name, artist, title)
+    except Exception:  # noqa: BLE001 - isolate provider failures without leaking traceback data
+        # Exception messages can include the request URL, credentials and query.
+        level = logging.WARNING
         outcome = ProviderOutcome.retryable(reason="exception")
-    elapsed_ms = (time.perf_counter() - started) * 1000
-    logger.info("%s answered %s in %.0f ms for %r - %r", provider.name,
-                (outcome.lyrics.precision.name if outcome.lyrics
-                 else outcome.kind.value.upper()), elapsed_ms,
-                artist, title)
+    # One event per completed attempt, including replies after the cascade exits.
+    elapsed_ms = (time.monotonic() - started) * 1000
+    logger.log(level, "provider lookup provider=%s elapsed_ms=%.0f result=%s duration_band=%s",
+               provider.name if provider.name in _LOG_PROVIDERS else "other",
+               elapsed_ms, outcome.kind.value, _duration_band(duration))
     return provider, outcome
 
 
@@ -550,6 +557,7 @@ def _ask_providers(artist: str, title: str, duration: float,
                    incumbent: Lyrics | None = None,
                    raw_title: str = "",
                    artist_reading: ArtistReading | None = None,
+                   deadline: float | None = None,
                    ) -> tuple[Lyrics | None, dict[str, ProviderOutcome]]:
     """Ask every provider at once, keeping the best. Returns it and who answered.
 
@@ -592,17 +600,20 @@ def _ask_providers(artist: str, title: str, duration: float,
                 answers.put(_ask_one(p, a, ti, d, al, raw_title, artist_reading)),
             name=f"lyrics-{provider.name}", daemon=True).start()
 
-    deadline = time.monotonic() + OVERALL_TIMEOUT_S
+    if deadline is None:
+        deadline = time.monotonic() + OVERALL_TIMEOUT_S
     hybrid_deadline: float | None = None
     while pending:
         try:
             wait_until = min(deadline, hybrid_deadline or deadline)
             provider, outcome = answers.get(
-                timeout=max(0.05, wait_until - time.monotonic()))
+                timeout=max(0.0, wait_until - time.monotonic()))
         except queue.Empty:
-            logger.info("gave up waiting on %s for %r - %r",
-                        sorted(pending), artist, title)
-            if time.monotonic() >= deadline:
+            expired = time.monotonic() >= deadline
+            logger.info("provider wait result=%s pending=%d duration_band=%s",
+                        "deadline" if expired else "hybrid_grace", len(pending),
+                        _duration_band(duration))
+            if expired:
                 # A provider can outlive the cascade's overall deadline. Its
                 # late answer is discarded, but its timeout must still feed
                 # cache backoff. A shorter hybrid grace is not a failure.
@@ -638,7 +649,7 @@ def _ask_providers(artist: str, title: str, duration: float,
     return best, outcomes
 
 
-def _stamp(result: Lyrics | None, artist: str, title: str) -> Lyrics | None:
+def _stamp(result: Lyrics | None, artist: str, title: str, *, cached=True) -> Lyrics | None:
     """Record which reading of the metadata produced this answer.
 
     Set on the way out rather than trusted from the cache, so entries written
@@ -646,12 +657,15 @@ def _stamp(result: Lyrics | None, artist: str, title: str) -> Lyrics | None:
     """
     if result is not None:
         result.queried = (artist, title)
+        # Ephemeral display metric, excluded from the cache and library payload.
+        result._lookup_path = "local_cache" if cached else "search"
     return result
 
 
 def fetch_lyrics(artist: str, title: str, duration: float = 0.0,
                  album: str = "", *, raw_title: str = "",
-                 artist_reading: ArtistReading | None = None, cache=None) -> Lyrics | None:
+                 artist_reading: ArtistReading | None = None, cache=None,
+                 deadline: float | None = None) -> Lyrics | None:
     """Best answer any provider has for one artist/title pair, or None.
 
     The answer is cached, misses included: a track with no lyrics anywhere is
@@ -701,7 +715,9 @@ def fetch_lyrics(artist: str, title: str, duration: float = 0.0,
     if cached is not None and (_nothing_left_to_beat(cached, due)
                                and not _may_add_backing(cached, due)):
         return _stamp(cached, artist, title)
-    if not due:
+    # A later reading can have a usable incumbent after an earlier reading
+    # spent the track budget. An unstarted lookup establishes no cache state.
+    if not due or (deadline is not None and time.monotonic() >= deadline):
         return _stamp(cached, artist, title)
 
     best, outcomes = _ask_providers(
@@ -709,6 +725,7 @@ def fetch_lyrics(artist: str, title: str, duration: float = 0.0,
         provider_list=due,
         incumbent=cached,
         raw_title=raw_title or title,
+        deadline=deadline,
         **context,
     )
     # Compatibility for tests and third-party monkeypatches written against
@@ -725,7 +742,7 @@ def fetch_lyrics(artist: str, title: str, duration: float = 0.0,
         answered = set(outcomes)
         pending_names = [name for name in pending_names if name not in answered]
     best = best if _better(best, cached) else cached
-    _stamp(best, artist, title)
+    _stamp(best, artist, title, cached=best is cached)
     try:
         writer = write_entry if cache is None else cache.write_entry
         writer(cpath, CacheEntry(
@@ -735,7 +752,7 @@ def fetch_lyrics(artist: str, title: str, duration: float = 0.0,
             bool(pending_names) and entry is not None and entry.legacy_miss,
         ), identity)
     except OSError:
-        logger.warning("could not cache result for %r - %r", artist, title, exc_info=True)
+        logger.warning("could not cache provider result")
     return best
 
 
@@ -744,10 +761,11 @@ def fetch_for_candidates(candidates: list[LookupCandidate | tuple], duration: fl
     """Best answer across every reading of the metadata.
 
     Browsers disagree about what their fields mean, so a payload can have
-    several defensible readings. Each is tried and the best result kept, with
-    the search stopping early on a definitive answer.
+    several defensible readings. They share one deadline for provider waits.
+    Later readings can still use the cache until an answer is definitive.
     """
     best: Lyrics | None = None
+    deadline = time.monotonic() + OVERALL_TIMEOUT_S
     for value in candidates:
         candidate = as_candidate(value)
         if candidate.artist.rule == 'decorated' and best is not None:
@@ -760,7 +778,7 @@ def fetch_for_candidates(candidates: list[LookupCandidate | tuple], duration: fl
             context["artist_reading"] = candidate.artist
         if cache is not None:
             context["cache"] = cache
-        result = fetch_lyrics(artist, title, duration, album, **context)
+        result = fetch_lyrics(artist, title, duration, album, deadline=deadline, **context)
         if _better(result, best):
             best = result
         # Every candidate asks the whole cascade, so the bar to clear here is

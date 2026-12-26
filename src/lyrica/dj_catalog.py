@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
@@ -335,11 +335,14 @@ def _additional(video, duration, title):
     return rows
 
 
-def public(video, duration, title=""):
+def public(video, duration, title="", *, preview=None):
     if os.getenv("LYRICA_DJ_PUBLIC_LISTS") == "0" or not re.fullmatch(r"[\w-]{11}", video):
         return "", ""
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="setdigger") as pool:
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="dj-list") as pool:
         extra = pool.submit(_additional, video, round(duration), title)
-        primary = _public(video, round(duration))
-        secondary = extra.result()
-    return primary, secondary
+        primary = pool.submit(_public, video, round(duration))
+        if preview:
+            done, pending = wait((primary, extra), return_when=FIRST_COMPLETED)
+            if pending:
+                preview(next(iter(done)).result())
+        return primary.result(), extra.result()

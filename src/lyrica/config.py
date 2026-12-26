@@ -21,9 +21,8 @@ FILENAME = ".env"
 def cache_root() -> Path:
     """Where everything Lyrica stores locally lives.
 
-    `LYRICA_CACHE_DIR` moves the whole store, which is how it follows you
-    between machines: every file under here is written once and never modified,
-    so plain folder sync has nothing to reconcile.
+    `LYRICA_CACHE_DIR` moves the local store. Each desktop owns its SQLite
+    cache and pending writes. Share recordings through the library server.
     """
     override = os.environ.get("LYRICA_CACHE_DIR")
     if override:

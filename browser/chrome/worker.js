@@ -115,6 +115,25 @@ let running = false;
 let pending = false;
 let revision = 0;
 let lastStart = -Infinity;
+let probeTab;
+let probesLeft = 0;
+
+// A fresh stream needs a baseline, an advancing clock and a second matching
+// video ID. Use the existing 250 ms throttle for just those two follow-ups.
+function needsVideoProbe(tab, reading) {
+  if (!tab || tab.status !== "complete" || tab.pendingUrl || reading?.external_id ||
+      !["YouTube", "YouTube Music"].includes(siteOf(tab.url))) {
+    probeTab = undefined;
+    return false;
+  }
+  if (probeTab !== tab.id) {
+    probeTab = tab.id;
+    probesLeft = 2;
+  }
+  if (!probesLeft) return false;
+  probesLeft--;
+  return true;
+}
 
 function schedule(delay = 0) {
   clearTimeout(timer);
@@ -140,6 +159,7 @@ async function refresh() {
     const readings = playing.length <= 16 ? await Promise.all(playing.map(readTab)) : [];
     if (started !== revision) return;
     const tabs = readings.filter(Boolean);
+    if (needsVideoProbe(all.length === 1 ? playing[0] : undefined, tabs[0])) pending = true;
     if (all.length === 1 && tabs.length === 1 && typeof attachRecognition === "function") {
       attachRecognition(all[0], tabs[0]);
     }
@@ -157,7 +177,8 @@ function invalidate() {
   schedule();
 }
 
-chrome.tabs.onUpdated.addListener((_id, change) => {
+chrome.tabs.onUpdated.addListener((id, change) => {
+  if (id === probeTab && "url" in change) probeTab = undefined;
   if ("audible" in change || "mutedInfo" in change || "url" in change || "status" in change) invalidate();
 });
 chrome.tabs.onRemoved.addListener(invalidate);

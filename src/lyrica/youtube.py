@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
 VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
 COMMENTS_URL = "https://www.googleapis.com/youtube/v3/commentThreads"
-HEADERS = {"User-Agent": "lyrica/0.2.7 (personal overlay)"}
+HEADERS = {"User-Agent": "lyrica/0.2.8 (personal overlay)"}
 
 # Text searches have a separate daily quota. DJ lookups already know the ID.
 CANDIDATES = 5

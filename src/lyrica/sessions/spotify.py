@@ -24,7 +24,7 @@ def _new_timeline(sample: Snapshot, outgoing: Snapshot) -> bool:
     if not outgoing.updated_at:
         return False
     elapsed = (sample.updated_at - outgoing.updated_at).total_seconds()
-    expected = outgoing.position + (elapsed if outgoing.playing else 0.0)
+    expected = outgoing.position + (elapsed * outgoing.playback_rate if outgoing.playing else 0.0)
     # Equal-length tracks can still publish an independently timestamped reset.
     return sample.position + 1 < outgoing.position or (sample.position == 0 and expected > 1)
 

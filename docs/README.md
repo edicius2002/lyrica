@@ -9,7 +9,7 @@
 | [YouTube DJ sets](dj-sets.md) | Tracklists, recognition, lyric timing, and offline indexing |
 | [DJ display states](dj-display.md) | Track transitions, source labels, and the local demonstration |
 | [DJ recognition and retention](dj-recognition.md) | Network requests, local history, and opt-out settings |
-| [Raspberry Pi library](pi-library.md) | Deployment, SSH connectivity, offline operation, and backups |
+| [Raspberry Pi library](pi-library.md) | Deployment, Tailscale HTTPS, SSH connectivity, offline operation, and backups |
 
 ## Architecture
 
@@ -26,6 +26,12 @@ The playback reader produces a snapshot of the selected media session. The appli
 | [Library](../src/lyrica/library) | Client synchronization, storage, service requests, and migration |
 
 See the [recording identity contract](song-identity-sessions-cache.md), [rendering reference](rendering.md), and [visual baselines](visual-baselines/README.md).
+
+## Performance checks
+
+Run `python research/latency.py "%LOCALAPPDATA%\Lyrica\lyrica.log"` in Command Prompt to summarize the current desktop log. In PowerShell use `python research/latency.py "$env:LOCALAPPDATA\Lyrica\lyrica.log"`. On the Pi, pipe `journalctl --user -u lyrica-library -o cat` to `python3 research/latency.py` from the source checkout.
+
+The report groups desktop times by source, delivery path and stage. The clock starts at desktop detection. The card and first visible lyric are separate events. Provider attempts are grouped by duration band and outcome. Late provider responses may outlive the shared deadline. The report omits track identifiers and only processes local input.
 
 ## Engineering records
 

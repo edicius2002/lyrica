@@ -142,7 +142,7 @@ def test_candidates_keep_looking_for_word_level(monkeypatch):
     answers = {("A", "one"): synced(), ("A", "two"): worded()}
     use(monkeypatch, Fake("x", None, Precision.WORD))
     monkeypatch.setattr(providers, "fetch_lyrics",
-                        lambda a, t, d=0.0, al="": answers.get((a, t)))
+                        lambda a, t, d=0.0, al="", *, deadline=None: answers.get((a, t)))
     result = providers.fetch_for_candidates([("A", "one"), ("A", "two")])
     assert result.precision is Precision.WORD
 

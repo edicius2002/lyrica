@@ -146,8 +146,9 @@ class NullTray:
 
 class WindowsTray:
     def __init__(self, tooltip: str = "Lyrica", autostart: bool = False,
-                 can_autostart: bool = True):
+                 can_autostart: bool = True, library_offline: threading.Event | None = None):
         self.tooltip = tooltip
+        self._library_offline = library_offline
         self._autostart = autostart
         self._can_autostart = can_autostart
         self._events: queue.Queue = queue.Queue()
@@ -302,8 +303,11 @@ class WindowsTray:
                                      wintypes.WPARAM(wparam),
                                      wintypes.LPARAM(lparam))
 
-    def _show_menu(self, user32, hwnd) -> None:
-        menu = user32.CreatePopupMenu()
+    def _populate_menu(self, user32, menu) -> None:
+        if self._library_offline is not None and self._library_offline.is_set():
+            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                               "Library offline · Using local cache")
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         for entry in MENU:
             if entry is None:
                 user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
@@ -320,6 +324,9 @@ class WindowsTray:
                     flags |= MF_GRAYED
             user32.AppendMenuW(menu, flags, ident, label)
 
+    def _show_menu(self, user32, hwnd) -> None:
+        menu = user32.CreatePopupMenu()
+        self._populate_menu(user32, menu)
         point = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(point))
         # Required, and the reason is unobvious: without it the menu does not
@@ -335,7 +342,7 @@ class WindowsTray:
 
 
 def create_tray(tooltip: str = "Lyrica", autostart: bool = False,
-                can_autostart: bool = True):
+                can_autostart: bool = True, library_offline: threading.Event | None = None):
     if sys.platform != "win32":
         return NullTray()
-    return WindowsTray(tooltip, autostart, can_autostart)
+    return WindowsTray(tooltip, autostart, can_autostart, library_offline)

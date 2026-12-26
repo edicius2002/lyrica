@@ -1,4 +1,5 @@
 """DJ sets retain the video transport while songs change underneath it."""
+from threading import Event, get_ident
 from time import monotonic, sleep
 
 import pytest
@@ -53,6 +54,61 @@ def wait_for(read):
 
 
 VIDEO = "abcdefghijk"
+
+
+@pytest.mark.parametrize("change_video, private_file", [(False, False), (True, False),
+                                                         (True, True)])
+def test_local_listing_bypasses_blocked_lookup_and_wins_when_it_finishes(
+        monkeypatch, tmp_path, change_video, private_file):
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
+    monkeypatch.setattr(dj.youtube, "api_key", lambda: "")
+    monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: ("", "DJ set"))
+    monkeypatch.setenv("LYRICA_DJ_PUBLIC_LISTS", "1")
+    started, release = Event(), Event()
+    reads, lookups, writes = [], [], []
+    original_read = dj._read
+
+    def read(path):
+        reads.append(get_ident())
+        return original_read(path)
+
+    def public(video, *_, preview=None):
+        lookups.append(video)
+        started.set()
+        release.wait(10)
+        return "0:00 A - Stale\n2:00 B - Second\n4:00 C - Third", ""
+
+    monkeypatch.setattr(dj, "_read", read)
+    monkeypatch.setattr(dj.dj_catalog, "public", public)
+    monkeypatch.setattr(dj.dj_cache, "save", lambda *a, **kw: writes.append(a))
+    player = dj.Player()
+    try:
+        def observe(video, chapters=""):
+            return player.observe(video, "DJ set", 1800, 42, chapters)
+
+        wait_for(lambda: (observe(VIDEO), started.is_set())[1])
+        current = "01234567890" if change_video else VIDEO
+        if private_file:
+            (dj.directory() / f"{current}.txt").write_text("0:00 Singer - Private")
+        chapters = "0:00 A - Local\n2:00 B - Second\n4:00 C - Third"
+        expected = "Private" if private_file else "Local"
+        wait_for(lambda: observe(current, chapters).song.title == expected)
+        assert reads and get_ident() not in reads
+        assert lookups == [VIDEO]
+        release.set()
+
+        def finished():
+            with player.listings._lock:
+                return "remote" not in player.listings._active
+
+        wait_for(finished)
+        assert not player.listings.drain()
+        assert observe(current, chapters).song.title == expected
+        assert not writes
+    finally:
+        release.set()
+        player.close()
 
 
 def test_preload_survives_song_change_and_unknowns_stop_display(tmp_path, monkeypatch):

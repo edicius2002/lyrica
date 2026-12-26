@@ -4,7 +4,7 @@
 
 ## Tracklist selection
 
-Local imports, playback chapters and bundled lists take priority. Lyrica then checks the local cache and, when configured, the private library. A new chapter list can replace an empty search result while a set is playing.
+Local imports, playback chapters and bundled lists take priority. Lyrica checks them independently of public lookups. A valid chapter list can replace a pending search while a set is playing. A late response from the earlier search cannot overwrite those chapters.
 
 The [YouTube Data API](https://developers.google.com/youtube/data/getting-started) is optional. Enable it in your Google Cloud project, restrict a personal API key to YouTube Data API v3 and set `LYRICA_YOUTUBE_KEY` in the desktop application's private `.env` file. Restart Lyrica. Keep the key out of the extension, repository and library database.
 
@@ -44,7 +44,7 @@ The default root is `%LOCALAPPDATA%\Lyrica`. Use `LYRICA_CACHE_DIR` to configure
 | --- | --- |
 | `dj/<id>.heard.json` | Up to 384 confirmed pairs, track credits, video duration, and save time. Entries older than 30 days are ignored. |
 | `dj/<id>.setdigger.json` | Public listing reusable for seven days for the same video ID and duration. |
-| `dj/listings.sqlite` | Public track intervals, YouTube titles and timed description lines for seven days. Completed searches without a list expire after six hours. |
+| `dj/listings.sqlite` | Complete public lists, YouTube titles and timed description lines for seven days. Partial lists last 15 minutes on the current device. Completed searches without a list expire after six hours. |
 | `dj/<id>.sync.json` | Optional recording positions from audio indexing. Online recognition preserves imported lists and existing indexes. |
 | `cache` and `covers` | Lyrics and artwork. |
 | `settings.json` | Local offsets for individual appearances and video IDs tagged as sets with `Ctrl` + `M`. |
@@ -56,6 +56,10 @@ The recognition history contains metadata and timing evidence. Lyrica does not p
 Update and restart the [library service](pi-library.md) on the Pi to enable sharing. The service creates its SQLite table on first use. The desktop reads and writes through authenticated `POST` and `PUT` requests to `/v1/dj-listings`. Older servers and offline connections fall back to local lookups. Each entry is scoped to a YouTube ID, rounded duration and lookup configuration. Reuse preserves the original expiry. Expired rows are ignored and removed during later writes.
 
 Only public artist names, titles and time intervals accompany the cache key and expiry. Raw comments, YouTube descriptions, keys, manual imports, tags, offsets, audio and fingerprints stay out of the shared DJ cache. Only use trusted devices with the private library token.
+
+A local miss allows a check for a newer shared list. A partial result stays local. A late response with fewer identified tracks cannot replace a richer, unexpired listing.
+
+During playback, the first eligible public list can supply a preview while the other provider finishes. The current credit stays in place until its interval ends. Subsequent tracks use the merged list. After local validation, the desktop queues public cache writes in the background. Only the newest pending write is retained when another write is already running.
 
 ## Controls
 

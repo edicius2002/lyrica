@@ -22,6 +22,8 @@ Generate a random token with `python3 -c "import secrets; print(secrets.token_he
 Set `LYRICA_LIBRARY_TOKEN` to that value on both machines. Keep the token out
 of source control and restrict `library.env` to the service user. To look up
 video cuts for confirmed video IDs, set `LYRICA_LIBRARY_VIDEO_CUTS=1` on the Pi.
+Set it to `0` to disable cuts even when a YouTube API key is configured. With
+the setting empty, a configured key enables cuts.
 
 From the project root on the Pi, install the unit and check its status.
 
@@ -36,7 +38,93 @@ systemctl --user status lyrica-library.service
 Enable lingering for the service user if the Pi should run the library without
 an active login session.
 
-## Connect Windows
+## Private HTTPS through Tailscale
+
+Keep the library bound to loopback. Check `tailscale serve status` first.
+Use a dedicated private port, separate from any public Funnel listener.
+For example, run the following on the Pi with the CLI connected to the
+Tailscale daemon that owns the target machine name.
+
+```sh
+tailscale serve --bg --https=43831 http://127.0.0.1:43830
+tailscale serve status
+```
+
+Verify that the new listener is tailnet only. Review [Tailscale grants](https://tailscale.com/docs/reference/syntax/grants)
+for TCP 43831 and test from an excluded device. Check the privacy implications
+of [certificate transparency](https://tailscale.com/docs/how-to/set-up-https-certificates)
+before enabling certificates on a new host. See the [Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve)
+for persistent settings. Never expose the library through Funnel.
+
+### First installation on a new device
+
+Use the exact HTTPS URL reported by Serve. The client accepts a fully qualified
+`machine.tailnet.ts.net` name on 43831 or 443. Obtain the library ID from a
+trusted installation or authenticated `GET /v1/info` on the Pi. The ID is
+the 32-character value in `library_identity.id` and stays with the database.
+Keep the token private. Supply both via the environment or beside the executable
+in a private `.env` file.
+
+```dotenv
+LYRICA_LIBRARY_URL=https://pi.example.ts.net:43831
+LYRICA_LIBRARY_ID=<verified library ID>
+LYRICA_LIBRARY_TOKEN=<private value>
+LYRICA_LIBRARY_CACHE_MB=512
+```
+
+For a new Windows installation, you can also place the
+[PowerShell setup script](../deploy/connect-library.ps1) beside `Lyrica.exe`.
+Run it from a private folder, substituting your trusted URL and ID.
+
+```powershell
+.\connect-library.ps1 -LibraryUrl https://pi.example.ts.net:43831 -LibraryId "replace-with-verified-library-id"
+```
+
+The script prompts for the token and verifies the server before creating
+`.env`. It refuses to overwrite settings or take over an existing cache.
+Keep the configured folder private. Share only the original clean package.
+
+Each new device starts with an empty cache. Never copy a running client's
+SQLite files or its pending edits to another device. The client verifies the
+ID before synchronization. All pinned requests carry the expected ID and
+check the response ID. TLS verification remains enabled.
+
+### Upgrade an existing SSH cache
+
+Update the Pi first. Close Lyrica, back up the local SQLite file and keep
+the existing SSH tunnel open. From the installed Python project with its
+dependencies, point `config.load` at the directory containing the existing
+SSH settings. Replace the HTTPS origin and installation path as needed.
+
+```python
+import os
+from pathlib import Path
+from lyrica import config
+from lyrica.library.client import link_library
+
+config.load(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Lyrica")
+origin = os.environ["LYRICA_LIBRARY_URL"]
+identity = link_library(config.cache_root(), origin, "https://pi.example.ts.net:43831",
+                        os.environ["LYRICA_LIBRARY_TOKEN"])
+print(identity)
+```
+
+Only after both routes match, use the HTTPS settings above with the returned
+ID and **also** set `LYRICA_LIBRARY_CACHE_ORIGIN=http://127.0.0.1:43830`
+to the exact original URL. This selects the existing database even at offline
+startup. Keep the origin setting after retiring SSH. For rollback, re-enable
+the SSH tunnel and set only `LYRICA_LIBRARY_URL` back to that original address.
+Keep the ID and cache origin to continue using the same edits.
+
+Pinned clients revalidate active content in the background every two minutes.
+Unchanged responses carry offset and retry metadata without image or lyric
+bytes. The default soft limit of 512 MiB applies to serialized answers. When
+over budget, the client removes older answers toward 80% of that limit,
+protecting current and queued items. SQLite can reuse freed pages, so file
+size may stay constant. Offsets, aliases, conflicts and queued images are
+stored separately. The Pi archive is independent of this limit.
+
+## Connect Windows through SSH
 
 First verify that your SSH alias reaches the Pi and that you trust its host
 key. The [tunnel script](../deploy/library-tunnel.ps1) uses noninteractive SSH
@@ -82,6 +170,27 @@ arrives first and stores the complete response for replay. When upgrading,
 update the Pi first, restart `lyrica-library.service` and verify it before
 replacing the Windows client. If only one side supports progressive delivery,
 the client still receives the complete response.
+
+The client reuses up to three idle HTTP sessions per library. Each request
+uses its own session until it returns. Concurrent workers share the initial
+identity check and validate the pinned library ID on every response.
+While waiting for a job, the client makes the first follow-up after 150 ms
+and increases the delay to a maximum of 900 ms. Repeated connection failures
+over at least three seconds add an offline indicator to the tray menu. It
+clears after the next valid library response. Cached songs remain available.
+
+The alternative interpretations of a track's metadata share a 12-second
+budget for lyric provider waits. Cached results remain eligible after the
+budget expires. Artwork runs separately. If a catalogue search fails,
+the cover step skips that failed query for the rest of the same lookup.
+The service logs elapsed milliseconds for the first preview, when available,
+and the completed lookup. Network transport and desktop rendering happen
+outside these measurements.
+
+When enabled, video cut lookups have two separate workers. The server waits
+up to 100 ms for a cut lookup before returning the available content. A
+pending lookup can be checked again after two seconds. The server includes
+cuts in the content version so later changes can reach the current track.
 
 On a track change, Lyrica briefly keeps the current panel size. If lyrics are
 still pending three seconds after the new card appears, the panel shrinks to
@@ -143,7 +252,7 @@ Windows cache root.
 
 1. Check whether the panel opens for a previously cached song. A cached hit
    alone cannot confirm that the Pi is reachable.
-2. In PowerShell, run `Test-NetConnection 127.0.0.1 -Port 43830`. If it fails,
+2. For HTTPS, check the Pi in `tailscale status`, then verify that an unauthenticated request to `/v1/info` returns 401. For SSH, in PowerShell run `Test-NetConnection 127.0.0.1 -Port 43830`. If it fails,
    check the tunnel process and SSH alias. For Tailscale, check the device
    name in `tailscale status`. A listening port only confirms the local end.
 3. On the Pi, run `systemctl --user is-active lyrica-library.service`.
@@ -152,6 +261,19 @@ Windows cache root.
    Windows for playback and startup errors.
 
 ## Back up and import
+
+The optional [backup script](../deploy/library-backup.py) runs on a trusted
+desktop with Python 3.11+ and OpenSSH. It uses the configured SSH alias
+and host key, makes a consistent backup on the Pi and verifies the downloaded
+database and library ID before replacing one of seven weekday slots.
+Schedule it daily while the desktop can reach the Pi. Use a private destination.
+
+```powershell
+python deploy/library-backup.py music-library pi.example.ts.net pi.local "$env:LOCALAPPDATA\Lyrica\library\pi-backups" "replace-with-verified-library-id"
+```
+
+Test restores in isolation before switching the live database. Keep the
+token separately. Pause synchronization if restoring an older revision.
 
 Before an upgrade, use `sqlite3.Connection.backup()` to copy the live database
 and run `PRAGMA integrity_check` on the copy. Expect `ok`. Store `library.env`

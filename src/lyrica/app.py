@@ -54,7 +54,7 @@ from lyrica import (
 from lyrica import palette as palette_mod
 from lyrica.browser_source import BrowserSource, is_chrome_app
 from lyrica.library.client import Content, LibraryClient
-from lyrica.library.contract import playback_request, source_track_key
+from lyrica.library.contract import is_spotify_app, playback_request, source_track_key
 from lyrica.lineview import LineView
 from lyrica.lyrics import (
     BACKING_CROSS_SOURCE_ALIGNED,
@@ -323,6 +323,7 @@ CLICK_SLACK = 4
 # Generous, because the player moves to roughly where it was asked rather than
 # exactly, and because playback keeps running while the request travels.
 SEEK_SETTLED_S = 2.5
+SEEK_GRACE_S = 2.0
 
 logger = logging.getLogger(__name__)
 
@@ -332,6 +333,39 @@ def _between(low: tuple, high: str, k: float) -> str:
     k = max(0.0, min(1.0, k))
     return glass.hex_of(tuple(a + (b - a) * k for a, b in
                               zip(low, glass.rgb_of(high), strict=True)))
+
+
+@dataclass
+class _PendingSeek:
+    """Temporary player clock while an accepted seek reaches the timeline."""
+
+    video: float
+    updated_at: float
+    deadline: float
+    rate: float = 0.0
+
+
+@dataclass
+class _PlaybackTiming:
+    """Only bounded categories and monotonic times, never player metadata."""
+
+    detected_at: float
+    source: str
+    path: str
+    card_ms: int | None = None
+
+    @staticmethod
+    def source_for(snap, request, mix):
+        if mix:
+            return "dj"
+        source = (request or {}).get("source")
+        if source in ("youtube", "youtube_music", "spotify", "soundcloud", "instagram"):
+            return source
+        if is_spotify_app(snap.app):
+            return "spotify"
+        if getattr(snap, "is_youtube", False):
+            return "youtube"
+        return "browser" if snap.is_browser else "other"
 
 
 @dataclass
@@ -376,6 +410,7 @@ class Track:
     offset_edited: bool = False
     bindable: bool = True
     mix: dj.Slot | None = None
+    timing: _PlaybackTiming | None = None
 
     @property
     def can_sync(self) -> bool:
@@ -558,8 +593,9 @@ class Overlay:
         self.meter = meter_mod.create_meter()
         self.beam = None
         self._beam_at = None
-        self.tray = tray.create_tray(autostart=autostart.enabled(),
-                                     can_autostart=autostart.available())
+        self.tray = tray.create_tray(
+            autostart=autostart.enabled(), can_autostart=autostart.available(),
+            library_offline=self._library.offline if self._library else None)
         self.lyrics: Lyrics | None = None
         self.track_key = ""
         self.fetch_gen = 0
@@ -591,7 +627,7 @@ class Overlay:
         self._card_measured = None
         self._card_width = 0
         self._card_raw = None
-        self._awaiting_seek = None
+        self._awaiting_seek: _PendingSeek | None = None
         self._static_mount_pending = False
         self._scale_gliding = False
         # A size chosen but not yet written down, and the timer that will write
@@ -1123,10 +1159,31 @@ class Overlay:
         if not self._dj.import_text(video, snap.duration, text):
             logger.info("No timed DJ chapters found")
 
-    def _song_position(self, snap: Snapshot) -> float:
-        at = snap.live_position()
+    def _recording_position(self, at: float) -> float:
         mix = self._shown.mix
         return mix.song.position(at) if mix else self._cuts.to_song(at)
+
+    def _song_position(self, snap: Snapshot) -> float:
+        pending = self._awaiting_seek
+        return self._recording_position(pending.video if pending else snap.live_position())
+
+    def _advance_seek(self, snap: Snapshot) -> None:
+        pending = self._awaiting_seek
+        if pending is None:
+            return
+        if not snap.ok or snap.playback_key() != self._shown.snapshot.playback_key():
+            self._awaiting_seek = None
+            return
+        now = time.monotonic()
+        pending.video += (now - pending.updated_at) * pending.rate
+        pending.updated_at = now
+        pending.rate = getattr(snap, "playback_rate", 1.0) if snap.playing else 0.0
+        # Compare recording clocks. Only the renderer adds the manual offset.
+        reported = self._recording_position(snap.live_position())
+        if (now >= pending.deadline
+                or abs(reported - self._recording_position(pending.video)) <= SEEK_SETTLED_S):
+            self._awaiting_seek = None
+            self._static_mount_pending = True
 
     def _mix_is_current(self, *, local_offset=False) -> bool:
         snap = self.reader.snapshot
@@ -1139,7 +1196,7 @@ class Overlay:
 
     def _seek_to_line_at(self, y: int) -> None:
         """Jump to whichever line was clicked, if the player will allow it."""
-        if self._library and self._shown is not self._loading:
+        if self._shown is not self._loading:
             return
         lyr = self.lyrics
         if lyr is None or not lyr.synced:
@@ -1147,11 +1204,6 @@ class Overlay:
         for index, view in self._views.items():
             if view.y <= y <= view.y + view.height and index < len(lyr.lines):
                 target = lyr.lines[index][0] - self.offset
-                # The lead exists so a line appears before it is sung; seeking
-                # to a line means starting where it starts, so it comes back off.
-                # `target` stays in the recording's time because that is what the
-                # tick compares against; only the player is told where the video
-                # has to be for it.
                 video = self._cuts.to_video(target)
                 if self._shown.mix:
                     if not self._mix_is_current():
@@ -1159,17 +1211,19 @@ class Overlay:
                     video = self._shown.mix.song.seek(target, self.reader.snapshot.live_position())
                     if video is None:
                         return
-                if self.reader.seek(max(0.0, video), self._shown.snapshot):
-                    logger.info("seeking to line %d at %.2fs", index, target)
-                    # Move now rather than waiting for the next poll, and ignore
-                    # the position until it catches up. Without the guard the
-                    # view snapped straight back: the reader is still reporting
-                    # where playback was, so the very next frame recomputed the
-                    # old line and undid the jump, then jumped again half a
-                    # second later. That bounce is the delay, not the seek.
-                    self._awaiting_seek = (target, time.monotonic())
-                    self._go_to_line(index, lyr)
+                self._request_seek(max(0.0, video))
                 return
+
+    def _request_seek(self, destination: float) -> None:
+        gen, snapshot = self._shown.gen, self._shown.snapshot
+        seek = self.reader.seek
+
+        def request(_cancelled):
+            if seek(destination, snapshot):
+                return WorkerResult(gen, "seek", (destination, time.monotonic()))
+            return None
+
+        self._workers.submit("seek", request)
 
     def _go_to_line(self, index: int, lyr: Lyrics, *, animate: bool | None = None) -> None:
         """Make `index` the current line, animating when the move is small."""
@@ -1228,7 +1282,8 @@ class Overlay:
         snap = self.reader.snapshot
         if lyr is None or not lyr.lines or not snap.ok:
             return
-        self._set_offset(lyr.lines[0][0] - self._song_position(snap))
+        # Manual alignment must use the actual player, even during seek preview.
+        self._set_offset(lyr.lines[0][0] - self._recording_position(snap.live_position()))
 
     def _set_offset(self, seconds: float, *, track: Track | None = None):
         target = track or self._shown
@@ -1734,6 +1789,10 @@ class Overlay:
                 if content is not None:
                     if update.partial != "artwork":
                         track.lyrics = content.lyrics
+                        if track.timing and content.lyrics is not None:
+                            track.timing.path = {
+                                "local": "local_cache", "library": "pi", "lookup": "search",
+                            }.get(getattr(update, "origin", ""), "library")
                         track.lyrics_state = LYRICS_UNKNOWN if update.pending else lyrics_state(
                             content.lyrics)
                         track.cuts = content.cuts
@@ -1753,8 +1812,18 @@ class Overlay:
             if track is None:
                 continue
 
+            if result.kind == "seek":
+                if track is self._shown:
+                    video, accepted = result.value
+                    self._awaiting_seek = _PendingSeek(video, accepted, accepted + SEEK_GRACE_S)
+                    self._static_mount_pending = True
+                continue
+
             if result.kind == "lyrics":
                 track.lyrics = result.value
+                if track.timing:
+                    origin = getattr(result.value, "_lookup_path", "")
+                    track.timing.path = origin if origin in ("local_cache", "search") else "local"
                 track.lyrics_state = lyrics_state(result.value)
                 continue
 
@@ -1848,6 +1917,7 @@ class Overlay:
         self._cut_fade_at = None
         self.fetch_gen += 1
         self._workers.new_track()
+        self._awaiting_seek = None
         self._pending_art = None
         self._shown.scene = SCENE_OUTGOING
         previous = self._loading
@@ -1855,6 +1925,10 @@ class Overlay:
                         offset=0.0 if self._library else config.saved_offset(snap.track_key()),
                         scene=SCENE_PREPARING)
         loading.library_request = request
+        if snap.ok and not (mix and mix.key.startswith("demo/")):
+            loading.timing = _PlaybackTiming(
+                detected_at, _PlaybackTiming.source_for(snap, request, mix),
+                "dj" if mix else "library" if self._library else "local")
         # A fast skip can have two different sleeves in flight: the one on
         # screen and the fetched one that has yet to be promoted.
         prior_covers = [(track.snapshot, (track.library_request or {}).get("source", ""),
@@ -1880,6 +1954,12 @@ class Overlay:
             # Confirmation can restart lookup, but the original change owns the reveal time.
             loading.deadline = previous.deadline
             loading.lyrics_at = previous.lyrics_at
+            if not mix and not previous.mix:
+                # An identity confirmation belongs to the original playback
+                # change, even if its card was already drawn.
+                loading.timing = previous.timing
+                if loading.timing:
+                    loading.timing.source = _PlaybackTiming.source_for(snap, request, mix)
         self._loading = loading
 
         gen = loading.gen
@@ -1977,8 +2057,7 @@ class Overlay:
             if found is None:
                 return
             if found.intro:
-                logger.info("%s opens with %.1fs that is not the song",
-                            video_id, found.intro)
+                logger.info("video intro duration %.1fs", found.intro)
             return WorkerResult(gen, "cuts", found)
 
         self._workers.submit("cuts", work)
@@ -2059,9 +2138,6 @@ class Overlay:
                 named = library_content.release
             elif not player_only:
                 named = artwork.identify(candidates, album)
-            if named and not player_only:
-                logger.info("catalogue: %s - %s (%s)", named.artist, named.title,
-                            named.album or "no album")
             identified = named or artwork.Release()
             if cancelled.is_set():
                 return None
@@ -2255,7 +2331,6 @@ class Overlay:
         self._card_raw = None       # so the card re-derives against the new song
         if self._pending_art is None or self._dragging:
             self._forget_cover()
-        logger.info("now showing %s", self.track_key)
 
     def _forget_cover(self) -> None:
         """Drop the last song's cover, for a song that has none of its own.
@@ -3409,7 +3484,33 @@ class Overlay:
             self._fetching_key = snap.playback_key()
             self._start_fetch(snap, request)
 
+    def _record_playback_latency(self, frame_started: float, now: float) -> None:
+        """Record each stage once, after Tk has been given a visible frame."""
+        track = self._shown
+        timing = track.timing
+        if track is not self._loading or timing is None:
+            return
+        if timing.card_ms is None:
+            if not self._card_text or not self._card_text[0]:
+                return
+            timing.card_ms = round((now - timing.detected_at) * 1000)
+            logger.info("playback latency source=%s path=%s stage=card elapsed_ms=%d",
+                        timing.source, timing.path, timing.card_ms)
+        if self._lyrics_state != LYRICS_PRESENT or self._lyrics_reveal_pending:
+            return
+        # The first fade frame can still be identical to the backdrop.
+        if ((self._lyrics_fade_at is not None and frame_started <= self._lyrics_fade_at)
+                or (self._cut_fade_at is not None and frame_started <= self._cut_fade_at)):
+            return
+        view = self._views.get(self.line_index)
+        if view is not None and view._visible:
+            logger.info("playback latency source=%s path=%s stage=lyrics elapsed_ms=%d card_ms=%d",
+                        timing.source, timing.path, round((now - timing.detected_at) * 1000),
+                        timing.card_ms)
+            track.timing = None
+
     def _tick(self):
+        frame_started = time.monotonic()
         self._drain_actions()
         if self._closing:
             # Before the root, because half the border is not a widget: it is a
@@ -3475,6 +3576,7 @@ class Overlay:
         # generation first keeps that late answer from repainting the frame we
         # deliberately froze.
         self._drain_worker_results()
+        self._advance_seek(snap)
         retry_art_at = self._loading.retry_art_at
         if (retry_art_at is not None and time.monotonic() >= retry_art_at
                 and snap.ok and snap.playback_key() == self._loading.snapshot.playback_key()):
@@ -3636,20 +3738,6 @@ class Overlay:
             # video, and the lyrics are written against the recording. Without
             # any they are the same number.
             pos = self._song_position(snap) + self.offset
-            if self._awaiting_seek is not None:
-                target, since = self._awaiting_seek
-                # Keep counting from the jump rather than sitting on it. Holding
-                # the position still was what made the highlight freeze after a
-                # click: the sweep had nothing to advance along until the poll
-                # caught up, and then resumed with a lurch.
-                assumed = target + (time.monotonic() - since)
-                if self._shown.mix:
-                    assumed += self.offset
-                if (abs(pos - assumed) <= SEEK_SETTLED_S
-                        or (self._shown.mix and time.monotonic() - since > 2)):
-                    self._awaiting_seek = None      # the player caught up
-                else:
-                    pos = assumed                   # trust the jump, not the poll
             index = _display_line_index(lyr, pos)
             # Before the first line there is no active line, and the panel used
             # to sit empty until the singing started — which on a video with a
@@ -3739,14 +3827,18 @@ class Overlay:
         if stable_lyrics_scene and self._present_incoming_preview():
             interval = FAST_TICK_MS
 
-        if self._shown is not self._loading and self._loading.lyrics_at:
-            # Tk schedules after this frame's work. Don't add a full tick when
-            # drawing or a second skip has already used most of the fade.
-            until_card_ms = math.ceil((self._loading.card_at - time.monotonic()) * 1000)
-            interval = min(interval, max(1, until_card_ms))
         if self._shown.mix and self._dj_header.advance(self, time.monotonic(), live_transport):
             interval = FAST_TICK_MS
-        self.root.after(interval, self._tick)
+
+        # Tk's timer starts after drawing. Target a start-to-start interval,
+        # then cap it by the absolute card deadline without charging work twice.
+        now = time.monotonic()
+        if self._shown.timing is not None:
+            self._record_playback_latency(frame_started, now)
+        delay = interval - round((now - frame_started) * 1000)
+        if self._shown is not self._loading and self._loading.lyrics_at:
+            delay = min(delay, math.ceil((self._loading.card_at - now) * 1000))
+        self.root.after(max(1, delay), self._tick)
 
     def _present_incoming_preview(self) -> bool:
         """Guarantee the next lyric below; true while its fade is moving."""

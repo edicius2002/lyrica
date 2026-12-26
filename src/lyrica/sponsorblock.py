@@ -39,7 +39,7 @@ from lyrica import config
 logger = logging.getLogger(__name__)
 
 API = "https://sponsor.ajay.app/api/skipSegments"
-HEADERS = {"User-Agent": "lyrica/0.2.7 (personal overlay)"}
+HEADERS = {"User-Agent": "lyrica/0.2.8 (personal overlay)"}
 
 # How much of the video's digest is sent. Four hex characters is what the
 # service's own privacy endpoint takes, and it returns every video sharing them.
@@ -152,6 +152,22 @@ def _spans(entries: list, video_id: str) -> tuple:
     return ()
 
 
+def _cached(path: Path) -> tuple[bool, Cuts | None]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - path.stat().st_mtime < TTL_S:
+            return True, Cuts(tuple(tuple(s) for s in raw)) if raw is not None else None
+    except (OSError, ValueError, TypeError):
+        pass
+    return False, None
+
+
+def cached_miss(video_id: str) -> bool:
+    """A fresh negative response distinguishes an unannotated video from an outage."""
+    found, cuts = _cached(_path(video_id))
+    return found and cuts is None
+
+
 def cuts_for(video_id: str) -> Cuts | None:
     """What is not the song in this video, or None if nobody has said.
 
@@ -162,12 +178,9 @@ def cuts_for(video_id: str) -> Cuts | None:
     if not video_id:
         return None
     path = _path(video_id)
-    try:
-        cached = json.loads(path.read_text(encoding="utf-8"))
-        if time.time() - path.stat().st_mtime < TTL_S:
-            return Cuts(tuple(tuple(s) for s in cached)) if cached is not None else None
-    except (OSError, ValueError):
-        pass
+    found, cached = _cached(path)
+    if found:
+        return cached
 
     prefix = hashlib.sha256(video_id.encode()).hexdigest()[:PREFIX]
     try:

@@ -77,6 +77,10 @@ node --test browser/chrome/tests/companion.test.mjs browser/chrome/tests/recogni
 
 To build a standalone Windows executable, run `pyinstaller lyrica.spec`. The output is `dist\Lyrica.exe`. The executable includes Python and the application dependencies. Supply credentials separately through environment variables or a local `.env` file beside the executable.
 
+Run `dist\Lyrica.exe --check-package` to check the packaged resources, playback
+clocks and a temporary SQLite store. A zero exit code indicates success. This
+check skips the overlay, single-instance notification, media controls and network.
+
 See the [documentation index](docs/README.md) for architecture, integration contracts, and evaluation reports.
 
 ## License

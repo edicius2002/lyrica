@@ -4,9 +4,10 @@ import logging
 import os
 import re
 from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Event
 
 from lyrica import artwork, config, dj_cache, dj_catalog, youtube
 from lyrica.artist_names import release_artist_relation
@@ -233,7 +234,8 @@ def likely_set(title: str, duration: float, channel: str = "", *, tagged: bool =
                           r"(?:\bat\b|[@|]).*\b20\d\d\b", title)))
 
 
-def _automatic(video_id, title, duration, chapters, as_set, library):
+def _native_listing(video_id, title, duration, chapters, as_set):
+    """Return None only when a public lookup could still supply a listing."""
     if duration < 300 or _NON_MUSIC.search(title):
         return []
     known = dj_catalog.bundled(video_id, duration)
@@ -248,8 +250,10 @@ def _automatic(video_id, title, duration, chapters, as_set, library):
         return songs
     if known:
         return parse(known, duration)
-    if not likely:
-        return []
+    return None if likely else []
+
+
+def _remote_listing(video_id, title, duration, library, cancelled, preview, defer):
     public = duration >= 1200 and os.getenv("LYRICA_DJ_PUBLIC_LISTS") != "0"
     profile = "public"
     if youtube.api_key():
@@ -263,9 +267,11 @@ def _automatic(video_id, title, duration, chapters, as_set, library):
         if cached is not None:
             return [Segment(start, min(end, duration), artist, name)
                     for start, end, artist, name in cached if start < duration]
-    songs, complete = _lookup_listing(video_id, title, duration, public)
-    if cacheable and (songs or complete):
-        dj_cache.save(key, songs, shared)
+    if cancelled.is_set():
+        return []
+    songs, complete = _lookup_listing(video_id, title, duration, public, cancelled, preview)
+    if cacheable and (songs or complete) and not cancelled.is_set():
+        dj_cache.save(key, songs, shared, complete=complete, defer=defer)
     return songs
 
 
@@ -280,28 +286,29 @@ def _comment_tracks(text, duration, title):
     return songs
 
 
-def _lookup_listing(video_id, title, duration, public):
+def _lookup_listing(video_id, title, duration, public, cancelled, preview):
     metadata = (dj_cache.metadata(video_id, duration, "api", lambda: youtube.metadata_for(video_id))
                 if youtube.api_key() else youtube.metadata_for(video_id))
     complete = metadata is not None
     description, public_title = metadata or ("", "")
-    if not description and not public_title and public:
+    if not description and not public_title and public and not cancelled.is_set():
         description, public_title = dj_cache.metadata(
             video_id, duration, "page", lambda: dj_catalog.video_info(video_id, duration))
     songs = parse(description, duration, set_title=title)
     if len({(s.artist, s.title) for s in songs if s.title}) >= 3:
         return songs, True
-    if metadata is not None:
+    if metadata is not None and not cancelled.is_set():
         for page in youtube.comment_pages(video_id):
-            if page is None:
+            if page is None or cancelled.is_set():
                 complete = False
                 break
             best = max((_comment_tracks(text, duration, title) for text in page),
                        key=lambda rows: sum(bool(song.title) for song in rows), default=[])
             if best:
                 return best, True
-    if public:
-        primary, extra = dj_catalog.public(video_id, duration, public_title)
+    if public and not cancelled.is_set():
+        options = {"preview": preview} if preview else {}
+        primary, extra = dj_catalog.public(video_id, duration, public_title, **options)
         complete = complete and primary is not None and extra is not None and bool(public_title)
         first = _public_tracks(primary or "", duration)
         second = _public_tracks(extra or "", duration)
@@ -367,8 +374,9 @@ def _complete_list(first, second):
 
 
 def load(video_id: str, title: str, duration: float, chapters: str = "", *,
-         as_set: bool = False, library=None) -> list[Segment]:
-    """Local imports win. Only ask for public metadata on likely DJ videos."""
+         as_set: bool = False, library=None, local_only=False,
+         cancelled: Event | None = None, preview=None, defer=None) -> list[Segment] | None:
+    """Local imports win. In local-only mode, None requests a remote lookup."""
     if not _VIDEO.fullmatch(video_id) or not 0 < duration < 86400:
         return []
     base = directory() / video_id
@@ -379,7 +387,21 @@ def load(video_id: str, title: str, duration: float, chapters: str = "", *,
         if local or data.get("tracklist"):
             songs = parse(local or data["tracklist"], duration, set_title=title if local else "")
         else:
-            songs = _automatic(video_id, title, duration, chapters, as_set, library)
+            songs = _native_listing(video_id, title, duration, chapters, as_set)
+            if songs is None:
+                if local_only:
+                    return None
+                cancelled = cancelled or Event()
+
+                def publish(text):
+                    if not text or cancelled.is_set():
+                        return
+                    rows = _public_tracks(text, duration)
+                    if len({(fold(s.artist), fold(s.title)) for s in rows if s.title}) >= 3:
+                        preview.set_result(_merge(video_id, duration, rows, data) if data else rows)
+
+                songs = _remote_listing(video_id, title, duration, library, cancelled,
+                                        publish if preview is not None else None, defer)
         if data:
             songs = _merge(video_id, duration, songs, data)
         if songs and songs[0].start > 0:
@@ -492,6 +514,9 @@ class Player:
     def __init__(self, library=None):
         self.library = library
         self.workers = TrackWorkers()
+        self.listings = TrackWorkers()
+        self._sharing = TrackWorkers()
+        self._preview = self._preview_slot = None
         saved = config.settings().get("dj_sets", [])
         if not isinstance(saved, list):
             saved = []
@@ -514,10 +539,14 @@ class Player:
         self.unlisted = None
 
     def close(self):
+        self._sharing.close()
+        self.listings.close()
         self.workers.close()
         self.disk.shutdown(wait=False)
 
     def reset(self):
+        self.listings.new_track()
+        self._preview = self._preview_slot = None
         self.workers.new_track()
         self._signals = None
         self._covers.clear()
@@ -594,18 +623,21 @@ class Player:
     def _queue(self, i):
         slot = self.slots[i]
         lane = f"dj-{i % 3}"
-        if slot.ready or self.pending.get(lane) == i:
+        if slot.ready or self.pending.get(lane) == i or slot is self._preview_slot:
             return
         self.pending[lane] = i
+        self._fetch_slot(slot, lane)
+
+    def _fetch_slot(self, slot, lane):
         video = self.video_id
 
         def fetch(cancelled):
             try:
                 answer = _resolve(video, slot.song)
             except Exception:  # noqa: BLE001 - finish the slot even when a provider fails
-                logger.warning("DJ lyric lookup failed for segment %d", i)
+                logger.warning("DJ lyric lookup failed for listed segment")
                 answer = slot.song, None
-            return WorkerResult(i, lane, answer)
+            return WorkerResult(0, lane, (slot, answer))
 
         self.workers.submit(lane, fetch)
 
@@ -707,6 +739,14 @@ class Player:
             self._lookup(self.live, "live")
         return self.live
 
+    def _defer_share(self, write):
+        # One running write and the newest waiting one. A newer video may
+        # supersede a queued share, but its validated local copy is durable.
+        def save(_cancelled):
+            write()
+
+        self._sharing.submit("share", save)
+
     def _check_listing(self, title, duration, channel, tagged, chapters):
         """A late tag or chapter list can upgrade the card without restarting live audio."""
         video_id = self.video_id
@@ -719,11 +759,48 @@ class Player:
                 refresh = True
         self._signals = signals
         if refresh:
+            # Invalidate even a ready remote answer before draining it. Local
+            # files and chapters have their own lane, independent of live audio
+            # and any HTTP request still waiting for a response.
+            self.listings.new_track()
+            self._preview = self._preview_slot = None
             self.chapters = chapters
             as_set = bool(self.searching or self.unlisted)
-            self.workers.submit("set", lambda _: WorkerResult(
-                0, "set", load(video_id, title, duration, chapters, as_set=as_set,
-                               library=self.library)))
+            self.listings.submit("local", lambda _: WorkerResult(
+                0, "local", load(video_id, title, duration, chapters, as_set=as_set,
+                                 local_only=True)))
+        for result in self.listings.drain():
+            if result.value is None:
+                self._preview = Future()
+                self.listings.submit("remote", lambda cancel, preview=self._preview: WorkerResult(
+                    0, "remote", load(video_id, title, duration, as_set=True,
+                                      library=self.library, cancelled=cancel,
+                                      preview=preview, defer=self._defer_share)))
+                continue
+            self._preview = None
+            if self.searching and not result.value:
+                self.unlisted = self.searching
+                self.unlisted.status = "DJ set · No tracklist"
+            self.searching = None
+            self.slots = [Slot(s.key(video_id), s, ready=not s.title) for s in result.value]
+
+    def _preview_at(self, at):
+        # Keep a credit already on screen until its interval ends. The merged
+        # list governs subsequent tracks and gets the usual lyric prefetch.
+        if self._preview_slot:
+            current = self._preview_slot.song
+            if current.start <= at < current.end:
+                return self._preview_slot
+            self._preview_slot = None
+        if self._preview is None or not self._preview.done():
+            return None
+        rows = self._preview.result()
+        i = bisect_right(rows, at, key=lambda s: s.start) - 1
+        if i >= 0 and rows[i].title and at < rows[i].end:
+            song = rows[i]
+            self._preview_slot = Slot(song.key(self.video_id), song)
+            self._fetch_slot(self._preview_slot, "preview")
+        return self._preview_slot
 
     def observe(self, video_id: str, title: str, duration: float, at: float,
                 chapters: str = "", recognition: Recognition | str | None = None, *,
@@ -750,17 +827,12 @@ class Player:
                 slot, lyrics = result.value
                 slot.lyrics = lyrics
                 slot.ready = True
-            elif result.kind == "set":
-                if self.searching and not result.value:
-                    self.unlisted = self.searching
-                    self.unlisted.status = "DJ set · No tracklist"
-                self.searching = None
-                self.slots = [Slot(s.key(video_id), s, ready=not s.title)
-                              for s in result.value]
             else:
                 self.pending.pop(result.kind, None)
-                slot = self.slots[result.gen]
-                slot.song, slot.lyrics = result.value
+                slot, answer = result.value
+                song, slot.lyrics = answer
+                # A merged listing can shorten the active preview interval.
+                slot.song = replace(song, end=slot.song.end)
                 slot.ready = True
         live = self._listen(recognition, duration, at)
         if not live or not live.song.title:
@@ -774,14 +846,24 @@ class Player:
                     live.key = listed.key
                     break
             return self._review(live)
+        preview = self._preview_at(at)
         if not self.slots:
-            return live or self.searching or self.unlisted
+            return self._review(preview) if preview else live or self.searching or self.unlisted
         i = max(0, bisect_right(self.slots, at, key=lambda s: s.song.start) - 1)
         if self.index != i:
+            if preview:
+                merged = self.slots[i]
+                if merged.key == preview.key:
+                    self.slots[i] = preview
+                    preview.song = replace(preview.song, end=merged.song.end)
+                elif merged.song.end < preview.song.end:
+                    preview.song = replace(preview.song, end=merged.song.end)
             self.index = i
             for j in range(i, min(i + 3, len(self.slots))):
                 self._queue(j)
         listed = self.slots[i]
+        if preview:
+            return self._review(preview)
         if not listed.song.title:
             return live or listed
         listed.status = ""

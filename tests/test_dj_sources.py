@@ -41,6 +41,33 @@ def comment(text, video=VIDEO):
                         "topLevelComment": {"snippet": {"textDisplay": text}}}}
 
 
+def test_partial_lookups_are_short_lived_and_never_shared(monkeypatch):
+    now = 100
+    monkeypatch.setattr(dj_cache, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(dj_catalog, "video_info", lambda *_: ("", "Event"))
+    monkeypatch.setattr(dj_catalog, "public", lambda *_: (TRACKS, None))
+    shared = []
+    library = SimpleNamespace(dj_listing=lambda body, write: (404, shared.append(write)))
+    assert dj.load(VIDEO, "DJ set", 3600, library=library)
+    assert shared == [False]
+    assert dj_cache.read(KEY, None)
+    now += 900
+    assert dj_cache.read(KEY, None) is None
+
+
+def test_richer_shared_listing_supersedes_local_miss_and_survives_a_late_write():
+    expires = int(time.time()) + 600
+    rows = [[0, 120, "A", "First"], [120, 240, "B", "Second"]]
+    with closing(sqlite3.connect(":memory:")) as db:
+        library = SimpleNamespace(
+            dj_listing=lambda body, write: dj_cache.exchange(db, body, write=write))
+        dj_cache.save(KEY, [], None)
+        dj_cache.exchange(db, dict(KEY, rows=rows, expires=expires), write=True)
+        dj_cache.exchange(db, dict(KEY, rows=rows[:1], expires=expires + 1), write=True)
+        assert dj_cache.read(KEY, library) == rows
+        assert dj_cache.read(KEY, None) == rows
+
+
 def test_paste_timed_columns_without_network():
     text = "1\t0:00\tA\tOpening\tLabel\n4:00\tB\tNext\n8:00\tID\tID"
     assert dj.parse(text, 900) == [
