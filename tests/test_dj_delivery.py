@@ -24,6 +24,21 @@ def wait_for(read):
     pytest.fail("DJ result did not arrive")
 
 
+def close_player(player):
+    # In production close() cancels queued work without blocking the UI. Let
+    # in-flight lookups finish before pytest restores the real providers.
+    player.close()
+
+    def idle():
+        for workers in (player.workers, player.listings, player._sharing):
+            with workers._lock:
+                if workers._active:
+                    return False
+        return True
+
+    wait_for(idle)
+
+
 @pytest.fixture(autouse=True)
 def offline(monkeypatch, tmp_path):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
@@ -66,7 +81,7 @@ def test_first_reliable_list_is_visible_while_the_other_is_blocked(monkeypatch, 
         assert wait_for(lambda: writes)[0]["rows"][1][3] == "Next"
     finally:
         release.set()
-        player.close()
+        close_player(player)
 
 
 def test_five_changes_keep_only_the_newest_waiting_share(monkeypatch):
@@ -96,7 +111,7 @@ def test_five_changes_keep_only_the_newest_waiting_share(monkeypatch):
         assert get_ident() not in threads
     finally:
         release.set()
-        player.close()
+        close_player(player)
 
 
 def test_new_chapters_cancel_preview_and_discard_late_share(monkeypatch):
@@ -129,4 +144,4 @@ def test_new_chapters_cancel_preview_and_discard_late_share(monkeypatch):
         assert not writes
     finally:
         release.set()
-        player.close()
+        close_player(player)
