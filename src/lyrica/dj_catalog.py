@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from lyrica import config, dj_mcp
+from lyrica import config, dj_archives, dj_mcp
 from lyrica.sessions import Snapshot
 
 logger = logging.getLogger(__name__)
@@ -337,9 +337,13 @@ def _additional(video, duration, title):
 
 def public(video, duration, title=""):
     if os.getenv("LYRICA_DJ_PUBLIC_LISTS") == "0" or not re.fullmatch(r"[\w-]{11}", video):
-        return "", ""
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="setdigger") as pool:
+        return "", "", ""
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="dj-list") as pool:
         extra = pool.submit(_additional, video, round(duration), title)
+        archive = None
+        if os.getenv("LYRICA_DJ_ARCHIVES") != "0":
+            archive = pool.submit(dj_archives.lookup, video, round(duration), title)
         primary = _public(video, round(duration))
         secondary = extra.result()
-    return primary, secondary
+        rows = archive.result() if archive else []
+    return primary, secondary, _timed_rows(rows, duration) if rows is not None else None

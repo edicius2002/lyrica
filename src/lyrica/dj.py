@@ -254,10 +254,15 @@ def _automatic(video_id, title, duration, chapters, as_set, library):
     profile = "public"
     if youtube.api_key():
         profile = "api" if os.getenv("LYRICA_DJ_COMMENTS") == "0" else "comments"
-    key = dict(video=video_id, seconds=round(duration), profile=profile)
     # Disabled public lookups must also avoid sending the video to the Pi.
     shared = library if public else None
     cacheable = public or profile != "public"
+    if not public:
+        profile += "-youtube"
+    elif os.getenv("LYRICA_DJ_ARCHIVES") != "0":
+        # An old negative cache entry cannot speak for the new providers.
+        profile += "-archives"
+    key = dict(video=video_id, seconds=round(duration), profile=profile)
     if cacheable:
         cached = dj_cache.read(key, shared)
         if cached is not None:
@@ -265,7 +270,7 @@ def _automatic(video_id, title, duration, chapters, as_set, library):
                     for start, end, artist, name in cached if start < duration]
     songs, complete = _lookup_listing(video_id, title, duration, public)
     if cacheable and (songs or complete):
-        dj_cache.save(key, songs, shared)
+        dj_cache.save(key, songs, shared, complete=complete)
     return songs
 
 
@@ -301,13 +306,18 @@ def _lookup_listing(video_id, title, duration, public):
             if best:
                 return best, True
     if public:
-        primary, extra = dj_catalog.public(video_id, duration, public_title)
-        complete = complete and primary is not None and extra is not None and bool(public_title)
-        first = _public_tracks(primary or "", duration)
-        second = _public_tracks(extra or "", duration)
-        if len({(s.artist, s.title) for s in second if s.title}) < 3:
-            return first, complete
-        return _complete_list(first, second), complete
+        primary, extra, archive = dj_catalog.public(video_id, duration, public_title)
+        complete = complete and None not in (primary, extra, archive) and bool(public_title)
+        songs = _public_tracks(primary or "", duration)
+        for text, community in ((extra, False), (archive, True)):
+            if not text:
+                continue
+            supplement = _public_tracks(text, duration)
+            if community:
+                supplement = _orient_credits(video_id, supplement, public_title)
+            if len({(fold(s.artist), fold(s.title)) for s in supplement if s.title}) >= 3:
+                songs = _complete_list(songs, supplement)
+        return songs if any(s.title for s in songs) else [], complete
     return [], complete
 
 
@@ -340,11 +350,32 @@ def _public_tracks(text, duration):
     return songs
 
 
-def _complete_list(first, second):
-    """Fill holes only with tracks that start inside them. Never shift a clock."""
-    base, supplement = sorted((first, second), key=lambda rows: sum(bool(s.title) for s in rows),
-                              reverse=True)
-    if not base or not supplement:
+def _orient_credits(video, songs, title):
+    """Community lists can mix title-first and artist-first lines."""
+    # Artist credits cross-checked on PlayedNext. The SoundCloud recordings
+    # have different clocks, so never import their offsets into YouTube.
+    artists = {
+        "-Lpk02lBkSw": {"kachu2k", "absrismusic", "eargasm god", "zwilling", "dvaid"},
+        "Q3gN-k5z1dg": {"stoltenhoff", "boltcore", "ueberrest", "noimage"},
+    }.get(video, set())
+    credits = {(s.artist, s.title) for s in songs if s.title}
+    reverse = (_title_first(credits, title)
+               or len({fold(right) for _, right in credits} & artists) >= 3)
+    result = []
+    for song in songs:
+        left, right = song.artist, song.title
+        likely_title = _VERSION.search(right) or fold(left) in artists
+        if fold(right) in artists or (reverse and not likely_title):
+            song = replace(song, artist=right, title=left)
+        result.append(song)
+    return result
+
+
+def _complete_list(base, supplement):
+    """Earlier providers own their intervals. Fill gaps without shifting a clock."""
+    if not any(s.title for s in base):
+        return supplement
+    if not supplement:
         return base
     if base[0].start > 0:
         base = [Segment(0, base[0].start, "", ""), *base]

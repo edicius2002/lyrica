@@ -19,10 +19,10 @@ _calls = {_WHATS: deque(), _DIGGER: deque()}
 _retry = {}
 
 
-def _reserve(url):
+def reserve(url):
     with _lock:
         now = time.monotonic()
-        calls = _calls[url]
+        calls = _calls.setdefault(url, deque())
         while calls and calls[0] <= now - 3600:
             calls.popleft()
         if (now < _retry.get(url, 0) or len(calls) >= 100
@@ -30,6 +30,12 @@ def _reserve(url):
             return False
         calls.append(now)
         return True
+
+
+def backoff(url, delay):
+    seconds = int(delay) if re.fullmatch("[0-9]{1,7}", delay) else 3600
+    with _lock:
+        _retry[url] = max(_retry.get(url, 0), time.monotonic() + max(60, seconds))
 
 
 def _result(response, seq):
@@ -61,10 +67,7 @@ def _post(session, url, method, params, seq=None):
     with session.post(url, json=payload, timeout=(3, 5), stream=True,
                       allow_redirects=False) as response:
         if response.status_code == 429:
-            delay = response.headers.get("Retry-After", "")
-            seconds = int(delay) if re.fullmatch("[0-9]{1,7}", delay) else 3600
-            with _lock:
-                _retry[url] = time.monotonic() + max(60, seconds)
+            backoff(url, response.headers.get("Retry-After", ""))
         if response.status_code != (200 if seq else 202):
             raise ValueError("MCP service unavailable")
         if method == "initialize" and "Mcp-Session-Id" in response.headers:
@@ -73,7 +76,7 @@ def _post(session, url, method, params, seq=None):
 
 
 def _call(url, name, arguments):
-    if not _reserve(url):
+    if not reserve(url):
         return None
     try:
         with requests.Session() as session:

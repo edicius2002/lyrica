@@ -11,13 +11,13 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from lyrica import dj, dj_cache, dj_catalog, dj_mcp, youtube
+from lyrica import dj, dj_archives, dj_cache, dj_catalog, dj_mcp, youtube
 from lyrica.library.client import LibraryClient
 from lyrica.library.server import Library, make_server
 from lyrica.library.store import Store
 
 VIDEO = "abcdefghijk"
-KEY = dict(video=VIDEO, seconds=3600, profile="public")
+KEY = dict(video=VIDEO, seconds=3600, profile="public-archives")
 TRACKS = "0:00 A - First\n4:00 B - Second\n8:00 C - Third"
 
 
@@ -25,7 +25,7 @@ TRACKS = "0:00 A - First\n4:00 B - Second\n8:00 C - Third"
 def offline(tmp_path, monkeypatch):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
     for key in ("LYRICA_YOUTUBE_KEY", "LYRICA_DJ_COMMENTS", "LYRICA_DJ_PUBLIC_LISTS",
-                "LYRICA_DJ_MCP", "LYRICA_DJ_SHARED_CACHE"):
+                "LYRICA_DJ_MCP", "LYRICA_DJ_SHARED_CACHE", "LYRICA_DJ_ARCHIVES"):
         monkeypatch.delenv(key, raising=False)
     request = requests.Session.request
 
@@ -39,6 +39,117 @@ def offline(tmp_path, monkeypatch):
 def comment(text, video=VIDEO):
     return {"snippet": {"videoId": video,
                         "topLevelComment": {"snippet": {"textDisplay": text}}}}
+
+
+def tube_page(video=VIDEO):
+    info = {"@type": "VideoObject", "duration": "PT1H",
+            "embedUrl": "https://www.youtube.com/embed/" + video,
+            "url": "https://tube.yt/?v=" + video}
+    return (f'<script type="application/ld+json">{json.dumps([info])}</script>'
+            "<h2>More like this</h2><ol><li>0:01 Other - Video</li></ol>"
+            "<h2>Tracklist</h2><ol><li>0:00 A - First</li><li>1:00 ID</li>"
+            "<li>2:00 B &amp; Band - Second</li><li>4:00 C - Third</li>"
+            "<li>5:00 Guest - Unknown ???</li><li>6:00 @user - www.bad</li></ol>")
+
+
+def test_archive_checks_the_recording_and_preserves_unknown_boundaries(monkeypatch):
+    page = tube_page()
+    assert not dj_archives.tube_rows(page, VIDEO, 3595)
+    assert not dj_archives.tube_rows(page, "bbbbbbbbbbb", 3600)
+    assert not dj_archives.tube_rows(page.replace("1:00 ID", "0:00 ID"), VIDEO, 3600)
+    monkeypatch.setattr(dj_catalog, "_public", lambda *_: "")
+    monkeypatch.setattr(dj_catalog, "_additional", lambda *_: "")
+    monkeypatch.setattr(dj_catalog, "video_info", lambda *_: ("", "Public title"))
+    calls = []
+    monkeypatch.setattr(dj_archives, "_get", lambda *args: calls.append(args) or page)
+    dj_cache.save(dict(KEY, profile="public"), [], None)
+    songs = dj.load(VIDEO, "Private session DJ set", 3600)
+    assert songs[:3] == [dj.Segment(0, 60, "A", "First"), dj.Segment(60, 120, "", ""),
+                         dj.Segment(120, 240, "B & Band", "Second")]
+    assert sum(bool(s.title) for s in songs) == 3
+    assert calls == [("https://tube.yt", "/?v=" + VIDEO)]
+    monkeypatch.setenv("LYRICA_DJ_ARCHIVES", "0")
+    assert not dj.load(VIDEO, "DJ set", 3600)
+    assert dj_catalog.public(VIDEO, 3600) == ("", "", "")
+    assert len(calls) == 1
+
+
+def test_full_fallback_requires_the_right_section_and_clock(monkeypatch):
+    def section(video, name):
+        return (f'<section class="od-tlset"><img src="https://i.ytimg.com/vi/{video}/x">'
+                '<span data-od="duration">1:00:00</span>'
+                f'<button aria-label="Jump to this track, 1:02: A – {name}"></button>'
+                '</section>')
+
+    page = section("bbbbbbbbbbb", "Wrong") + section(VIDEO, "Right")
+    assert not dj_archives.full_rows(page, VIDEO, 3590)
+    calls = []
+
+    def get(host, path):
+        calls.append((host, path))
+        return page if host == dj_archives.FULL else ""
+
+    monkeypatch.setattr(dj_archives, "_get", get)
+    assert dj_archives.lookup(VIDEO, 3600, "Fred again.. - Rooftop Live") == [(62, "A – Right")]
+    assert calls[-1] == ("https://fulldjset.com", "/artists/fred-again/tracklists")
+    assert dj_archives.lookup(VIDEO, 3600, "") == []
+    assert len(calls) == 3
+
+
+def test_archive_transport_limits_and_retries(monkeypatch):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(dj_mcp, "_calls", {})
+    monkeypatch.setattr(dj_mcp, "_retry", {})
+    reply = SimpleNamespace(status_code=200, headers={"Content-Type": "text/html"},
+                            iter_content=lambda _: [b"x" * 1_500_001])
+
+    def get(_url, **kwargs):
+        assert not kwargs["allow_redirects"] and kwargs["stream"]
+        return nullcontext(reply)
+
+    monkeypatch.setattr(requests, "get", get)
+    assert dj_archives._get(dj_archives.TUBE, "/") is None
+    reply.status_code = 429
+    assert dj_archives._get(dj_archives.TUBE, "/") is None
+    assert not dj_mcp.reserve(dj_archives.TUBE)
+    assert dj_mcp.reserve(dj_archives.FULL)
+
+
+def test_credit_order_is_scoped_to_the_recording_and_keeps_remixes():
+    songs = dj.parse("0:12 One - zwilling.\n1:48 Two - KACHU2k\n8:24 Three - Absrismusic\n"
+                     "9:30 Band - Four (Guest Bootleg)", 3686)
+    assert dj._orient_credits(VIDEO, songs, "") == songs
+    fixed = dj._orient_credits("-Lpk02lBkSw", songs, "")
+    assert [(s.start, s.title) for s in fixed] == [
+        (12, "One"), (108, "Two"), (504, "Three"), (570, "Four (Guest Bootleg)")]
+
+
+def test_partial_lookups_are_short_lived_and_never_shared(monkeypatch):
+    now = 100
+    monkeypatch.setattr(dj_cache, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(dj_catalog, "video_info", lambda *_: ("", "Event"))
+    monkeypatch.setattr(dj_catalog, "public", lambda *_: (None, "", TRACKS))
+    shared = []
+    library = SimpleNamespace(dj_listing=lambda body, write: (404, shared.append(write)))
+    assert dj.load(VIDEO, "DJ set", 3600, library=library)
+    assert shared == [False]
+    assert dj_cache.read(KEY, None)
+    now += 900
+    assert dj_cache.read(KEY, None) is None
+
+
+def test_richer_shared_listing_supersedes_local_miss_and_survives_a_late_write():
+    expires = int(time.time()) + 600
+    rows = [[0, 120, "A", "First"], [120, 240, "B", "Second"]]
+    with closing(sqlite3.connect(":memory:")) as db:
+        library = SimpleNamespace(
+            dj_listing=lambda body, write: dj_cache.exchange(db, body, write=write))
+        dj_cache.save(KEY, [], None)
+        dj_cache.exchange(db, dict(KEY, rows=rows, expires=expires), write=True)
+        dj_cache.exchange(db, dict(KEY, rows=rows[:1], expires=expires + 1), write=True)
+        assert dj_cache.read(KEY, library) == rows
+        assert dj_cache.read(KEY, None) == rows
 
 
 def test_paste_timed_columns_without_network():
@@ -73,7 +184,7 @@ def test_disabled_cache_and_service_failure_do_not_block_the_local_list(monkeypa
 
     library = SimpleNamespace(dj_listing=missing)
     monkeypatch.setattr(dj_catalog, "video_info", lambda *_: ("", "Title"))
-    monkeypatch.setattr(dj_catalog, "public", lambda *_: (TRACKS, ""))
+    monkeypatch.setattr(dj_catalog, "public", lambda *_: (TRACKS, "", ""))
     assert dj.load(VIDEO, "DJ Set", 3600, library=library)
     assert len(requests_made) == 2
     monkeypatch.setenv("LYRICA_DJ_SHARED_CACHE", "0")
@@ -91,7 +202,7 @@ def test_rate_limit_observes_retry_after(monkeypatch):
     with pytest.raises(ValueError):
         dj_mcp._post(session, dj_mcp._WHATS, "tools/call", {}, 2)
     assert dj_mcp._retry[dj_mcp._WHATS] == 910
-    assert not dj_mcp._reserve(dj_mcp._WHATS)
+    assert not dj_mcp.reserve(dj_mcp._WHATS)
 
 
 def test_comments_stop_at_a_credible_list_and_skip_unrelated_videos(monkeypatch):
@@ -204,13 +315,13 @@ def test_mcp_minute_and_hour_limits_are_independent_per_service(monkeypatch):
     monkeypatch.setattr(dj_mcp, "_calls", {dj_mcp._WHATS: deque(), dj_mcp._DIGGER: deque()})
     monkeypatch.setattr(dj_mcp, "_retry", {})
     for _ in range(10):
-        assert all(dj_mcp._reserve(dj_mcp._WHATS) for _ in range(10))
-        assert not dj_mcp._reserve(dj_mcp._WHATS)
+        assert all(dj_mcp.reserve(dj_mcp._WHATS) for _ in range(10))
+        assert not dj_mcp.reserve(dj_mcp._WHATS)
         now += 60
-    assert not dj_mcp._reserve(dj_mcp._WHATS)
-    assert dj_mcp._reserve(dj_mcp._DIGGER)
+    assert not dj_mcp.reserve(dj_mcp._WHATS)
+    assert dj_mcp.reserve(dj_mcp._DIGGER)
     now = 3600
-    assert dj_mcp._reserve(dj_mcp._WHATS)
+    assert dj_mcp.reserve(dj_mcp._WHATS)
 
 
 def test_confirmed_miss_expires_and_cannot_block_chapters_or_a_new_key(monkeypatch):
@@ -218,7 +329,7 @@ def test_confirmed_miss_expires_and_cannot_block_chapters_or_a_new_key(monkeypat
     calls = []
     monkeypatch.setattr(dj_cache, "time", SimpleNamespace(time=lambda: now))
     monkeypatch.setattr(dj_catalog, "video_info", lambda *_: ("", "Event"))
-    monkeypatch.setattr(dj_catalog, "public", lambda *_: calls.append(1) or ("", ""))
+    monkeypatch.setattr(dj_catalog, "public", lambda *_: calls.append(1) or ("", "", ""))
     assert not dj.load(VIDEO, "DJ set", 3600)
     assert not dj.load(VIDEO, "DJ set", 3600)
     assert dj.load(VIDEO, "DJ set", 3600, TRACKS)
@@ -233,7 +344,7 @@ def test_confirmed_miss_expires_and_cannot_block_chapters_or_a_new_key(monkeypat
 
 def test_transient_miss_and_disabled_providers_do_not_create_negative_cache(monkeypatch):
     monkeypatch.setattr(dj_catalog, "video_info", lambda *_: ("", "Event"))
-    monkeypatch.setattr(dj_catalog, "public", lambda *_: (None, ""))
+    monkeypatch.setattr(dj_catalog, "public", lambda *_: (None, "", ""))
     assert not dj.load(VIDEO, "DJ set", 3600)
     assert dj_cache.read(KEY, None) is None
     monkeypatch.setenv("LYRICA_DJ_PUBLIC_LISTS", "0")
@@ -251,9 +362,14 @@ def test_two_devices_share_public_timing_but_not_private_imports(tmp_path, monke
         clients = [LibraryClient(endpoint, "test", tmp_path / name) for name in ("one", "two")]
         try:
             monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path / "one"))
-            monkeypatch.setattr(dj_catalog, "public", lambda *_: (TRACKS, ""))
+            monkeypatch.setattr(dj_catalog, "public", lambda *_: (
+                "0:00 Verified - First\n1:00 ID",
+                "0:00 A - Conflict\n2:00 B - Second\n3:00 ID\n6:00 D - Fourth",
+                "0:00 X - Incorrect\n2:00 Z - Wrong\n4:00 C - Third\n7:00 E - Last"))
             expected = dj.load(VIDEO, "DJ set", 3600, library=clients[0])
-            assert len(expected) == 3
+            assert [(s.start, s.end, s.title) for s in expected if s.title] == [
+                (0, 60, "First"), (120, 180, "Second"), (240, 360, "Third"),
+                (360, 3600, "Fourth")]
             (dj.directory() / f"{VIDEO}.txt").write_text("0:00 My - Private", encoding="utf8")
             assert dj.load(VIDEO, "DJ set", 3600, library=clients[0])[0].title == "Private"
             monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path / "two"))

@@ -18,14 +18,18 @@ Bundled examples include Boiler Room London, Malugi at Awakenings, MCR-T at Hung
 
 For a likely set of at least 20 minutes with insufficient metadata, Lyrica can check the public YouTube page. It verifies the ID and duration before accepting data. The parser supports [explicit time ranges](https://www.youtube.com/watch?v=ihSEfhrt_Dg) and can infer title-first credits when the set artist consistently appears on the right.
 
-If a set of at least 20 minutes still lacks a list, Lyrica checks two services in parallel. Each service receives the connection IP address.
+If a set of at least 20 minutes still lacks a list, Lyrica checks WhatsTheID, SetDigger and public archives in parallel. Each service receives the connection IP address.
 
 - [WhatsTheID MCP](https://whatstheid.com/developers/mcp) accepts the video ID. Lyrica requires the matching ID and duration and uses only verified identifications with exact timestamps.
 - [SetDigger](https://www.setdigger.com/claude/) receives a lookup based on the verified public title. If the direct listing is missing, the MCP search can suggest up to three other pages. Only a timed listing bound to the exact video qualifies. Untimed preview tracks cannot establish a position.
+- [tube.yt](https://tube.yt/about) receives the video ID. Lyrica checks both video URLs and the duration in the page metadata. The visible tracklist supplies the times, including unidentified transitions that the structured clips can omit.
+- [FullDJSet](https://fulldjset.com/artists/cloudy/tracklists) is a fallback for missing or sparse archive lists. A name derived from the public YouTube title selects one artist page. Only the section with the exact video thumbnail ID and matching duration qualifies. Both archives allow a two-second difference for rounding. The client never requests the thumbnails or media.
 
 The built-in MCP client makes read-only calls. It needs no AI subscription, model, paid scan or service login. Lyrica limits each provider to 10 calls per minute and 100 per hour per process. Multiple devices may share a provider's IP limit. A rate limit delays further calls to that provider. Shazam remains a separate manual action.
 
-For [Intercell](https://www.youtube.com/watch?v=VTfAxGkQi0o), the [SetDigger listing](https://www.setdigger.com/setlists/funk-tribu-b2b-pegassi-at-intercell-klokgebouw-2025) identifies the exact video. Lyrica excludes related videos and requires three distinct credits from SetDigger. The more complete list supplies the timeline. The other source can fill gaps with entries that start inside them. Isolated supplementary marks expire after three minutes.
+For [Intercell](https://www.youtube.com/watch?v=VTfAxGkQi0o), the [SetDigger listing](https://www.setdigger.com/setlists/funk-tribu-b2b-pegassi-at-intercell-klokgebouw-2025) identifies the exact video. Lyrica excludes related videos and requires three distinct credits from SetDigger. WhatsTheID supplies the primary timeline. SetDigger fills gaps first, followed by archive entries. Each supplement needs at least three distinct credits. Only entries starting in an open interval qualify. Their end times are clipped at the next known transition, and isolated public marks expire after three minutes.
+
+Archive entries can come from listeners. Unknown tracks, doubtful edits marked with a question mark and contact links leave a gap. Artist credits from PlayedNext help distinguish the artist and title on [Cologne](https://playednext.com/mixes/583436-serafina-bootshaus-2025) and [ADE](https://playednext.com/mixes/583273-adrian-mills-amsterdam-dance-event-2024). The client does not contact PlayedNext or transfer timestamps across recordings. The two listings differ in length from the YouTube versions, and direct requests returned HTTP 429 during evaluation.
 
 The [Ibiza set](https://www.youtube.com/watch?v=a4beS2iGv_E) includes eight bundled credits from [MixMachina](https://www.mixmachina.com/set/six-sex-and-mcr-t-boiler-room-ibiza-live-from-earth-a4beS2iGv_E/). A direct request returned HTTP 429 during evaluation. Lyrica does not automate queries to that site.
 
@@ -44,7 +48,7 @@ The default root is `%LOCALAPPDATA%\Lyrica`. Use `LYRICA_CACHE_DIR` to configure
 | --- | --- |
 | `dj/<id>.heard.json` | Up to 384 confirmed pairs, track credits, video duration, and save time. Entries older than 30 days are ignored. |
 | `dj/<id>.setdigger.json` | Public listing reusable for seven days for the same video ID and duration. |
-| `dj/listings.sqlite` | Public track intervals, YouTube titles and timed description lines for seven days. Completed searches without a list expire after six hours. |
+| `dj/listings.sqlite` | Public track intervals, YouTube titles and timed description lines for seven days. Completed searches without a list expire after six hours. A partial hit during an outage stays local for 15 minutes. Failed searches without results are retried on the next lookup. |
 | `dj/<id>.sync.json` | Optional recording positions from audio indexing. Online recognition preserves imported lists and existing indexes. |
 | `cache` and `covers` | Lyrics and artwork. |
 | `settings.json` | Local offsets for individual appearances and video IDs tagged as sets with `Ctrl` + `M`. |
@@ -55,6 +59,8 @@ The recognition history contains metadata and timing evidence. Lyrica does not p
 
 Update and restart the [library service](pi-library.md) on the Pi to enable sharing. The service creates its SQLite table on first use. The desktop reads and writes through authenticated `POST` and `PUT` requests to `/v1/dj-listings`. Older servers and offline connections fall back to local lookups. Each entry is scoped to a YouTube ID, rounded duration and lookup configuration. Reuse preserves the original expiry. Expired rows are ignored and removed during later writes.
 
+The archive lookup uses separate cache keys so an older miss cannot hide a newly supported listing. A client with a cached miss can pick up a positive result from another device. Between competing writes, the library keeps the list with more named intervals and breaks ties by expiry. A 404 response containing `unknown route` means the service needs an upgrade. A 404 containing `not cached` means the route works and that recording has no entry yet.
+
 Only public artist names, titles and time intervals accompany the cache key and expiry. Raw comments, YouTube descriptions, keys, manual imports, tags, offsets, audio and fingerprints stay out of the shared DJ cache. Only use trusted devices with the private library token.
 
 ## Controls
@@ -62,6 +68,7 @@ Only public artist names, titles and time intervals accompany the cache key and 
 | Setting or action | Effect |
 | --- | --- |
 | `LYRICA_DJ_PUBLIC_LISTS=0` | Disable public page lookups, MCP and DJ library sharing. A separately configured YouTube Data API key remains independent. |
+| `LYRICA_DJ_ARCHIVES=0` | Skip tube.yt and FullDJSet and use the original public cache profile. |
 | `LYRICA_DJ_COMMENTS=0` | Skip comment queries while retaining YouTube metadata lookup. |
 | `LYRICA_DJ_MCP=0` | Use the original public listing pages without MCP. |
 | `LYRICA_DJ_SHARED_CACHE=0` | Keep public DJ listings local even when the library is configured. |
