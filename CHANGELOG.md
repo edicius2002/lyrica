@@ -2,6 +2,12 @@
 
 This file summarizes user-visible changes. See the [implementation history](docs/IMPLEMENTATION_PLAN.md) for design decisions and measurements.
 
+## 0.2.9 - 2026-12-26
+
+- Reduce round trips to the private library. A search can return its first asset or final result on the original request, with a one-second wait limit. Older clients and servers still work.
+- Account for network time when scheduling early follow-up requests.
+- Measure the first visible lyric in a private Windows desktop with `research/benchmark_display.py`.
+
 ## 0.2.8 - 2026-12-26
 
 ### Performance and reliability

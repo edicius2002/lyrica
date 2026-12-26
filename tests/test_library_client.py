@@ -591,7 +591,11 @@ def private_api(tmp_path, monkeypatch):
         assert url.startswith(origin + "/v1/")
         assert timeout == (2, 4) and not allow_redirects
         assert not session.trust_env and session.verify
-        assert headers == {"Authorization": "Bearer test", "X-Lyrica-Library": identity}
+        expected = {"Authorization": "Bearer test", "X-Lyrica-Library": identity}
+        if ((method == "GET" and url.startswith(origin + "/v1/jobs/"))
+                or (method == "POST" and url in (origin + "/v1/resolve", origin + "/v1/refresh"))):
+            expected["Prefer"] = "wait=1"
+        assert headers == expected
         assert not session.cookies
         session.cookies.set("discard", "me")
         path = url.removeprefix(origin)
@@ -636,7 +640,22 @@ def test_replay_loses_remote_timing_attribution(private_api):
     assert api.client.store.cached(req) == reply
 
 
-def test_polling_starts_early_then_backs_off_while_the_service_is_busy(private_api):
+@pytest.mark.parametrize("path", ["/v1/resolve", "/v1/refresh"])
+def test_first_post_finishes_search_without_polling_or_persisting_origin(private_api, path):
+    api, req = private_api, song()
+    api.respond = lambda _: (200, ready(req) | {"lookup_started": True})
+    cached = ready(req) if path == "/v1/refresh" else None
+    reply, content = api.client._resolve(req, threading.Event(), cached=cached)
+    assert content.origin == "lookup"
+    assert api.client.store.cached(req) == reply == ready(req)
+    assert [(method, url) for _, method, url in api.calls] == [
+        ("GET", "/v1/info"), ("POST", path)]
+
+
+def test_polling_starts_early_then_backs_off_while_the_service_is_busy(private_api, monkeypatch):
+    from lyrica.library import client
+
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: 0, time_ns=time.time_ns))
     api = private_api
     waits = []
     req = song()
@@ -654,6 +673,57 @@ def test_polling_starts_early_then_backs_off_while_the_service_is_busy(private_a
     assert content.origin == "lookup"
     assert waits == pytest.approx([.15, .225, .3375, .50625, .759375, .9, .9, .9])
     assert not api.client.offline.is_set()
+
+
+@pytest.mark.parametrize(("supports_wait", "ready_s", "expected_ms", "polls"), [
+    (True, .600, 830, 0), (True, 2.600, 2830, 2), (False, .600, 915, 2),
+])
+def test_progress_before_full_cover_uses_network_time_and_keeps_post_preview_backoff(
+        private_api, monkeypatch, supports_wait, ready_s, expected_ms, polls):
+    from lyrica.library import client
+
+    api, req = private_api, song()
+    now, waits, previews = 0.0, [], []
+    lyrics = {"synced": True, "lines": [[0, "line"]]}
+    final = ready(req) | {"lyrics": lyrics}
+    monkeypatch.setattr(client, "time", SimpleNamespace(
+        monotonic=lambda: now, time=time.time, time_ns=time.time_ns))
+
+    def respond(path):
+        nonlocal now
+        if path == "/v1/info":
+            return 200, {}
+        started = now
+        now += .230
+        pending = {"job_id": "job", "progress": True, "status": "pending"}
+        if path in ("/v1/resolve", "/v1/jobs/job?progress=1"):
+            # Measure provider time from receipt of the initial POST. An older
+            # server returns immediately without honoring the wait preference.
+            budget = 1. if supports_wait else 0.
+            now += min(budget, max(0., ready_s - started))
+            if started + budget < ready_s:
+                return 202, pending
+            return 202, ready(req) | pending | {"partial": {"lyrics": lyrics}}
+        assert path == "/v1/jobs/job"
+        return 200, final
+
+    def wait(delay):
+        nonlocal now
+        waits.append(delay)
+        now += delay
+        return False
+
+    api.respond = respond
+    cancellation = SimpleNamespace(is_set=lambda: False, wait=wait)
+    resolved = api.client._resolve(req, cancellation, lambda _: previews.append(now))
+    assert resolved[1].origin == "lookup"
+    assert previews == pytest.approx([expected_ms / 1000], abs=.001)
+    if polls:
+        assert waits[0] == 0
+    assert waits[-1] == pytest.approx(.15 * 1.5 ** polls)
+    assert [path for _, _, path in api.calls] == [
+        "/v1/info", "/v1/resolve", *(["/v1/jobs/job?progress=1"] * polls), "/v1/jobs/job"]
+    assert api.client.store.cached(req) == final
 
 
 def test_five_fast_skips_cancel_waits_without_polling_abandoned_jobs(private_api):

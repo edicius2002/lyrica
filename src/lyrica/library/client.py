@@ -36,6 +36,7 @@ _CHECK_REVISION_S = 120
 _IDLE_SESSIONS = 3  # Playback, pending writes and DJ listings can run concurrently.
 _FIRST_POLL_S = 0.15
 _MAX_POLL_S = 0.9
+_PREFER_WAIT_S = 1
 _OFFLINE_GRACE_S = 3.0
 
 
@@ -540,6 +541,11 @@ def request_json(url, token, method, path, payload=None, library_id=None, *, ses
     headers = {"Authorization": f"Bearer {token}"}
     if library_id:
         headers["X-Lyrica-Library"] = library_id
+    # Older servers ignore this preference and return a normal 202. Keep the
+    # requested wait comfortably below the read timeout, including over a relay.
+    if ((method == "GET" and path.startswith("/v1/jobs/"))
+            or (method == "POST" and path in ("/v1/resolve", "/v1/refresh"))):
+        headers["Prefer"] = f"wait={_PREFER_WAIT_S}"
     with (nullcontext(session) if session is not None else requests.Session()) as http:
         http.trust_env = False
         # Requests to this API are stateless. Only the connection should survive.
@@ -765,6 +771,7 @@ class LibraryClient:
         if _spotify_key(request) and "track_number" not in request:
             # Persisted observations from older desktops predate metadata matching.
             request = dict(request, track_number=0)
+        started = time.monotonic()
         if cached:
             status, reply = self._api("POST", "/v1/refresh", {
                 "request": request, "content_version": cached.get("content_version")})
@@ -777,20 +784,32 @@ class LibraryClient:
             status, reply = self._api("POST", "/v1/resolve", request)
         # Keep timing attribution out of the persisted payload. The next
         # replay of this response will be a local hit regardless of its origin.
-        origin = "lookup" if status == 202 else "library"
+        origin = "lookup" if status == 202 or reply.get("lookup_started") is True else "library"
+        if "lookup_started" in reply:
+            reply = {key: value for key, value in reply.items() if key != "lookup_started"}
         poll = _FIRST_POLL_S
+        delivered = False
         while status == 202 and not self._stop.is_set():
             if on_partial and reply.get("partial") and not cancelled.is_set():
                 self.store.remember(request, reply, partial=True)
                 on_partial(reply["partial"])
                 on_partial = None  # Only the first asset precedes the final response.
-            if cancelled.wait(poll) or self._stop.is_set():
+                delivered = True
+            # Count the first round trip and slow polls towards the delay.
+            # If an older server returns quickly on subsequent polls, preserve
+            # its backoff. A zero wait still checks cancellation.
+            delay = poll
+            elapsed = time.monotonic() - started
+            if not delivered and (poll == _FIRST_POLL_S or elapsed >= _PREFER_WAIT_S):
+                delay = max(0.0, poll - elapsed)
+            if cancelled.wait(delay) or self._stop.is_set():
                 return None
             # Short lookup jobs benefit from a quick first check. Keep one
             # request in flight and ease off during longer provider searches.
             poll = min(_MAX_POLL_S, poll * 1.5)
             job = quote(reply["job_id"], safe="")
             query = "?progress=1" if on_partial and reply.get("progress") else ""
+            started = time.monotonic()
             status, reply = self._api("GET", "/v1/jobs/" + job + query)
         if status != 200:
             raise OSError("library lookup did not complete")

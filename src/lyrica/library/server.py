@@ -128,7 +128,8 @@ class Library:
         self.fetch = fetch
         self.video_cuts = video_cuts
         self._previews = {}
-        self._preview_lock = threading.Lock()
+        self._preview_lock = threading.Condition()
+        self._running = set()
         self.pool = ThreadPoolExecutor(max_workers=MAX_LOOKUPS, thread_name_prefix="library")
         self._cut_lock = threading.Lock()
         self._cut_jobs = {}
@@ -167,7 +168,7 @@ class Library:
         saved = self.store.save_player_cover(request, data)
         return (200 if saved else 409), {"saved": saved}
 
-    def resolve(self, request):
+    def resolve(self, request, *, prefer_wait=False):
         request = normalize_request(request)
         pending = "track_number" in request and request["duration"] <= 0
         ticket = None if pending else self.store.register(request)
@@ -176,12 +177,14 @@ class Library:
                              identity_pending=pending, revision=0,
                              offset_ms=0, lyrics=None, release=asdict(artwork.Release()),
                              cover=None, cuts=[], retry_at=0)
-        return self.poll(ticket, refresh=True)
+        return self.poll(ticket, refresh=True, progress=prefer_wait, prefer_wait=prefer_wait)
 
-    def poll(self, ticket, *, refresh=False, progress=False):
-        response, job = self.store.poll(ticket, refresh=refresh, progress=progress)
+    def poll(self, ticket, *, refresh=False, progress=False, prefer_wait=False):
+        response, job = self.store.poll(ticket, refresh=refresh, progress=progress or prefer_wait)
         if job:
             logger.info("lookup started for recording %s", job[0])
+            with self._preview_lock:
+                self._running.add(job[1])
             self.pool.submit(self._run, *job)
         elif refresh:
             logger.info("library %s for ticket %s",
@@ -189,6 +192,21 @@ class Library:
                         ticket)
         if response["status"] == "pending":
             owner = response.pop("_owner", None)
+            if prefer_wait:
+                # Wait outside SQLite. An owner identifies this particular lease,
+                # even if another client starts a new lookup on the same ticket.
+                owner = job[1] if job else owner
+                with self._preview_lock:
+                    self._preview_lock.wait_for(
+                        lambda: (owner not in self._running
+                                 or (progress and owner in self._previews)),
+                        timeout=1.0)
+                # Re-read the current lease, offset and content, without starting
+                # a second refresh or waiting again if the budget expired.
+                status, answer = self.poll(ticket, progress=progress)
+                if refresh and status == 200:
+                    answer["lookup_started"] = True
+                return status, answer
             response["progress"] = True
             with self._preview_lock:
                 partial = self._previews.get(owner)
@@ -250,6 +268,7 @@ class Library:
         def publish(partial):
             with self._preview_lock:
                 self._previews[owner] = partial
+                self._preview_lock.notify_all()
             logger.info("library preview asset=%s elapsed_ms=%.0f",
                         "lyrics" if "lyrics" in partial else "cover",
                         (time.monotonic() - started) * 1000)
@@ -292,6 +311,8 @@ class Library:
         finally:
             with self._preview_lock:
                 self._previews.pop(owner, None)
+                self._running.discard(owner)
+                self._preview_lock.notify_all()
             done.set()
             worker.join()
 
@@ -342,9 +363,10 @@ def make_server(library, token, port=43830):
             if self.command == "GET" and self.path == "/v1/info":
                 return 200, {"library_id": library.store.library_id, "protocol": 1,
                              "capabilities": ["refresh"]}
+            prefer_wait = self.headers.get("Prefer") == "wait=1"
             if self.command == "POST" and self.path == "/v1/refresh":
                 body = self.body()
-                status, answer = library.resolve(body.get("request"))
+                status, answer = library.resolve(body.get("request"), prefer_wait=prefer_wait)
                 if (status == 200 and answer.get("content_version")
                         and answer["content_version"] == body.get("content_version")):
                     return 200, dict(status="unchanged", **{
@@ -352,7 +374,7 @@ def make_server(library, token, port=43830):
                     })
                 return status, answer
             if self.command == "POST" and self.path == "/v1/resolve":
-                return library.resolve(self.body())
+                return library.resolve(self.body(), prefer_wait=prefer_wait)
             if self.path == "/v1/dj-listings" and self.command in ("POST", "PUT"):
                 write = self.command == "PUT"
                 body = self.body(dj_cache.MAX_BODY if write else MAX_BODY)
@@ -363,7 +385,7 @@ def make_server(library, token, port=43830):
             path, _, query = self.path.partition("?")
             job = JOB_PATH.fullmatch(path)
             if self.command == "GET" and job and query in ("", "progress=1"):
-                return library.poll(job[1], progress=query == "progress=1")
+                return library.poll(job[1], progress=query == "progress=1", prefer_wait=prefer_wait)
             track = OFFSET_PATH.fullmatch(self.path)
             if track:
                 if self.command == "PUT":

@@ -37,6 +37,44 @@ def hit():
     return ProviderOutcome.hit(Lyrics(lines=[(1.0, "first")], synced=True, source="test"))
 
 
+@pytest.mark.parametrize("wait_on_post", [True, False])
+def test_prefer_wait_returns_completion_without_another_round_trip(tmp_path, wait_on_post):
+    gate = threading.Event()
+
+    def fetch(request, cache):
+        gate.wait(4)
+        return None, {}, None, 0
+
+    library = Library(Store(tmp_path / "remote.sqlite"), fetch=fetch)
+    with make_server(library, "test", 0) as http:
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{http.server_port}/v1/"
+        headers = {"Authorization": "Bearer test"}
+        prefer = headers | {"Prefer": "wait=1"}
+        release = threading.Timer(0.25, gate.set)
+        try:
+            if wait_on_post:
+                release.start()
+            result = requests.post(url + "resolve", json=observation(), timeout=3,
+                                   headers=prefer if wait_on_post else headers)
+            if not wait_on_post:
+                assert result.status_code == 202
+                release.start()
+                result = requests.get(url + "jobs/" + result.json()["job_id"],
+                                      headers=prefer, timeout=3)
+            assert result.status_code == 200
+            assert result.json()["status"] == "ready"
+            if wait_on_post:
+                assert result.json()["lookup_started"] is True
+        finally:
+            gate.set()
+            release.cancel()
+            http.shutdown()
+            thread.join()
+            library.close()
+
+
 @pytest.mark.parametrize("first", ["lyrics", "cover"])
 def test_client_receives_first_asset_while_other_is_blocked(tmp_path, monkeypatch, first):
     from lyrica.library.client import LibraryClient
