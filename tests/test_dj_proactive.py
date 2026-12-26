@@ -16,6 +16,7 @@ SECOND = Recognition("Artist", "One", 110, 40.5, first=(100, 30))
 def offline(tmp_path, monkeypatch):
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("LYRICA_DJ_PUBLIC_LISTS", "0")
+    monkeypatch.setenv("LYRICA_DJ_ARCHIVES", "0")
     monkeypatch.delenv("LYRICA_DJ_HISTORY", raising=False)
     monkeypatch.setattr(dj.youtube, "metadata_for", lambda _: ("", ""))
 
@@ -140,11 +141,13 @@ def test_setdigger_requires_own_video_and_timed_rows(monkeypatch):
     assert not songs[2].title
     monkeypatch.setenv("LYRICA_DJ_PUBLIC_LISTS", "1")
     monkeypatch.setattr(dj_catalog, "video_info", lambda *_: ("", "DJ set"))
-    monkeypatch.setattr(dj_catalog, "_public", lambda *_: "00:20 X - One")
+    monkeypatch.setattr(dj_catalog, "_public", lambda *_: "00:20 X - One\n1:00 ID")
     monkeypatch.setattr(dj_catalog, "_setdigger", lambda *_: good)
     result = dj.load(VIDEO, "DJ set", 3600)
     assert result[0].title == "Track 0"
-    assert sum(bool(s.title) for s in result) == 3
+    assert result[0].end == 20
+    assert result[1] == dj.Segment(20, 60, "X", "One")
+    assert sum(bool(s.title) for s in result) == 4
 
     monkeypatch.setattr(dj_catalog, "_setdigger", lambda *_: pytest.fail("unexpected retry"))
     assert dj_catalog.public(VIDEO, 3600)[1] == good
@@ -171,7 +174,7 @@ def test_adjacent_release_annotations_in_public_lists_are_one_occurrence(monkeyp
 11:00 Pegassi - Spectral Bells"""
     monkeypatch.setenv("LYRICA_DJ_PUBLIC_LISTS", "1")
     monkeypatch.setattr(dj_catalog, "video_info", lambda *_: ("", "DJ set"))
-    monkeypatch.setattr(dj_catalog, "public", lambda *_: ("", text))
+    monkeypatch.setattr(dj_catalog, "public", lambda *_: ("", text, ""))
     songs = dj.load(VIDEO, "DJ Set", 1800)
     assert [(s.start, s.end, s.title) for s in songs] == [
         (0, 295, "Spectral Bells"), (295, 492, "Drowning"),

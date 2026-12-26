@@ -13,6 +13,7 @@ from lyrica import config
 logger = logging.getLogger(__name__)
 HIT_TTL = 7 * 86400
 MISS_TTL = 6 * 3600
+PARTIAL_TTL = 15 * 60
 MAX_BODY = 384 * 1024
 _TABLE = """CREATE TABLE IF NOT EXISTS dj_listings(
     video TEXT, seconds INTEGER, profile TEXT, expires INTEGER, rows TEXT,
@@ -61,7 +62,8 @@ def _key(body):
     video, seconds, profile = body.get("video"), body.get("seconds"), body.get("profile")
     if (not isinstance(video, str) or not re.fullmatch("[A-Za-z0-9_-]{11}", video)
             or type(seconds) is not int or not 300 <= seconds <= 86400
-            or profile not in ("public", "api", "comments")):
+            or profile not in ("public", "api", "comments", "public-archives", "api-archives",
+                               "comments-archives", "api-youtube", "comments-youtube")):
         raise ValueError("invalid set identity")
     return video, seconds, profile
 
@@ -102,12 +104,18 @@ def exchange(db, body, *, write):
         if len(encoded.encode()) > MAX_BODY - 1024:
             raise ValueError("oversized listing")
         db.execute("DELETE FROM dj_listings WHERE expires<=?", (now,))
-        # A concurrent failed lookup must not erase a complete list.
-        db.execute("""INSERT INTO dj_listings VALUES (?,?,?,?,?)
-            ON CONFLICT(video,seconds,profile) DO UPDATE SET
-            expires=excluded.expires, rows=excluded.rows
-            WHERE dj_listings.rows='[]' OR
-                (excluded.rows!='[]' AND excluded.expires>dj_listings.expires)""",
+        # The DELETE above takes the SQLite write lock. Concurrent clients can
+        # improve an entry, but a later, poorer response cannot displace it.
+        old = db.execute("""SELECT expires, rows FROM dj_listings
+            WHERE video=? AND seconds=? AND profile=?""", key).fetchone()
+        if old:
+            prior = json.loads(old[1])
+            _validate(prior, key[1])
+            old_count = sum(bool(r[3]) for r in prior)
+            count = sum(bool(r[3]) for r in rows)
+            if (count, expires) <= (old_count, old[0]):
+                return 200, {"saved": False}
+        db.execute("INSERT OR REPLACE INTO dj_listings VALUES (?,?,?,?,?)",
                    (*key, expires, encoded))
         return 200, {"saved": True}
     found = db.execute("""SELECT expires, rows FROM dj_listings
@@ -143,20 +151,25 @@ def _shared(library, body, *, write):
 
 def read(key, library):
     cached = _local(key, write=False)
-    if cached:
+    if cached and cached["rows"]:
         return cached["rows"]
     reply = _shared(library, key, write=False)
     if reply and all(reply.get(k) == v for k, v in key.items()):
         # Validate the server's clock and payload before reusing it, keeping
         # the original expiry rather than extending it on every device.
-        if _local(reply, write=True):
-            return reply["rows"]
-    return None
+        result = _local(reply, write=True)
+        if result:
+            if result["saved"]:
+                return reply["rows"]
+            cached = _local(key, write=False)
+    return cached["rows"] if cached else None
 
 
-def save(key, songs, library):
+def save(key, songs, library, *, complete=True):
     rows = [[s.start, s.end, s.artist, s.title] for s in songs]
-    expiry = int(time.time()) + (HIT_TTL if rows else MISS_TTL)
+    ttl = (HIT_TTL if rows else MISS_TTL) if complete else PARTIAL_TTL
+    expiry = int(time.time()) + ttl
     body = dict(key, expires=expiry, rows=rows)
-    if _local(body, write=True):
+    result = _local(body, write=True)
+    if complete and result and result["saved"]:
         _shared(library, body, write=True)
