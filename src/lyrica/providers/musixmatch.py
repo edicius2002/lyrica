@@ -214,10 +214,18 @@ class MusixmatchProvider(LyricsProvider):
         except OSError:
             logger.debug("musixmatch: could not persist the token", exc_info=True)
 
-    def _cooldown_outcome(self, why: str) -> ProviderOutcome:
+    def _cooldown_outcome(self, why: str, *, reason: str = "cooldown") -> ProviderOutcome:
         self._begin_cooldown(why)
         return ProviderOutcome.unavailable(
-            reason="cooldown", retry_after=COOLDOWN_S)
+            reason=reason, retry_after=COOLDOWN_S)
+
+    def _not_found(self, endpoint: str, hint: str, miss: str) -> ProviderOutcome:
+        # The API also uses 404 when the route itself is missing. Caching that
+        # as a confirmed miss would suppress this song for a week.
+        if isinstance(hint, str) and hint.strip().casefold() == "endpoint not found":
+            return self._cooldown_outcome(
+                f"{endpoint} endpoint not found", reason="endpoint_not_found")
+        return ProviderOutcome.no_match(reason=miss)
 
     def _token_outcome(self) -> tuple[str | None, ProviderOutcome | None]:
         if self._token and time.monotonic() - self._token_at < TOKEN_TTL_S:
@@ -277,7 +285,7 @@ class MusixmatchProvider(LyricsProvider):
         if status in (401, 429):
             return self._cooldown_outcome(f"matcher hint {hint!r}")
         if status == 404:
-            return ProviderOutcome.no_match(reason="no_track")
+            return self._not_found("matcher.track.get", hint, "no_track")
         if status != 200:
             return ProviderOutcome.retryable(reason=f"matcher_status_{status}")
         try:
@@ -317,7 +325,7 @@ class MusixmatchProvider(LyricsProvider):
         if status in (401, 429):
             return self._cooldown_outcome(f"richsync hint {hint!r}")
         if status == 404:
-            return ProviderOutcome.no_match(reason="no_richsync")
+            return self._not_found("track.richsync.get", hint, "no_richsync")
         if status != 200:
             return ProviderOutcome.retryable(reason=f"richsync_status_{status}")
         try:

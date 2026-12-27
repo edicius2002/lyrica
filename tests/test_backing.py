@@ -29,6 +29,65 @@ def _shown(panel):
         panel.canvas.itemcget(e[2], "fill") for e in panel._echo._items}
 
 
+@pytest.mark.parametrize(("line", "lead", "echo"), [
+    ("Stay by the blue door (the blue door)", "Stay by the blue door", "the blue door"),
+    ("Vuelve al parque de la plaza (al parque de la plaza)",
+     "Vuelve al parque de la plaza", "al parque de la plaza"),
+    ("Vuelve (eh, eh)", "Vuelve", "eh, eh"),
+    ("Corre (yeah) (oh)", "Corre", "yeah oh"),
+])
+def test_line_only_response_follows_its_row_without_a_word_sweep(overlay, line, lead, echo):
+    lyr = overlay.lyrics = Lyrics(lines=[(1.0, line), (4.0, "Next")], synced=True)
+    overlay._go_to_line(0, lyr, animate=False)
+    assert overlay._views[0].text == lead
+    assert overlay._backing_space(0) > 0
+    overlay._show_backing(lyr, 0.5)
+    assert overlay._echo is None
+    overlay._show_backing(lyr, 1.5)
+    assert overlay._echo.text == echo
+    assert not overlay._echo.words
+    assert lyr.lines[0] == (1.0, line)
+    assert lyr.backing_at(0) == ("", [])
+    overlay._go_to_line(1, lyr, animate=False)
+    overlay._show_backing(lyr, 4.0)
+    assert overlay._echo is None
+
+
+@pytest.mark.parametrize("line", [
+    "(A whole line)", "(Oh) come back", "A (yeah) B", "A (maybe later)",
+    "A (yeah", "A(yeah)", "A (x2)", "A (instrumental)", "A (oh) B (yeah)",
+    "A (one two three four five)", "A (la)", "A (no)", "Hello (lo)",
+])
+def test_ambiguous_parentheses_remain_in_the_main_row(overlay, line):
+    lyr = overlay.lyrics = Lyrics(lines=[(0.0, line)], synced=True)
+    overlay._go_to_line(0, lyr, animate=False)
+    overlay._show_backing(lyr, 0.5)
+    assert overlay._views[0].text == line
+    assert overlay._echo is None
+
+
+def test_only_visible_backing_tokens_are_swept(overlay):
+    tokens = [(1.0, 1.1, "("), (1.1, 1.5, "Yeah)"), (1.5, 2.0, "(oh)")]
+    lyr = overlay.lyrics = Lyrics(lines=[(0.0, "Lead (oh)")], synced=True,
+                                  backing=["(Yeah) (oh)"], backing_words=[tokens])
+    overlay._go_to_line(0, lyr, animate=False)
+    overlay._show_backing(lyr, 1.2)
+    assert overlay._views[0].text == "Lead (oh)"
+    assert overlay._echo.text == "Yeah oh"
+    assert overlay._echo.words == [(1.1, 1.5, "Yeah"), (1.5, 2.0, "oh")]
+    assert lyr.backing_words[0][0] == (1.0, 1.1, "(")
+
+
+def test_line_only_response_does_not_steal_a_timed_suffix(overlay):
+    lyr = overlay.lyrics = Lyrics(
+        lines=[(0.0, "Lead (yeah)")], synced=True,
+        words=[[(0.0, 1.0, "Lead"), (1.0, 1.5, "(yeah)")]])
+    overlay._go_to_line(0, lyr, animate=False)
+    overlay._show_backing(lyr, 1.2)
+    assert overlay._views[0].text == "Lead (yeah)"
+    assert overlay._echo is None
+
+
 def test_it_is_absent_outside_its_own_window(panel):
     # The line it answers runs for seconds either side of it. Leaving the words
     # sitting there for all of that would make them furniture, not a voice.
@@ -52,7 +111,9 @@ def test_a_sequential_parenthetical_suffix_is_visible_on_its_own_timing(panel):
     panel._show_backing(panel.lyrics, 1.0)
 
     assert panel._echo is not None
-    assert panel._echo.text == "(yeah)"
+    assert panel._echo.text == "yeah"
+    assert panel._echo.words == [(0.8, 1.3, "yeah")]
+    assert panel.lyrics.backing_at(0) == ("(yeah)", [(0.8, 1.3, "(yeah)")])
 
 
 def test_an_inferred_short_richsync_adlib_does_not_preview_early_or_flash(panel):
@@ -647,7 +708,7 @@ def test_overlapping_responses_keep_the_original_voice_until_its_tail_finishes(p
     before = {i: v.y for i, v in panel._views.items()}
     panel._show_backing(panel.lyrics, 4.2, effects=False)
     panel._present_incoming_preview()
-    assert panel._echo.text == "(Second)"
+    assert panel._echo.text == "Second"
     _assert_backing_lane(panel, 1)
     assert {i: v.y for i, v in panel._views.items()} == before
 

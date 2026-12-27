@@ -1135,7 +1135,7 @@ def test_a_paused_promotion_mounts_lyrics_after_settling_full_geometry(panel,
     assert panel._collapse is None
     assert resize_modes == [False]
     assert _line(panel) == "second of B"
-    assert panel._echo is not None and panel._echo.text == "(echo)"
+    assert panel._echo is not None and panel._echo.text == "echo"
     assert backing_effects == [False]
     assert not panel._glides
     assert not panel._lyrics_reveal_pending
