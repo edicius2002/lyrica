@@ -199,6 +199,36 @@ def test_lookup_surfaces_the_existing_cooldown(wired):
     assert wired["calls"] == []
 
 
+@pytest.mark.parametrize("endpoint", ["matcher.track.get", "track.richsync.get"])
+def test_missing_endpoint_is_an_outage_not_a_track_miss(wired, endpoint):
+    wired["responses"] = working()
+    wired["responses"][endpoint] = envelope(404, hint="endpoint not found")
+    provider = MusixmatchProvider()
+
+    outcome = provider.lookup(SongQuery("A", "B", 200.0))
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.reason == "endpoint_not_found"
+    assert outcome.retry_after == musixmatch.COOLDOWN_S
+    wired["calls"].clear()
+    assert provider.lookup(SongQuery("C", "D", 180.0)).kind is OutcomeKind.UNAVAILABLE
+    assert not wired["calls"]
+
+
+@pytest.mark.parametrize("endpoint,reason", [
+    ("matcher.track.get", "no_track"),
+    ("track.richsync.get", "no_richsync"),
+])
+def test_ordinary_not_found_still_counts_as_a_miss(wired, endpoint, reason):
+    wired["responses"] = working()
+    wired["responses"][endpoint] = envelope(404)
+
+    outcome = MusixmatchProvider().lookup(SongQuery("A", "B", 200.0))
+
+    assert outcome.kind is OutcomeKind.NO_MATCH
+    assert outcome.reason == reason
+
+
 def test_lookup_rejects_matcher_identity_contradictions(wired):
     wired["responses"] = working()
     wired["responses"]["matcher.track.get"] = envelope(body={"track": {

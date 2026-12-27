@@ -14,6 +14,14 @@ TTML can assign each line to an agent and identify a person or group. The first 
 
 At the default displacement of 160 design pixels on a 900-pixel panel, lane centers are near 32% and 68% of the width. Long lines use the available space while reserving a 36-pixel optical margin and room for growth. A backing part uses independent timing and appears opposite the lead. A centered lead uses the right side for backing vocals. The layout reserves a 50-pixel row gap.
 
+The panel hides simple enclosing parentheses on the backing row. Word-timed
+responses keep their own clock. A line with no word timing or backing part
+can also show a final parenthetical echo of up to five words or a short
+interjection of up to two words. Such a response lights as a whole with
+the current row. Entire parenthetical lines, inline asides and ambiguous
+suffixes stay in the lead. These display choices leave cached text and
+source timestamps intact.
+
 ## Border and compositing
 
 [Beam rendering](../src/lyrica/beam.py) determines color around the perimeter. [Halo rendering](../src/lyrica/halo.py) determines the intensity at each pixel. The outer portion uses a [layered companion window](../src/lyrica/chrome/layered.py). Audio levels influence the motion while the artwork determines the palette.

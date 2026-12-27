@@ -22,6 +22,7 @@ import time
 import tkinter as tk
 import uuid
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from tkinter import font as tkfont
 from typing import ClassVar
@@ -60,6 +61,7 @@ from lyrica.lyrics import (
     BACKING_CROSS_SOURCE_ALIGNED,
     BACKING_INFERRED,
     BACKING_SOURCE_EXACT,
+    PARENTHETICAL_SUFFIX,
     Lyrics,
     progress_in,
 )
@@ -174,6 +176,49 @@ OUTGOING_FADE_S = 0.032  # Two 60 Hz ticks leave an intermediate lyric frame.
 LYRICS_FADE_S = 0.16
 
 
+@lru_cache(maxsize=256)
+def _backing_label(text: str) -> str:
+    """Hide editorial wrappers only when they enclose the entire response."""
+    if re.fullmatch(r"\s*(?:\([^()]+\)\s*)+", text):
+        label = " ".join(part.strip() for part in re.findall(r"\(([^()]+)\)", text))
+        return label.strip() or text
+    return text
+
+
+_INTERJECTIONS = frozenset(
+    "ah ahh ay eh ey ha hey huh ja mm mmm oh ohh ooh uh woo woah yeah yeh yah".split()
+)
+
+
+@lru_cache(maxsize=256)
+def _split_line_echo(text: str) -> tuple[str, str]:
+    """Recognize a short response without assigning it a separate clock."""
+    suffix = PARENTHETICAL_SUFFIX.search(text)
+    if not suffix:
+        return text, ""
+    lead = text[:suffix.start()].rstrip()
+    if "(" in lead or ")" in lead:
+        return text, ""
+    label = _backing_label(suffix.group().strip())
+    before = re.findall(r"\w+", lead.casefold())
+    after = re.findall(r"\w+", label.casefold())
+    if not before or not after or "(" in label or ")" in label:
+        return text, ""
+    repeated = len(after) <= 5 and before[-len(after):] == after
+    interjection = len(after) <= 2 and all(word in _INTERJECTIONS for word in after)
+    return (lead, label) if repeated or interjection else (text, "")
+
+
+def _line_parts(lyr: Lyrics, index: int) -> tuple[str, str]:
+    """Display-only split for line timing. Never compete with provider timing."""
+    if not 0 <= index < len(lyr.lines):
+        return "", ""
+    text = lyr.lines[index][1]
+    if not lyr.synced or lyr.words_at(index) or lyr.backing_at(index)[0] or "(" not in text:
+        return text, ""
+    return _split_line_echo(text)
+
+
 def _needs_inferred_backing_fallback(lyr: Lyrics, line_index: int) -> bool:
     """Whether Richsync inferred a microscopic final backing token."""
     if lyr.backing_timing_at(line_index) != BACKING_INFERRED:
@@ -185,6 +230,8 @@ def _needs_inferred_backing_fallback(lyr: Lyrics, line_index: int) -> bool:
 
 def _backing_lead_s(lyr: Lyrics, line_index: int) -> float:
     """Small provenance-aware perceptual lead for a backing clock."""
+    if not lyr.backing_at(line_index)[1]:
+        return 0.0
     timing = lyr.backing_timing_at(line_index)
     if timing == BACKING_SOURCE_EXACT:
         return BACKING_SOURCE_LEAD_S
@@ -2544,7 +2591,7 @@ class Overlay:
         for index in indices:
             if index in self._views:
                 continue
-            text = lyr.lines[index][1] if index < len(lyr.lines) else ""
+            text, _response = _line_parts(lyr, index)
             words = lyr.words_at(index)
             # Born off the bottom when it is arriving from below, so its first
             # movement is the same rise as the lines already on screen.
@@ -2606,9 +2653,8 @@ class Overlay:
         the outer lower corner opposite the lead, close to the line's final
         letters rather than to the panel edge.
 
-        It sweeps on its own timings, which the source gives it, and it has to:
-        a backing vocal answers the line while the line is still being sung, and
-        the two overlap rather than following one another.
+        A timed response sweeps independently, even during the lead. A suffix
+        with only line timing lights as a whole while its row is current.
         """
         # Its own window before the current line's. A backing vocal that is
         # still leaving stopped belonging to whichever line is active by then —
@@ -2621,27 +2667,40 @@ class Overlay:
         self._clear_backing(preserve_block=True)
 
         text, words = lyr.backing_at(self.line_index)
+        if not text:
+            _lead, text = _line_parts(lyr, self.line_index)
         active = self._views.get(self.line_index)
-        if not text or not words or active is None or not self._views:
+        if not text or active is None:
             return
         block_key = (id(lyr), self.line_index, self.width, self.height, self.row_gap,
                      self.f_echo, self._growth, self._bloom, self.palette.outline)
         if self._echo_blocked == block_key:
             return
-        opens, visible_end, fade_s = _backing_window(lyr, self.line_index)
+        if words:
+            opens, visible_end, fade_s = _backing_window(lyr, self.line_index)
+        else:
+            # The row owns this response until it changes, including on a seek.
+            opens = lyr.lines[self.line_index][0]
+            visible_end, fade_s = math.inf, 0.0
         if not opens <= pos <= visible_end + fade_s:
             return
         active_side = self._voice_sides(lyr).get(lyr.voice_at(self.line_index), 0)
         # The supporting voice answers from the open lane. A centred or
         # unidentified lead keeps the established right-side placement.
         echo_side = -active_side if active_side else 1
-        echo_font, _height = self._backing_metrics(text)
+        label = _backing_label(text)
+        if label != text:
+            # Some providers give a parenthesis its own clock. Keep the
+            # original visibility window but sweep only the visible tokens.
+            words = [(start, end, visible) for start, end, token in words
+                     if (visible := token.replace("(", "").replace(")", "")).strip()]
+        echo_font, _height = self._backing_metrics(label)
         # Backing vocals are a single responding voice, never a second lyric
         # block. Keep the designed echo size consistently; only a genuinely
         # long response is reduced enough to remain inside the safe width. Its
         # final size is known now, so canvas glyphs and effects are built once.
         self._echo = LineView(
-            self.canvas, self.width // 2, active.y + active.height, text, words,
+            self.canvas, self.width // 2, active.y + active.height, label, words,
             font=echo_font, wrap=10**9,
             palette=self.palette.dimmed(ECHO_KEEP),
             scale=self.chrome.scale, bloom=self._bloom, growth=self._growth)
@@ -2739,7 +2798,7 @@ class Overlay:
         holds where it can safely finish after the column has moved on.
         """
         words = self._echo_words
-        if not words:
+        if not words and self._echo_line != self.line_index:
             return False
         opens = self._echo_opens
         closes = self._echo_ends + self._echo_fade_s
@@ -2751,7 +2810,7 @@ class Overlay:
         # Enter from the lead towards its corner and settle there with an
         # ordinary ease-in-out. On departure it yields only a quarter of that
         # short journey, so the response remains attached to the phrase.
-        if pos < words[0][0]:
+        if words and pos < words[0][0]:
             phase = (pos - opens) / self._echo_fade_s
             lane = ECHO_ENTRY_LANE + (1.0 - ECHO_ENTRY_LANE) * motion.cubic_bezier(
                 phase, motion.RESIZE_CURVE)
@@ -2767,7 +2826,9 @@ class Overlay:
         margin = self.chrome.px(ECHO_SAFE_MARGIN)
         self._echo.fit(margin, self.width - margin)
         pal = self._echo.palette
-        if pos < words[0][0]:
+        if not words:
+            self._echo.show_lit()
+        elif pos < words[0][0]:
             self._echo.set_active(False)
             self._echo.show_inactive(_between(pal.backdrop, pal.unsung,
                                               (pos - opens) / self._echo_fade_s))
@@ -2941,11 +3002,13 @@ class Overlay:
         lyr = getattr(self, "lyrics", None)
         if lyr is None or index < 0:
             return None
-        text, words = lyr.backing_at(index)
-        if not text or not words:
+        text, _words = lyr.backing_at(index)
+        if not text:
+            _lead, text = _line_parts(lyr, index)
+        if not text:
             return None
         from lyrica import bloom
-        _font, height = self._backing_metrics(text)
+        _font, height = self._backing_metrics(_backing_label(text))
         growth = height * self._growth / 2
         halo = bloom.OUTER_RADIUS if self._bloom > 0 and self.palette.glow else 0
         return (height, math.ceil(max(self.palette.outline, growth)),
