@@ -19,6 +19,7 @@ import math
 import time
 import tkinter as tk
 from tkinter import font as tkfont
+from unicodedata import normalize
 
 from lyrica import bloom
 from lyrica.glass import rgb_of
@@ -26,9 +27,11 @@ from lyrica.motion import STRIKE_DOWN, STRIKE_UP, cubic_bezier
 from lyrica.overlay_text import (
     EDGE_MARGIN,
     OUTLINE_COLOUR,
+    fitted_pieces,
     measure,
+    needs_linked_font,
     ring_offsets,
-    split_for_wrapping,
+    strike_units,
     wrap_words,
 )
 
@@ -213,14 +216,17 @@ class LineView:
         # syllables — so joining tokens with spaces would render a split word as
         # two. Timings are mapped onto the text afterwards instead, which makes
         # what appears on screen exactly what the line says.
-        self.text = text or " ".join(w[2] for w in words)
-        pieces = split_for_wrapping(self.text)
+        # A decomposed Hangul syllable or voiced kana occupies one canvas
+        # cell. Match the source timings in the same normal form below.
+        self.text = normalize("NFC", text or " ".join(w[2] for w in words))
+        pieces = fitted_pieces(self.text, font_obj, key, wrap)
         tokens = [(0.0, 0.0, piece) for piece, _glued in pieces]
         glued = [g for _piece, g in pieces]
         self._word_chars = self._map_words_to_text(words)
         rows = wrap_words(tokens, font_obj, key, space, wrap, glued)
         self._row_spans: list[tuple[float, float]] = []
 
+        piece_index = -1
         for r, row in enumerate(rows):
             # Per piece, because a script written without spaces gets none: the
             # gap belongs to the boundary, not to every boundary alike.
@@ -232,9 +238,10 @@ class LineView:
             x = max(EDGE_MARGIN * scale, cx - total / 2)
             self._row_spans.append((x, x + total))
             row_y = y + r * self.line_height
-            for (_token_index, word_text, _), gap in zip(row, gaps, strict=True):
+            for word_text, gap in strike_units(row, gaps):
+                piece_index += 1
                 x += gap
-                piece_tag = self._piece_tag(_token_index)
+                piece_tag = self._piece_tag(piece_index)
                 for ch in word_text:
                     adv = measure(font_obj, key, ch)
                     # Only in keyed mode, the one mode with nothing drawn behind
@@ -253,7 +260,7 @@ class LineView:
                                                     self._text_tag))
                     self._items.append([x + adv / 2, r, item, palette.side])
                     self._char_widths.append(adv)
-                    self._char_piece.append(_token_index)
+                    self._char_piece.append(piece_index)
                     self._chars.append(ch)
                     self._outline.extend(outline)
                     x += adv
@@ -308,16 +315,10 @@ class LineView:
         # the word is already on it: a constant made the two disagree, the glow
         # gone before a long word was half lit and still burning after a short
         # one had finished.
-        self._piece_time: dict[int, float] = {}
-        for piece, chars in self._piece_chars.items():
-            timed = [w for k, w in enumerate(words)
-                     if k < len(self._word_chars)
-                     and chars[0] <= self._word_chars[k] <= chars[-1]]
-            if timed:
-                self._piece_time[piece] = (max(e for _s, e, _x in timed)
-                                           - min(s for s, _e, _x in timed))
+        self._piece_time = self._strike_durations()
 
         self.height = len(rows) * self.line_height
+        self._wrapped_sweeps = self._measure_wrapped_sweeps() if len(rows) > 1 else {}
 
     @property
     def effect_padding(self) -> int:
@@ -823,6 +824,10 @@ class LineView:
         if missing:
             if self._budget <= 0:
                 return      # hold this word whole; the next frame may build
+            # Resolving every linked glyph at activation stalled a long Hangul
+            # line for 80 ms. Resolve just this strike, within the image budget.
+            if any(not bloom.can_animate(self._chars[i], self._font) for i in missing):
+                return
             # Charged for every image it takes, so a word that has just spent
             # the frame's worth stops the next word starting rather than adding
             # its own cost on top. The overshoot is bounded by one word.
@@ -994,6 +999,8 @@ class LineView:
             if not bloom.blurred_ready(char, self._font, step):
                 if self._halo_budget <= 0:
                     continue    # keep the halo it has for one more frame
+                if step and not bloom.can_animate(char, self._font):
+                    continue
                 self._halo_budget -= 1
             image = bloom.glyph(char, self._font, step)
             for item in self._glow.get(index, ()):
@@ -1030,7 +1037,7 @@ class LineView:
         starts: list[int] = []
         cursor = 0
         for entry in words:
-            needle = "".join(str(entry[2]).split())
+            needle = normalize("NFC", "".join(str(entry[2]).split()))
             if not needle:
                 starts.append(min(cursor, max(0, len(flat) - 1)))
                 continue
@@ -1041,7 +1048,62 @@ class LineView:
             cursor = found + len(needle)
         return starts
 
+    def _strike_durations(self) -> dict[int, float]:
+        """Share a phrase's light across the blocks it actually covers.
+
+        A provider may time a whole phrase, a word or a single syllable. A
+        long timed Japanese phrase should not leave all its light on the
+        first kanji. Sub-word timings in a Latin word still share one clock.
+        """
+        spans = {}
+        count = len(self._chars)
+        for k, (start, end, _text) in enumerate(self.words):
+            first = self._word_chars[k]
+            if first >= count:
+                continue
+            stop = min(count, self._word_chars[k + 1]) if k + 1 < len(self.words) else count
+            a = b = self._char_piece[first]
+            if stop > first and any(map(needs_linked_font, self._chars[first:stop])):
+                b = self._char_piece[stop - 1]
+            width = sum(self._piece_widths[p] for p in range(a, b + 1))
+            seconds_per_pixel = (end - start) / max(1, width)
+            for p in range(a, b + 1):
+                until = end if p == b else start + seconds_per_pixel * self._piece_widths[p]
+                lo, hi = spans.get(p, (start, until))
+                spans[p] = min(lo, start), max(hi, until)
+                start = until
+        return {p: hi - lo for p, (lo, hi) in spans.items()}
+
     # --- geometry ---
+    def _measure_wrapped_sweeps(self) -> dict:
+        """A single timed token may cover several rows of the displayed text.
+
+        Store distances from each row's left edge so moving a duet or resizing
+        the panel does not invalidate the path. A token ending exactly at a row
+        break still follows the ordinary single-row sweep.
+        """
+        paths = {}
+        count = len(self._items)
+        for k, start in enumerate(self._word_chars):
+            end = min(count, self._word_chars[k + 1]) if k + 1 < len(self._word_chars) else count
+            if start >= end or self._items[start][1] == self._items[end - 1][1]:
+                continue
+            segments = []
+            total = 0.0
+            i = start
+            while i < end:
+                row = self._items[i][1]
+                left, right = self._row_spans[row]
+                x = self._centre(i)
+                while i < end and self._items[i][1] == row:
+                    i += 1
+                target = (self._centre(i) if i < count and self._items[i][1] == row
+                          else right + self.feather)
+                segments.append((row, x - left, target - x))
+                total += target - x
+            paths[k] = total, segments
+        return paths
+
     def _front_at(self, word_index: int, fraction: float) -> tuple[int, float] | None:
         """The row being sung and where the front sits along it.
 
@@ -1051,6 +1113,13 @@ class LineView:
         """
         if not self.words or word_index < 0 or word_index >= len(self._word_chars):
             return None
+        if word_index in self._wrapped_sweeps:
+            total, segments = self._wrapped_sweeps[word_index]
+            remaining = total * fraction
+            for row, offset, distance in segments:
+                if remaining <= distance or row == segments[-1][0]:
+                    return row, self._row_spans[row][0] + offset + remaining - self.feather / 2
+                remaining -= distance
         index = self._word_chars[word_index]
         row = self._items[max(0, min(index, len(self._items) - 1))][1]
         here = self._centre(index)

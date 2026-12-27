@@ -20,7 +20,10 @@ forever — see `_Images` for what bounds the cache and why it has to be bounded
 import logging
 import sys
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
+
+from lyrica.overlay_text import needs_linked_font
 
 logger = logging.getLogger(__name__)
 
@@ -205,21 +208,54 @@ def available(spec: tuple) -> bool:
     return _pil_font(spec) is not None
 
 
+@lru_cache(maxsize=16)
+def _linked_font(spec: tuple):
+    """Keep Tk's linked-face search warm across all glyphs of this size."""
+    from tkinter import font as tkfont
+
+    return tkfont.Font(font=spec)
+
+
+@lru_cache(maxsize=512)
+def _linked_mask(char: str, spec: tuple):
+    """One grayscale raster per character, shared by all sizes and halos."""
+    from tkinter import TclError
+
+    from lyrica.chrome.glyphs import linked_mask
+
+    base = _pil_font(spec)
+    if base is None:
+        return None
+    try:
+        return linked_mask(char, _linked_font(spec), base.size, PAD)
+    except (OSError, TclError, ValueError):
+        logger.debug("could not rasterise %r", char, exc_info=True)
+        return None
+
+
+def can_animate(char: str, spec: tuple) -> bool:
+    """Resolve a linked font on first strike and remember missing glyphs too."""
+    return not needs_linked_font(char) or _linked_mask(char, spec) is not None
+
+
 # How many sizes a growing word is quantised to. PIL resamples, so the steps are
 # only a cache limit and not the staircase that changing a Tk font size is: a
 # 4 % growth there gives two integer sizes and nothing between them.
 SCALES = 8
 
 
-def _rendered(char: str, font, colour: tuple, scale: float):
+def _rendered(char: str, font, colour: tuple, scale: float, mask=None):
     """The glyph drawn at `colour`, grown by `scale` about its own centre."""
     from PIL import Image, ImageDraw
 
-    width = max(1, int(font.getlength(char)))
-    ascent, descent = font.getmetrics()
-    height = ascent + descent
-    img = Image.new("RGBA", (width + PAD * 2, height + PAD * 2), (0, 0, 0, 0))
-    ImageDraw.Draw(img).text((PAD, PAD), char, font=font, fill=(*colour, 255))
+    if mask is None:
+        width = max(1, int(font.getlength(char)))
+        height = sum(font.getmetrics())
+        img = Image.new("RGBA", (width + PAD * 2, height + PAD * 2))
+        ImageDraw.Draw(img).text((PAD, PAD), char, font=font, fill=(*colour, 255))
+    else:
+        img = Image.new("RGBA", mask.size, (*colour, 0))
+        img.putalpha(mask)
     if scale != 1.0:
         big = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
         img = img.resize(big, Image.LANCZOS)
@@ -278,14 +314,17 @@ def grown(char: str, spec: tuple, step: int, colour: tuple,
         from PIL import ImageTk
 
         asked = 1.0 + amount * min(step, SCALES) / SCALES
-        img = _rendered(char, font, colour, asked)
-        width = max(1, int(font.getlength(char)))
-        height = sum(font.getmetrics())
-        # What the resampling actually delivered, per axis.
-        got_x = img.width / (width + PAD * 2)
-        got_y = img.height / (height + PAD * 2)
-        placed = (width / 2 - PAD * got_x - width * got_x / 2,
-                  height / 2 - PAD * got_y - height * got_y / 2)
+        mask = None
+        if needs_linked_font(char):
+            mask = _linked_mask(char, spec)
+            if mask is None:
+                return None
+            width, height = mask.width - 2 * PAD, mask.height - 2 * PAD
+        else:
+            width = max(1, int(font.getlength(char)))
+            height = sum(font.getmetrics())
+        img = _rendered(char, font, colour, asked, mask)
+        placed = ((width - img.width) / 2, (height - img.height) / 2)
         made = (ImageTk.PhotoImage(img), *placed)
     except Exception:
         logger.debug("could not grow %r", char, exc_info=True)
@@ -300,14 +339,15 @@ def blurred_ready(char: str, spec: tuple, level: int,
     return (char, spec, min(level, LEVELS), colour) in _cache
 
 
-def _rendered_halo(char: str, font, level: int, colour: tuple):
+def _rendered_halo(char: str, font, level: int, colour: tuple, mask=None):
     """Render a coloured halo by blurring opacity, never RGB channels."""
     from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
-    width = int(font.getlength(char)) + PAD * 2
-    height = int(font.size * 1.6) + PAD * 2
-    mask = Image.new("L", (max(width, 1), height), 0)
-    ImageDraw.Draw(mask).text((PAD, PAD), char, font=font, fill=255)
+    if mask is None:
+        width = int(font.getlength(char)) + PAD * 2
+        height = int(font.size * 1.6) + PAD * 2
+        mask = Image.new("L", (max(width, 1), height), 0)
+        ImageDraw.Draw(mask).text((PAD, PAD), char, font=font, fill=255)
 
     # Blurring a transparent RGBA glyph interpolates its RGB towards the
     # transparent black background. Blur opacity alone, combine both fields as
@@ -342,7 +382,12 @@ def glyph(char: str, spec: tuple, level: int, colour: tuple = (255, 255, 255)):
     try:
         from PIL import ImageTk
 
-        halo = _rendered_halo(char, font, level, colour)
+        mask = None
+        if needs_linked_font(char):
+            mask = _linked_mask(char, spec)
+            if mask is None:
+                return None
+        halo = _rendered_halo(char, font, level, colour, mask)
         photo = ImageTk.PhotoImage(halo)
     except Exception:
         logger.debug("could not build a bloom for %r", char, exc_info=True)
