@@ -70,7 +70,7 @@ def measure(font_obj: tkfont.Font, key: tuple, text: str) -> int:
 # from `str.split()` as a single token, which `wrap_words` can only give a row
 # of its own — measured with the overlay's real font, a Japanese line came to
 # 725 px inside a 600 px panel and simply ran off the edge. Korean is
-# deliberately absent: it is written with spaces and already wraps.
+# normally spaced. Only oversized Hangul words need internal breaks.
 _UNSPACED = (
     (0x3000, 0x303F),   # CJK punctuation
     (0x3040, 0x309F),   # hiragana
@@ -80,6 +80,7 @@ _UNSPACED = (
     (0xF900, 0xFAFF),   # compatibility ideographs
     (0xFF01, 0xFF60),   # fullwidth forms
     (0xFF61, 0xFF9F),   # halfwidth katakana
+    (0x20000, 0x323AF), # supplementary CJK ideographs
 )
 
 # Kinsoku shori, the part of it that shows. A row may not open with closing
@@ -102,7 +103,15 @@ def _unspaced(ch: str) -> bool:
     return any(lo <= point <= hi for lo, hi in _UNSPACED)
 
 
-def split_for_wrapping(text: str) -> list:
+def is_hangul(ch: str) -> bool:
+    return "\uac00" <= ch <= "\ud7a3" or "\u3130" <= ch <= "\u318f" or "\u1100" <= ch <= "\u11ff"
+
+
+def needs_linked_font(ch: str) -> bool:
+    return _unspaced(ch) or is_hangul(ch)
+
+
+def split_for_wrapping(text: str, *, syllables: bool = False) -> list:
     """The line as pieces a row may be broken between, each with whether a space
     belongs in front of it.
 
@@ -112,6 +121,9 @@ def split_for_wrapping(text: str) -> list:
     that are visible enough to matter, which are handled by keeping the affected
     character attached to its neighbour.
     """
+    def boundary(ch: str) -> bool:
+        return _unspaced(ch) or (syllables and is_hangul(ch))
+
     pieces: list[tuple[str, bool]] = []
     for word in text.split():
         first = True
@@ -125,7 +137,7 @@ def split_for_wrapping(text: str) -> list:
             piece, pending = pending + ch, ""
             join_back = pieces and not first and (
                 ch in _NEVER_STARTS
-                or not (_unspaced(ch) or _unspaced(pieces[-1][0][-1])))
+                or not (boundary(ch) or boundary(pieces[-1][0][-1])))
             if join_back:
                 pieces[-1] = (pieces[-1][0] + piece, pieces[-1][1])
             else:
@@ -137,6 +149,33 @@ def split_for_wrapping(text: str) -> list:
             else:
                 pieces.append((pending, False))
     return pieces
+
+
+def fitted_pieces(text: str, font_obj: tkfont.Font, key: tuple, wrap: int) -> list:
+    """Keep Korean word boundaries unless a word cannot fit even on an empty row."""
+    pieces = []
+    for word, glued in split_for_wrapping(text):
+        if any(map(is_hangul, word)) and measure(font_obj, key, word) > wrap:
+            for i, (part, _) in enumerate(split_for_wrapping(word, syllables=True)):
+                pieces.append((part, glued or i > 0))
+        else:
+            pieces.append((word, glued))
+    return pieces
+
+
+def strike_units(row, gaps):
+    """Animate Hangul syllable blocks independently after wrapping by word.
+
+    Japanese small kana and closing punctuation already travel with their
+    base. Latin runs in a mixed word still move together.
+    """
+    for (_, word, _), gap in zip(row, gaps, strict=True):
+        if len(word) > 1 and any(map(is_hangul, word)):
+            for part, _ in split_for_wrapping(word, syllables=True):
+                yield part, gap
+                gap = 0
+        else:
+            yield word, gap
 
 
 def wrap_words(words: list, font_obj: tkfont.Font, key: tuple, space: int,
