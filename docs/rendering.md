@@ -17,10 +17,12 @@ At the default displacement of 160 design pixels on a 900-pixel panel, lane cent
 The panel hides simple enclosing parentheses on the backing row. Word-timed
 responses keep their own clock. A line with no word timing or backing part
 can also show a final parenthetical echo of up to five words or a short
-interjection of up to two words. Such a response lights as a whole with
-the current row. Entire parenthetical lines, inline asides and ambiguous
-suffixes stay in the lead. These display choices leave cached text and
-source timestamps intact.
+interjection of up to two words. The panel estimates the response near the
+end of that line and animates it with the usual sweep, glow and fades. The
+estimate follows playback position and is capped across long pauses. It
+does not measure the beat or the vocal onset. Entire parenthetical lines,
+inline asides and ambiguous suffixes stay in the lead. Cached text and
+source timestamps remain intact.
 
 ## Border and compositing
 

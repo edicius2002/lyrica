@@ -192,7 +192,7 @@ _INTERJECTIONS = frozenset(
 
 @lru_cache(maxsize=256)
 def _split_line_echo(text: str) -> tuple[str, str]:
-    """Recognize a short response without assigning it a separate clock."""
+    """Recognize a short response without changing the source transcript."""
     suffix = PARENTHETICAL_SUFFIX.search(text)
     if not suffix:
         return text, ""
@@ -217,6 +217,36 @@ def _line_parts(lyr: Lyrics, index: int) -> tuple[str, str]:
     if not lyr.synced or lyr.words_at(index) or lyr.backing_at(index)[0] or "(" not in text:
         return text, ""
     return _split_line_echo(text)
+
+
+@lru_cache(maxsize=128)
+def _estimate_echo(start: float, following: float | None, lead: str, label: str):
+    """Estimate a display clock from the line interval, never from frame time.
+
+    Leave the early part of the row to the lead. Limit the estimated vocal
+    span so an instrumental break cannot stretch an echo across the silence.
+    """
+    tokens = label.split()
+    count = len(lead.split()) + len(tokens)
+    span = max(3.2, 0.50 * count)
+    if following is not None and following > start:
+        span = min(span, following - start)
+    fade = min(ECHO_ALIGNED_FADE_S, span * 0.10)
+    end = start + span - fade - min(LINE_LEAD_S, span * 0.06)
+    share = span * len(tokens) / count
+    duration = min(span * 0.60, 0.35 + 0.40 * len(tokens), max(0.55, share))
+    onset = end - duration
+    # Longer words get more of the sweep, with a softer weight than a
+    # per-letter split so short syllables still have a visible pulse.
+    weights = [math.sqrt(max(1, sum(ch.isalnum() for ch in token))) for token in tokens]
+    total = sum(weights)
+    clock = []
+    cursor = onset
+    for token, weight in zip(tokens, weights, strict=True):
+        stop = cursor + duration * weight / total
+        clock.append((cursor, stop, token))
+        cursor = stop
+    return tuple(clock), onset - fade, end, fade
 
 
 def _needs_inferred_backing_fallback(lyr: Lyrics, line_index: int) -> bool:
@@ -2653,8 +2683,8 @@ class Overlay:
         the outer lower corner opposite the lead, close to the line's final
         letters rather than to the panel edge.
 
-        A timed response sweeps independently, even during the lead. A suffix
-        with only line timing lights as a whole while its row is current.
+        Both provider-timed responses and estimated line suffixes use the
+        same sweep, growth, halo and entry/exit motion.
         """
         # Its own window before the current line's. A backing vocal that is
         # still leaving stopped belonging to whichever line is active by then —
@@ -2676,19 +2706,20 @@ class Overlay:
                      self.f_echo, self._growth, self._bloom, self.palette.outline)
         if self._echo_blocked == block_key:
             return
+        label = _backing_label(text)
         if words:
             opens, visible_end, fade_s = _backing_window(lyr, self.line_index)
         else:
-            # The row owns this response until it changes, including on a seek.
-            opens = lyr.lines[self.line_index][0]
-            visible_end, fade_s = math.inf, 0.0
+            index = self.line_index
+            following = lyr.lines[index + 1][0] if index + 1 < len(lyr.lines) else None
+            words, opens, visible_end, fade_s = _estimate_echo(
+                lyr.lines[index][0], following, active.text, label)
         if not opens <= pos <= visible_end + fade_s:
             return
         active_side = self._voice_sides(lyr).get(lyr.voice_at(self.line_index), 0)
         # The supporting voice answers from the open lane. A centred or
         # unidentified lead keeps the established right-side placement.
         echo_side = -active_side if active_side else 1
-        label = _backing_label(text)
         if label != text:
             # Some providers give a parenthesis its own clock. Keep the
             # original visibility window but sweep only the visible tokens.
@@ -2798,7 +2829,7 @@ class Overlay:
         holds where it can safely finish after the column has moved on.
         """
         words = self._echo_words
-        if not words and self._echo_line != self.line_index:
+        if not words:
             return False
         opens = self._echo_opens
         closes = self._echo_ends + self._echo_fade_s
@@ -2810,7 +2841,7 @@ class Overlay:
         # Enter from the lead towards its corner and settle there with an
         # ordinary ease-in-out. On departure it yields only a quarter of that
         # short journey, so the response remains attached to the phrase.
-        if words and pos < words[0][0]:
+        if pos < words[0][0]:
             phase = (pos - opens) / self._echo_fade_s
             lane = ECHO_ENTRY_LANE + (1.0 - ECHO_ENTRY_LANE) * motion.cubic_bezier(
                 phase, motion.RESIZE_CURVE)
@@ -2826,9 +2857,7 @@ class Overlay:
         margin = self.chrome.px(ECHO_SAFE_MARGIN)
         self._echo.fit(margin, self.width - margin)
         pal = self._echo.palette
-        if not words:
-            self._echo.show_lit()
-        elif pos < words[0][0]:
+        if pos < words[0][0]:
             self._echo.set_active(False)
             self._echo.show_inactive(_between(pal.backdrop, pal.unsung,
                                               (pos - opens) / self._echo_fade_s))
@@ -3863,6 +3892,8 @@ class Overlay:
                 backing_pos = pos + _backing_lead_s(lyr, self.line_index)
                 self._show_backing(
                     lyr, backing_pos, effects=not lyrics_revealing)
+                if self._echo is not None:
+                    interval = FAST_TICK_MS
             else:
                 self._clear_backing()
             if self._advance_cut_fade():
