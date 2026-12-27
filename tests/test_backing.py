@@ -1,4 +1,5 @@
 """How a backing vocal comes, is sung, and goes."""
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
@@ -36,20 +37,47 @@ def _shown(panel):
     ("Vuelve (eh, eh)", "Vuelve", "eh, eh"),
     ("Corre (yeah) (oh)", "Corre", "yeah oh"),
 ])
-def test_line_only_response_follows_its_row_without_a_word_sweep(overlay, line, lead, echo):
+def test_line_only_response_sweeps_near_the_end_of_its_row(overlay, line, lead, echo):
     lyr = overlay.lyrics = Lyrics(lines=[(1.0, line), (4.0, "Next")], synced=True)
     overlay._go_to_line(0, lyr, animate=False)
     assert overlay._views[0].text == lead
     assert overlay._backing_space(0) > 0
     overlay._show_backing(lyr, 0.5)
     assert overlay._echo is None
-    overlay._show_backing(lyr, 1.5)
+    overlay._show_backing(lyr, 1.05)
+    assert overlay._echo is None
+    overlay._show_backing(lyr, 3.55)
     assert overlay._echo.text == echo
-    assert not overlay._echo.words
+    words = overlay._echo.words
+    assert [token for _, _, token in words] == echo.split()
+    assert 1.0 < words[0][0] < 3.55 < words[-1][1] < 4.0
+    assert all(start < end for start, end, _ in words)
+    assert all(left[1] == right[0] for left, right in pairwise(words))
+    assert overlay._echo._active
+    first = overlay._echo._state
+    overlay._show_backing(lyr, 3.7)
+    assert overlay._echo._state != first
+    overlay._show_backing(lyr, 3.55, effects=False)
+    assert overlay._echo._state == first
     assert lyr.lines[0] == (1.0, line)
     assert lyr.backing_at(0) == ("", [])
     overlay._go_to_line(1, lyr, animate=False)
     overlay._show_backing(lyr, 4.0)
+    assert overlay._echo is None
+
+
+@pytest.mark.parametrize("following", [[], [(40.0, "After a break")]])
+def test_estimated_backing_fades_away_before_an_instrumental_or_outro(overlay, following):
+    lyr = overlay.lyrics = Lyrics(lines=[(0.0, "Take me home (home)"), *following], synced=True)
+    overlay._go_to_line(0, lyr, animate=False)
+    frames = []
+    for tick in range(80):
+        overlay._show_backing(lyr, tick / 20)
+        if overlay._echo is not None:
+            frames.append((overlay._echo._active, overlay._echo._state))
+    assert not frames[0][0] and not frames[-1][0]
+    assert len({state for active, state in frames if active}) >= 5
+    overlay._show_backing(lyr, 12.0)
     assert overlay._echo is None
 
 
