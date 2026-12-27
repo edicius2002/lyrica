@@ -197,7 +197,7 @@ class Store:
         """, (track, request["source"], request["external_id"], recording,
               observation, initial, int(initial != 0), group))
 
-    def poll(self, ticket, *, refresh=False, progress=False):
+    def poll(self, ticket, *, refresh=False, progress=False, separate_cover=False):
         """Return (public response, optional newly claimed job); commit before network I/O."""
         cover = None
         pending = {"status": "pending", "job_id": ticket}
@@ -218,15 +218,14 @@ class Store:
                 trusted_cover = saved.get("cover_match_version") == COVER_MATCH_VERSION
                 expired = expired or not trusted_cover
                 if row["result"] is not None and not (expired and (refresh or row["owner"])):
-                    if trusted_cover and row["cover_hash"]:
-                        cover = db.execute("SELECT data FROM covers WHERE hash=?",
-                                           (row["cover_hash"],)).fetchone()[0]
-                    else:
-                        fallback = db.execute("""SELECT c.data FROM player_covers p
-                            JOIN covers c ON c.hash=p.cover_hash WHERE p.ticket=?""",
+                    digest = row["cover_hash"] if trusted_cover else None
+                    if not digest:
+                        fallback = db.execute("SELECT cover_hash FROM player_covers WHERE ticket=?",
                                               (ticket,)).fetchone()
-                        if fallback:
-                            cover = fallback[0]
+                        digest = fallback[0] if fallback else None
+                    if digest and not separate_cover:
+                        cover = db.execute("SELECT data FROM covers WHERE hash=?",
+                                           (digest,)).fetchone()[0]
                     break
                 if row["lease_until"] > now:
                     if progress:
@@ -247,12 +246,21 @@ class Store:
         response = saved
         response.pop("cover_retry_at", None)
         response.pop("cover_backoff", None)
-        if cover:
+        if digest:
             response["cover_match_version"] = COVER_MATCH_VERSION
+            if separate_cover:
+                response["cover_hash"] = digest
         response.update(status="ready", track_id=row["track_id"], revision=row["revision"] or 0,
                         offset_ms=row["offset_ms"] or 0, retry_at=row["retry_at"],
                         cover=base64.b64encode(cover).decode("ascii") if cover else None)
         return response, None
+
+    def cover(self, digest):
+        with self.transaction(write=False) as db:
+            row = db.execute("SELECT data FROM covers WHERE hash=?", (digest,)).fetchone()
+        if row is None:
+            raise KeyError("unknown cover")
+        return row[0]
 
     def save_player_cover(self, request, data):
         """Bind a player image to one source item and recording, outside shared catalogue art."""

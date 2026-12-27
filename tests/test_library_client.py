@@ -595,6 +595,7 @@ def private_api(tmp_path, monkeypatch):
         if ((method == "GET" and url.startswith(origin + "/v1/jobs/"))
                 or (method == "POST" and url in (origin + "/v1/resolve", origin + "/v1/refresh"))):
             expected["Prefer"] = "wait=1"
+            expected["X-Lyrica-Cover"] = "separate"
         assert headers == expected
         assert not session.cookies
         session.cookies.set("discard", "me")
