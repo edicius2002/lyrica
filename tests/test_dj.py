@@ -3,6 +3,7 @@ from threading import Event, get_ident
 from time import monotonic, sleep
 
 import pytest
+from dj_helpers import close_player
 
 from lyrica import dj
 from lyrica.lyrics import Lyrics
@@ -108,7 +109,7 @@ def test_local_listing_bypasses_blocked_lookup_and_wins_when_it_finishes(
         assert not writes
     finally:
         release.set()
-        player.close()
+        close_player(player)
 
 
 def test_preload_survives_song_change_and_unknowns_stop_display(tmp_path, monkeypatch):
@@ -137,7 +138,7 @@ def test_preload_survives_song_change_and_unknowns_stop_display(tmp_path, monkey
         assert player.observe("01234567890", "Another", 160, 2) is None
         assert player.observe("", "", 0, 0) is None
     finally:
-        player.close()
+        close_player(player)
 
 
 def test_auto_mix_requires_evidence_and_valid_video_id(monkeypatch, tmp_path):
@@ -262,7 +263,7 @@ def test_likely_live_set_keeps_dj_card_without_a_list_and_accepts_late_chapters(
         assert wait_for(lambda: observe(rows).song.title) == "Third"
         assert p.observe("9876543210a", "Camera setup", 3181, 2300) is None
     finally:
-        p.close()
+        close_player(p)
 
 
 def test_short_dj_set_keeps_card_when_search_finishes(monkeypatch, tmp_path):
@@ -278,7 +279,7 @@ def test_short_dj_set_keeps_card_when_search_finishes(monkeypatch, tmp_path):
         slot = observe()
         assert slot and "No tracklist" in slot.status
     finally:
-        player.close()
+        close_player(player)
 
 
 @pytest.mark.parametrize("title,channel", [
@@ -305,7 +306,7 @@ def test_set_signals_reach_card_and_tracklist_search(title, channel, monkeypatch
         assert observe() is not None
         assert wait_for(lambda: observe().song.title) == "First"
     finally:
-        player.close()
+        close_player(player)
 
 
 def test_set_signals_exclude_spoken_content_and_individual_editions():
@@ -329,7 +330,7 @@ def test_marked_set_survives_restart_without_a_list(monkeypatch, tmp_path):
         player.toggle_tag(VIDEO)
         assert player.observe(VIDEO, "Sunset", 900, 42)
     finally:
-        player.close()
+        close_player(player)
     player = dj.Player()
     try:
         def observe():
@@ -342,7 +343,7 @@ def test_marked_set_survives_restart_without_a_list(monkeypatch, tmp_path):
         player.toggle_tag(VIDEO)
         assert observe() is None
     finally:
-        player.close()
+        close_player(player)
 
 
 def test_late_chapters_do_not_restart_live_card(monkeypatch, tmp_path):
@@ -356,7 +357,7 @@ def test_late_chapters_do_not_restart_live_card(monkeypatch, tmp_path):
         chapters = "0:00 A - First\n2:00 B - Second\n4:00 C - Third"
         assert player.observe(VIDEO, "DJ set", 900, 46, chapters, hit) is slot
     finally:
-        player.close()
+        close_player(player)
 
 
 def test_public_video_description_requires_matching_id_and_duration():

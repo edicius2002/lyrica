@@ -358,13 +358,23 @@ def test_stalled_metadata_leaves_other_players_available_without_duplicating_rea
         eventually(lambda: reader.snapshot.ok)
         unique = reader.snapshot
         manager.sessions.insert(0, stalled)
-        eventually(lambda: pending.completed is not None and reader.snapshot is not unique)
-        assert reader.snapshot.title == "Healthy"
-        assert reader.snapshot.session_ambiguous is same_player
-        assert reader.seek(1, unique) is not same_player
+        # An earlier poll can publish another healthy snapshot before the
+        # stalled call starts. Wait for a publication after its callback is wired.
+        eventually(lambda: pending.completed is not None)
+        before = reader.snapshot
+        eventually(lambda: reader.snapshot is not before)
+        current = reader.snapshot
+        assert current.title == "Healthy"
+        assert current.session_ambiguous is same_player
         if same_player:
-            assert not reader.seek(1, reader.snapshot)
+            assert not reader.seek(1, unique)
+            assert not reader.seek(1, current)
             assert not good.seeks
+        else:
+            # A seek can be rejected while the healthy player itself is being
+            # polled. It must succeed while the unrelated read is still pending.
+            eventually(lambda: reader.seek(1, unique))
+            assert good.seeks == [10_000_000]
         good.media.title = "New title"
         eventually(lambda: reader.snapshot.title == "New title")
         assert calls == [1] and not pending.cancelled

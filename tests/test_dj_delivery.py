@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from dj_helpers import close_player
 
 from lyrica import dj, dj_cache, dj_catalog, youtube
 
@@ -22,21 +23,6 @@ def wait_for(read):
             return value
         sleep(.005)
     pytest.fail("DJ result did not arrive")
-
-
-def close_player(player):
-    # In production close() cancels queued work without blocking the UI. Let
-    # in-flight lookups finish before pytest restores the real providers.
-    player.close()
-
-    def idle():
-        for workers in (player.workers, player.listings, player._sharing):
-            with workers._lock:
-                if workers._active:
-                    return False
-        return True
-
-    wait_for(idle)
 
 
 @pytest.fixture(autouse=True)
