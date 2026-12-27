@@ -266,6 +266,20 @@ def test_a_missing_or_unusable_timestamp_falls_back_to_now():
 
 # --- the mapping feeds the rest of the app ----------------------------------
 
+def test_macos_seek_checks_the_selected_song_before_sending(monkeypatch):
+    from lyrica.sessions import macos
+
+    reader = macos.MacSessionReader()
+    song = snapshot_from_payload(PAYLOAD)
+    commands = []
+    monkeypatch.setattr(reader, "_read", lambda: song)
+    monkeypatch.setattr(macos.subprocess, "run", lambda args, **kw:
+                        commands.append(args) or SimpleNamespace(returncode=0))
+    assert not reader.seek(12, replace(song, title="Other"))
+    assert reader.seek(12, song)
+    assert commands == [[macos.CLI, "seek", "12.000"]]
+
+
 def test_a_macos_snapshot_still_produces_lookup_candidates():
     snap = snapshot_from_payload({
         "bundleIdentifier": "com.google.Chrome", "playing": True,
@@ -324,6 +338,99 @@ def wire_windows_manager(monkeypatch, manager):
 
     monkeypatch.setattr(windows, "_session_manager_class", lambda: ManagerClass)
     monkeypatch.setattr(windows, "audible_processes", set, raising=False)
+
+
+@pytest.mark.parametrize("same_player", [False, True])
+def test_stalled_metadata_leaves_other_players_available_without_duplicating_reads(
+        monkeypatch, same_player):
+    good = FakeWindowsSession("Healthy", app="browser")
+    stalled = FakeWindowsSession("Delayed", app="browser" if same_player else "other")
+    pending = BrokerOperation(stalled.media)
+    calls = []
+    stalled.try_get_media_properties_async = lambda: calls.append(1) or pending
+    manager = FakeWindowsManager([good])
+    wire_windows_manager(monkeypatch, manager)
+    monkeypatch.setattr(windows, "FALLBACK_POLL_S", 0.04)
+    monkeypatch.setattr(windows, "READ_TIMEOUT_S", 0.05)
+    reader = WindowsSessionReader(interval=0.01)
+    reader.start()
+    try:
+        eventually(lambda: reader.snapshot.ok)
+        unique = reader.snapshot
+        manager.sessions.insert(0, stalled)
+        eventually(lambda: pending.completed is not None and reader.snapshot is not unique)
+        assert reader.snapshot.title == "Healthy"
+        assert reader.snapshot.session_ambiguous is same_player
+        assert reader.seek(1, unique) is not same_player
+        if same_player:
+            assert not reader.seek(1, reader.snapshot)
+            assert not good.seeks
+        good.media.title = "New title"
+        eventually(lambda: reader.snapshot.title == "New title")
+        assert calls == [1] and not pending.cancelled
+    finally:
+        reader.stop()
+        reader._thread.join(1)
+    assert not reader._thread.is_alive() and not reader._metadata
+    assert pending.cancelled
+    pending.completed(pending, 1)
+
+
+def test_delayed_metadata_can_recover_or_be_retired_with_its_projection(monkeypatch):
+    player = FakeWindowsSession("Recovered")
+    pending = BrokerOperation(player.media)
+    player.try_get_media_properties_async = lambda: pending
+    manager = FakeWindowsManager([player])
+    wire_windows_manager(monkeypatch, manager)
+    monkeypatch.setattr(windows, "MEDIA_WAIT_S", 0.01)
+
+    async def run():
+        reader = WindowsSessionReader()
+        assert not (await reader._read()).ok
+        pending.completed(pending, 1)
+        await asyncio.sleep(0.01)
+        assert (await reader._read()).title == "Recovered"
+        stale = BrokerOperation(player.media)
+        player.try_get_media_properties_async = lambda: stale
+        assert not (await reader._read()).ok
+        manager.sessions.clear()
+        assert not (await reader._read()).ok
+        await asyncio.sleep(0)
+        assert stale.cancelled and not reader._metadata
+
+    asyncio.run(run())
+
+
+def test_broker_timeout_only_invalidates_the_affected_player(monkeypatch):
+    good = FakeWindowsSession("Healthy")
+    unavailable = FakeWindowsSession("Unreachable", app="other")
+
+    async def timed_out():
+        raise TimeoutError
+
+    unavailable.try_get_media_properties_async = timed_out
+    wire_windows_manager(monkeypatch, FakeWindowsManager([unavailable, good]))
+    reader = WindowsSessionReader()
+    snapshot = asyncio.run(reader._read())
+    assert snapshot.title == "Healthy" and not snapshot.session_ambiguous
+    assert not reader._metadata
+
+
+@pytest.mark.parametrize(("rate", "seconds"), [
+    (0.75, 23), (1, 24), (1.5, 26), (None, 24), (float("nan"), 24), (0, 24),
+])
+def test_windows_clock_uses_playback_rate(monkeypatch, rate, seconds):
+    session = FakeWindowsSession("Song")
+    info = session.get_playback_info()
+    info.playback_rate = rate
+    monkeypatch.setattr(session, "get_playback_info", lambda: info)
+    wire_windows_manager(monkeypatch, FakeWindowsManager([session]))
+    sample = asyncio.run(WindowsSessionReader()._read())
+    now = sample.updated_at + timedelta(seconds=4)
+    monkeypatch.setattr("lyrica.sessions.base.datetime", SimpleNamespace(now=lambda _tz: now))
+    assert sample.live_position() == seconds
+    assert replace(sample, playing=False).live_position() == 20
+    assert replace(sample, duration=22).live_position() == 22
 
 
 def test_two_playing_windows_sessions_do_not_flip_when_enumeration_reorders(monkeypatch):

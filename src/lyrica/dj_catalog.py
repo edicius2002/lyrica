@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
@@ -335,15 +335,22 @@ def _additional(video, duration, title):
     return rows
 
 
-def public(video, duration, title=""):
+def public(video, duration, title="", *, preview=None):
     if os.getenv("LYRICA_DJ_PUBLIC_LISTS") == "0" or not re.fullmatch(r"[\w-]{11}", video):
         return "", "", ""
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="dj-list") as pool:
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="dj-list") as pool:
+        primary = pool.submit(_public, video, round(duration))
         extra = pool.submit(_additional, video, round(duration), title)
         archive = None
         if os.getenv("LYRICA_DJ_ARCHIVES") != "0":
             archive = pool.submit(dj_archives.lookup, video, round(duration), title)
-        primary = _public(video, round(duration))
-        secondary = extra.result()
-        rows = archive.result() if archive else []
-    return primary, secondary, _timed_rows(rows, duration) if rows is not None else None
+        sources = [primary, extra] + ([archive] if archive else [])
+        results = {}
+        for source in as_completed(sources):
+            result = source.result()
+            if source is archive and result is not None:
+                result = _timed_rows(result, duration)
+            results[source] = result
+            if preview and result and len(results) < len(sources):
+                preview(result, archive_title=title if source is archive else None)
+        return results[primary], results[extra], results.get(archive, "")

@@ -339,6 +339,8 @@ class Aligning:
         from lyrica.app import Overlay, Track
         from lyrica.sponsorblock import Cuts
         self._shown = self._loading = Track()
+        self._awaiting_seek = None
+        self._recording_position = Overlay._recording_position.__get__(self)
         self._song_position = Overlay._song_position.__get__(self)
         self.lyrics = lyrics
         self._cuts = cuts or Cuts()
@@ -362,6 +364,16 @@ def test_aligning_takes_the_whole_intro_in_one_press(store_offsets):
                      position=22.17)
     Overlay._align(panel)
     assert panel.offset == -20.0
+
+
+def test_aligning_ignores_a_provisional_seek_clock(store_offsets):
+    from lyrica.app import Overlay, _PendingSeek
+    from lyrica.lyrics import Lyrics
+
+    panel = Aligning(Lyrics(lines=[(2.0, "x")], synced=True), position=12.0)
+    panel._awaiting_seek = _PendingSeek(45, 0, 2)
+    Overlay._align(panel)
+    assert panel.offset == -10
 
 
 def test_aligning_is_remembered_for_that_track(store_offsets):

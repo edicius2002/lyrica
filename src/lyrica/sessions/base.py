@@ -146,6 +146,7 @@ class Snapshot:
     library_pending: bool = False
     observation_id: str = ""       # one continuous occurrence, including its pending reads
     track_number: int = 0          # 0 if the player did not publish it
+    playback_rate: float = 1.0     # media seconds per second of wall time
 
     @property
     def is_browser(self) -> bool:
@@ -243,16 +244,13 @@ class Snapshot:
     def live_position(self) -> float:
         """Playback position interpolated to now.
 
-        Sources report where playback *was* at a stated moment, not where it is.
-        Measured against a browser's own clock the error is flat to a
-        millisecond over a run, so adding the elapsed time is exact rather than
-        an approximation.
+        Advance from the last media timestamp at the player's reported speed.
         """
         if not self.ok or self.updated_at is None:
             return 0.0
         pos = self.position
         if self.playing:
-            pos += (datetime.now(UTC) - self.updated_at).total_seconds()
+            pos += (datetime.now(UTC) - self.updated_at).total_seconds() * self.playback_rate
         if self.duration > 0:
             pos = min(pos, self.duration)
         return max(pos, 0.0)

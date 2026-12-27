@@ -2,7 +2,21 @@
 
 This file summarizes user-visible changes. See the [implementation history](docs/IMPLEMENTATION_PLAN.md) for design decisions and measurements.
 
-## Unreleased
+## 0.2.9 - 2026-12-26
+
+- Reduce round trips to the private library. A search can return its first asset or final result on the original request, with a one-second wait limit. Older clients and servers still work.
+- Account for network time when scheduling early follow-up requests.
+- Measure the first visible lyric in a private Windows desktop with `research/benchmark_display.py`.
+
+## 0.2.8 - 2026-12-26
+
+### Performance and reliability
+
+- Connect to a private library over Tailscale HTTPS and reuse verified connections. SSH forwarding remains supported.
+- Share one wait budget across lyric candidates and return available results while optional video cuts are pending.
+- Keep the overlay responsive during seeks and slow media requests. Interpolate the playback clock at the speed reported by the player.
+- Prioritize local DJ chapters, retry incomplete searches and deliver recognition results sooner after a missed match.
+- Measure time to the track card and lyrics with the local latency report in `research/latency.py`.
 
 ### Added
 

@@ -1,7 +1,8 @@
-"""Loopback service for a Raspberry Pi, reached through an SSH local forward."""
+"""Loopback service for a Raspberry Pi behind Tailscale Serve or SSH."""
 
 import argparse
 import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -28,6 +29,9 @@ from lyrica.sessions.base import Snapshot
 
 logger = logging.getLogger(__name__)
 MAX_BODY = 32 * 1024
+_CUT_WORKERS = 2
+_CUT_WAIT_S = 0.1
+_CUT_POLL_S = 2
 MAX_COVER_BODY = MAX_BODY + 4 * ((MAX_PLAYER_COVER_BYTES + 2) // 3)
 OFFSET_PATH = re.compile(r"/v1/source-tracks/([a-zA-Z0-9_-]{1,160})/offset")
 JOB_PATH = re.compile(r"/v1/jobs/([0-9a-f]{64})")
@@ -62,6 +66,13 @@ def _lookup_lyrics(candidates, snap, cache):
         return None, time.time() + RETRY_BACKOFF_INITIAL_S
 
 
+def _lookup_cuts(video):
+    cuts = sponsorblock.cuts_for(video)
+    if cuts is None and not sponsorblock.cached_miss(video):
+        return None, RETRY_BACKOFF_INITIAL_S
+    return cuts, sponsorblock.TTL_S
+
+
 def _lookup_artwork(candidates, album, saved):
     trusted = saved.get("cover_match_version") == artwork.COVER_MATCH_VERSION
     retry_at = saved.get("cover_retry_at", 0) if trusted else 0
@@ -70,8 +81,9 @@ def _lookup_artwork(candidates, album, saved):
     if retry_at > time.time():
         return release, None, retry_at, backoff
     try:
-        release = asdict(artwork.identify(candidates, album))
-        cover = artwork.best_cover_for_candidates(candidates, album, raise_on_unreachable=True)
+        with artwork.catalogue_lookup():
+            release = asdict(artwork.identify(candidates, album))
+            cover = artwork.best_cover_for_candidates(candidates, album, raise_on_unreachable=True)
         return release, cover, 0 if cover else time.time() + artwork.MISS_TTL_S, 0
     except artwork.Unreachable:
         pass
@@ -116,10 +128,20 @@ class Library:
         self.fetch = fetch
         self.video_cuts = video_cuts
         self._previews = {}
-        self._preview_lock = threading.Lock()
+        self._preview_lock = threading.Condition()
+        self._running = set()
         self.pool = ThreadPoolExecutor(max_workers=MAX_LOOKUPS, thread_name_prefix="library")
+        self._cut_lock = threading.Lock()
+        self._cut_jobs = {}
+        self._cut_pool = (ThreadPoolExecutor(max_workers=_CUT_WORKERS, thread_name_prefix="cuts")
+                          if video_cuts else None)
 
     def close(self):
+        with self._cut_lock:
+            pool, self._cut_pool = self._cut_pool, None
+            self._cut_jobs.clear()
+        if pool:
+            pool.shutdown(wait=False, cancel_futures=True)
         self.pool.shutdown(wait=True)
 
     def save_player_cover(self, body):
@@ -146,7 +168,7 @@ class Library:
         saved = self.store.save_player_cover(request, data)
         return (200 if saved else 409), {"saved": saved}
 
-    def resolve(self, request):
+    def resolve(self, request, *, prefer_wait=False):
         request = normalize_request(request)
         pending = "track_number" in request and request["duration"] <= 0
         ticket = None if pending else self.store.register(request)
@@ -155,12 +177,14 @@ class Library:
                              identity_pending=pending, revision=0,
                              offset_ms=0, lyrics=None, release=asdict(artwork.Release()),
                              cover=None, cuts=[], retry_at=0)
-        return self.poll(ticket, refresh=True)
+        return self.poll(ticket, refresh=True, progress=prefer_wait, prefer_wait=prefer_wait)
 
-    def poll(self, ticket, *, refresh=False, progress=False):
-        response, job = self.store.poll(ticket, refresh=refresh, progress=progress)
+    def poll(self, ticket, *, refresh=False, progress=False, prefer_wait=False):
+        response, job = self.store.poll(ticket, refresh=refresh, progress=progress or prefer_wait)
         if job:
             logger.info("lookup started for recording %s", job[0])
+            with self._preview_lock:
+                self._running.add(job[1])
             self.pool.submit(self._run, *job)
         elif refresh:
             logger.info("library %s for ticket %s",
@@ -168,6 +192,21 @@ class Library:
                         ticket)
         if response["status"] == "pending":
             owner = response.pop("_owner", None)
+            if prefer_wait:
+                # Wait outside SQLite. An owner identifies this particular lease,
+                # even if another client starts a new lookup on the same ticket.
+                owner = job[1] if job else owner
+                with self._preview_lock:
+                    self._preview_lock.wait_for(
+                        lambda: (owner not in self._running
+                                 or (progress and owner in self._previews)),
+                        timeout=1.0)
+                # Re-read the current lease, offset and content, without starting
+                # a second refresh or waiting again if the budget expired.
+                status, answer = self.poll(ticket, progress=progress)
+                if refresh and status == 200:
+                    answer["lookup_started"] = True
+                return status, answer
             response["progress"] = True
             with self._preview_lock:
                 partial = self._previews.get(owner)
@@ -178,25 +217,61 @@ class Library:
                 response["partial"] = fields
             return 202, response
         self._add_cuts(ticket, response)
+        visible = {k: response.get(k) for k in
+                   ("track_id", "lyrics", "release", "cover", "cover_match_version", "cuts")}
+        response["content_version"] = hashlib.sha256(
+            json.dumps(visible, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
         return 200, response
+
+    def _video_cuts(self, video):
+        # Optional video timing must not occupy the recording workers. Keep late
+        # results for the next poll, evicting completed jobs before queuing more.
+        with self._cut_lock:
+            if self._cut_pool is None:
+                return None, _CUT_POLL_S
+            job = self._cut_jobs.get(video)
+            if job is None:
+                if len(self._cut_jobs) >= _CUT_WORKERS:
+                    finished = next((v for v, f in self._cut_jobs.items() if f.done()), None)
+                    if finished is None:
+                        return None, _CUT_POLL_S
+                    del self._cut_jobs[finished]
+                job = self._cut_pool.submit(_lookup_cuts, video)
+                self._cut_jobs[video] = job
+        if not wait([job], timeout=_CUT_WAIT_S).done:
+            return None, _CUT_POLL_S
+        with self._cut_lock:
+            if self._cut_jobs.get(video) is job:
+                del self._cut_jobs[video]
+        try:
+            return job.result()
+        except Exception:
+            logger.exception("library video cut lookup failed")
+            return None, RETRY_BACKOFF_INITIAL_S
 
     def _add_cuts(self, ticket, response):
         response["cuts"] = []
         if self.video_cuts:
             video = self.store.video_for_ticket(ticket)
             if video:
-                cuts = sponsorblock.cuts_for(video)
+                cuts, delay = self._video_cuts(video)
                 response["cuts"] = list(cuts.spans) if cuts else []
                 if "retry_at" in response:
-                    expiry = time.time() + sponsorblock.TTL_S
+                    expiry = time.time() + delay
                     response["retry_at"] = min(response["retry_at"] or expiry, expiry)
 
     def _run(self, recording, owner, request, saved):
         done = threading.Event()
+        started = time.monotonic()
 
         def publish(partial):
             with self._preview_lock:
                 self._previews[owner] = partial
+                self._preview_lock.notify_all()
+            logger.info("library preview asset=%s elapsed_ms=%.0f",
+                        "lyrics" if "lyrics" in partial else "cover",
+                        (time.monotonic() - started) * 1000)
 
         def heartbeat():
             while not done.wait(LEASE_SECONDS / 3):
@@ -223,6 +298,9 @@ class Library:
             while True:
                 try:
                     self.store.finish(recording, owner, *answer)
+                    logger.info("library lookup finished elapsed_ms=%.0f lyrics=%s cover=%s",
+                                (time.monotonic() - started) * 1000,
+                                bool(answer[0]), bool(answer[2]))
                     break
                 except BusyError:
                     if time.monotonic() >= deadline:
@@ -233,6 +311,8 @@ class Library:
         finally:
             with self._preview_lock:
                 self._previews.pop(owner, None)
+                self._running.discard(owner)
+                self._preview_lock.notify_all()
             done.set()
             worker.join()
 
@@ -253,6 +333,7 @@ def make_server(library, token, port=43830):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Lyrica-Library", library.store.library_id)
             if status == 503:
                 self.send_header("Retry-After", "2")
             self.end_headers()
@@ -276,8 +357,24 @@ def make_server(library, token, port=43830):
             auth = self.headers.get("Authorization", "")
             if not auth.isascii() or not hmac.compare_digest(auth, "Bearer " + token):
                 return 401, {"error": "authentication required"}
+            expected = self.headers.get("X-Lyrica-Library")
+            if expected is not None and expected != library.store.library_id:
+                return 412, {"error": "different library"}
+            if self.command == "GET" and self.path == "/v1/info":
+                return 200, {"library_id": library.store.library_id, "protocol": 1,
+                             "capabilities": ["refresh"]}
+            prefer_wait = self.headers.get("Prefer") == "wait=1"
+            if self.command == "POST" and self.path == "/v1/refresh":
+                body = self.body()
+                status, answer = library.resolve(body.get("request"), prefer_wait=prefer_wait)
+                if (status == 200 and answer.get("content_version")
+                        and answer["content_version"] == body.get("content_version")):
+                    return 200, dict(status="unchanged", **{
+                        k: answer[k] for k in ("track_id", "revision", "offset_ms", "retry_at")
+                    })
+                return status, answer
             if self.command == "POST" and self.path == "/v1/resolve":
-                return library.resolve(self.body())
+                return library.resolve(self.body(), prefer_wait=prefer_wait)
             if self.path == "/v1/dj-listings" and self.command in ("POST", "PUT"):
                 write = self.command == "PUT"
                 body = self.body(dj_cache.MAX_BODY if write else MAX_BODY)
@@ -288,7 +385,7 @@ def make_server(library, token, port=43830):
             path, _, query = self.path.partition("?")
             job = JOB_PATH.fullmatch(path)
             if self.command == "GET" and job and query in ("", "progress=1"):
-                return library.poll(job[1], progress=query == "progress=1")
+                return library.poll(job[1], progress=query == "progress=1", prefer_wait=prefer_wait)
             track = OFFSET_PATH.fullmatch(self.path)
             if track:
                 if self.command == "PUT":
@@ -316,6 +413,11 @@ def make_server(library, token, port=43830):
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
+def _video_cuts_enabled():
+    setting = os.environ.get("LYRICA_LIBRARY_VIDEO_CUTS", "").strip()
+    return setting == "1" if setting else bool(os.getenv("LYRICA_YOUTUBE_KEY"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
@@ -325,9 +427,7 @@ def main():
     if not token:
         parser.error("set LYRICA_LIBRARY_TOKEN")
     logging.basicConfig(level=logging.INFO)
-    library = Library(Store(args.db), video_cuts=(
-        os.environ.get("LYRICA_LIBRARY_VIDEO_CUTS") == "1" or bool(os.getenv("LYRICA_YOUTUBE_KEY"))
-    ))
+    library = Library(Store(args.db), video_cuts=_video_cuts_enabled())
     try:
         with make_server(library, token, args.port) as server:
             logger.info("library listening on 127.0.0.1:%s", server.server_port)

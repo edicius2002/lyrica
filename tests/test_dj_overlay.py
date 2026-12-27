@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import UTC, datetime
+from threading import Event
 from types import SimpleNamespace
 
 from lyrica import dj
@@ -95,7 +96,14 @@ def test_dj_playback_uses_real_transport_and_local_per_appearance_offsets(
     song = Lyrics(synced=True, lines=[(0, "hello"), (10, "verse"), (90, "out")])
     monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: song)
     seek = []
-    monkeypatch.setattr(overlay.reader, "seek", lambda t, s: seek.append((t, s)) or True)
+    asked = Event()
+
+    def request(t, s):
+        seek.append((t, s))
+        asked.set()
+        return True
+
+    monkeypatch.setattr(overlay.reader, "seek", request)
     now = 20
     monkeypatch.setattr(a, "time", SimpleNamespace(monotonic=lambda: now))
     try:
@@ -109,6 +117,7 @@ def test_dj_playback_uses_real_transport_and_local_per_appearance_offsets(
         assert overlay.line_index == 1 and overlay._card_text[0] == "Repeat"
         y = overlay._views[1].y + 1
         overlay._seek_to_line_at(y)
+        assert asked.wait(2)
         assert seek == [(610, snap)]
         overlay._nudge(.25)
         assert overlay.offset == .25

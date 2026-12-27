@@ -2,9 +2,11 @@ import json
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from lyrica import app, artwork
 from lyrica.library.client import ClientStore, LibraryClient
@@ -517,3 +519,344 @@ def test_native_pending_nudge_preserves_an_already_sent_operation(tmp_path):
     _, later = store.claim()
     assert later["operation_id"] != already_sent["operation_id"]
     assert (later["offset_ms"], later["expected_revision"]) == (2500, 6)
+
+
+def test_link_requires_both_routes_and_keeps_outbox_and_offline_cache(tmp_path, monkeypatch):
+    from lyrica.library import client as module
+
+    local = "http://127.0.0.1:43830"
+    remote = "https://pi.example.ts.net:43831"
+    key = "a" * 32
+    store = ClientStore(module.cache_path(tmp_path, local))
+    req = song()
+    store.remember(req, ready(req), content=True)
+    store.edit(req, "session", 123)
+    sent = store.claim()
+    origins = {local: key, remote: "b" * 32}
+
+    def info(url, token, method, path, **kw):
+        assert method == "GET" and path == "/v1/info"
+        return 200, {"protocol": 1, "library_id": origins[url]}
+
+    monkeypatch.setattr(module, "request_json", info)
+    with pytest.raises(OSError):
+        module.link_library(tmp_path, local, remote, "token")
+    assert ClientStore(store.path).library_id is None
+    origins[remote] = key
+    assert module.link_library(tmp_path, local, remote, "token") == key
+    origins[remote] = "b" * 32
+    client = LibraryClient(remote, "token", tmp_path, library_id=key, legacy_url=local)
+    try:
+        assert client.store.path == store.path
+        assert client.store.cached(req) == ready(req)
+        assert client.store.claim() == sent
+        with pytest.raises(OSError):
+            client._api("PUT", "/v1/player-cover", {})
+    finally:
+        client.close()
+    assert ClientStore(store.path).claim() == sent
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com", "http://pi.example.ts.net", "https://pi.example.ts.net:444",
+    "https://pi.example.ts.net.evil.org", "https://user@pi.example.ts.net",
+    "https://pi.example.ts.net/v1", "https://pi.example.ts.net?secret=1",
+])
+def test_unsafe_remote_origin_rejected(tmp_path, url):
+    with pytest.raises(ValueError):
+        LibraryClient(url, "token", tmp_path, library_id="a" * 32)
+
+
+def test_cache_pressure_preserves_active_and_outbox(tmp_path):
+    store = ClientStore(tmp_path / "test.sqlite")
+    edited, old, active, new = [song(external=k * 11) for k in "abcd"]
+    for req in (edited, old, active):
+        store.remember(req, ready(req), content=True)
+    store.edit(edited, "local", 500)
+    store.active = active
+    store.budget = 1
+    store.remember(new, ready(new), content=True)
+    assert store.cached(old) is None
+    assert all(store.cached(req) for req in (edited, active, new))
+    assert ClientStore(store.path).claim()[1]["offset_ms"] == 500
+
+
+@pytest.fixture
+def private_api(tmp_path, monkeypatch):
+    origin = "https://pi.example.ts.net:43831"
+    identity = "a" * 32
+    api = SimpleNamespace(calls=[], closed=[], respond=lambda path: (200, {}))
+
+    def request(session, method, url, *, json, timeout, headers, allow_redirects):
+        assert url.startswith(origin + "/v1/")
+        assert timeout == (2, 4) and not allow_redirects
+        assert not session.trust_env and session.verify
+        expected = {"Authorization": "Bearer test", "X-Lyrica-Library": identity}
+        if ((method == "GET" and url.startswith(origin + "/v1/jobs/"))
+                or (method == "POST" and url in (origin + "/v1/resolve", origin + "/v1/refresh"))):
+            expected["Prefer"] = "wait=1"
+        assert headers == expected
+        assert not session.cookies
+        session.cookies.set("discard", "me")
+        path = url.removeprefix(origin)
+        api.calls.append((session, method, path))
+        status, data = api.respond(path)
+        if path == "/v1/info":
+            data = dict(library_id=identity, protocol=1)
+        return SimpleNamespace(status_code=status, headers={"X-Lyrica-Library": identity},
+                               json=lambda: data)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    monkeypatch.setattr(requests.Session, "close", lambda session: api.closed.append(session))
+    api.client = LibraryClient(origin, "test", tmp_path, library_id=identity)
+    try:
+        yield api
+    finally:
+        api.client.close()
+
+
+@pytest.mark.parametrize("invalid", [None, [], {"protocol": 1, "library_id": 42}])
+def test_invalid_probe_can_be_retried(private_api, monkeypatch, invalid):
+    client = private_api.client
+    with monkeypatch.context() as patch:
+        patch.setattr(requests.Session, "request", lambda *a, **kw: SimpleNamespace(
+            status_code=200, headers={"X-Lyrica-Library": client.store.library_id},
+            json=lambda: invalid))
+        with pytest.raises(OSError):
+            client._api("GET", "/v1/info")
+    assert client._api("GET", "/v1/info")[0] == 200
+
+
+def test_replay_loses_remote_timing_attribution(private_api):
+    api, req = private_api, song()
+    api.respond = lambda path: (200, ready(req))
+    reply, first = api.client._resolve(req, threading.Event())
+    assert first.origin == "library"
+    assert "origin" not in reply
+    api.client.select(8, req)
+    api.client._writes.join()
+    replay, = api.client.updates()
+    assert replay.origin == "local"
+    assert api.client.store.cached(req) == reply
+
+
+@pytest.mark.parametrize("path", ["/v1/resolve", "/v1/refresh"])
+def test_first_post_finishes_search_without_polling_or_persisting_origin(private_api, path):
+    api, req = private_api, song()
+    api.respond = lambda _: (200, ready(req) | {"lookup_started": True})
+    cached = ready(req) if path == "/v1/refresh" else None
+    reply, content = api.client._resolve(req, threading.Event(), cached=cached)
+    assert content.origin == "lookup"
+    assert api.client.store.cached(req) == reply == ready(req)
+    assert [(method, url) for _, method, url in api.calls] == [
+        ("GET", "/v1/info"), ("POST", path)]
+
+
+def test_polling_starts_early_then_backs_off_while_the_service_is_busy(private_api, monkeypatch):
+    from lyrica.library import client
+
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: 0, time_ns=time.time_ns))
+    api = private_api
+    waits = []
+    req = song()
+
+    def reply(path):
+        if path == "/v1/info":
+            return 200, {}
+        if len(waits) < 8:
+            return 202, {"job_id": "job"}
+        return 200, ready(req)
+
+    api.respond = reply
+    cancellation = SimpleNamespace(is_set=lambda: False, wait=waits.append)
+    _, content = api.client._resolve(req, cancellation)
+    assert content.origin == "lookup"
+    assert waits == pytest.approx([.15, .225, .3375, .50625, .759375, .9, .9, .9])
+    assert not api.client.offline.is_set()
+
+
+@pytest.mark.parametrize(("supports_wait", "ready_s", "expected_ms", "polls"), [
+    (True, .600, 830, 0), (True, 2.600, 2830, 2), (False, .600, 915, 2),
+])
+def test_progress_before_full_cover_uses_network_time_and_keeps_post_preview_backoff(
+        private_api, monkeypatch, supports_wait, ready_s, expected_ms, polls):
+    from lyrica.library import client
+
+    api, req = private_api, song()
+    now, waits, previews = 0.0, [], []
+    lyrics = {"synced": True, "lines": [[0, "line"]]}
+    final = ready(req) | {"lyrics": lyrics}
+    monkeypatch.setattr(client, "time", SimpleNamespace(
+        monotonic=lambda: now, time=time.time, time_ns=time.time_ns))
+
+    def respond(path):
+        nonlocal now
+        if path == "/v1/info":
+            return 200, {}
+        started = now
+        now += .230
+        pending = {"job_id": "job", "progress": True, "status": "pending"}
+        if path in ("/v1/resolve", "/v1/jobs/job?progress=1"):
+            # Measure provider time from receipt of the initial POST. An older
+            # server returns immediately without honoring the wait preference.
+            budget = 1. if supports_wait else 0.
+            now += min(budget, max(0., ready_s - started))
+            if started + budget < ready_s:
+                return 202, pending
+            return 202, ready(req) | pending | {"partial": {"lyrics": lyrics}}
+        assert path == "/v1/jobs/job"
+        return 200, final
+
+    def wait(delay):
+        nonlocal now
+        waits.append(delay)
+        now += delay
+        return False
+
+    api.respond = respond
+    cancellation = SimpleNamespace(is_set=lambda: False, wait=wait)
+    resolved = api.client._resolve(req, cancellation, lambda _: previews.append(now))
+    assert resolved[1].origin == "lookup"
+    assert previews == pytest.approx([expected_ms / 1000], abs=.001)
+    if polls:
+        assert waits[0] == 0
+    assert waits[-1] == pytest.approx(.15 * 1.5 ** polls)
+    assert [path for _, _, path in api.calls] == [
+        "/v1/info", "/v1/resolve", *(["/v1/jobs/job?progress=1"] * polls), "/v1/jobs/job"]
+    assert api.client.store.cached(req) == final
+
+
+def test_five_fast_skips_cancel_waits_without_polling_abandoned_jobs(private_api):
+    api = private_api
+    req = song()
+    api.respond = lambda path: (202, {"job_id": "job"}) if path == "/v1/resolve" else (200, {})
+    for _ in range(5):
+        cancelled = threading.Event()
+        cancelled.set()
+        assert api.client._resolve(req, cancelled) is None
+        assert api.client._resolve(req, SimpleNamespace(
+            is_set=lambda: False, wait=lambda _delay: True)) is None
+    assert [path for _, _, path in api.calls] == ["/v1/info"] + ["/v1/resolve"] * 5
+    assert api.client.store.cached(req) is None
+    assert list(api.client.updates()) == []
+
+
+def test_library_offline_menu_needs_persistent_failure_and_clears_on_reply(
+        private_api, monkeypatch):
+    from lyrica import tray
+    from lyrica.library import client
+
+    api, req = private_api, song()
+    now = 0
+    monkeypatch.setattr(client, "time", SimpleNamespace(
+        monotonic=lambda: now, time_ns=time.time_ns, time=time.time))
+    api.client.store.remember(req, ready(req), content=True)
+    icon = tray.WindowsTray(library_offline=api.client.offline)
+
+    def menu():
+        rows = []
+        fake = SimpleNamespace(AppendMenuW=lambda *row: rows.append(row))
+        icon._populate_menu(fake, 1)
+        return rows
+
+    original = menu()
+
+    def connection_error(_path):
+        raise requests.ConnectionError("unreachable")
+
+    api.respond = connection_error
+    for now in (0, 0, 1, 3):
+        with pytest.raises(requests.ConnectionError):
+            api.client._api("POST", "/v1/resolve", req)
+        if now < 3:
+            assert menu() == original
+    failed = menu()
+    assert failed[0][1] & tray.MF_GRAYED and failed[0][2] == 0
+    assert "offline" in failed[0][3]
+    assert failed[2:] == original
+    api.client.select(1, req)
+    api.client._writes.join()
+    cached, = api.client.updates()
+    assert cached.origin == "local" and cached.content.release.album == "Album"
+    assert menu() == failed
+    api.respond = lambda path: (200, {}) if path == "/v1/info" else (202, {"job_id": "job"})
+    assert api.client._api("POST", "/v1/resolve", req)[0] == 202
+    assert menu() == original
+
+
+def test_https_reuses_connection_for_probe_poll_and_replacement_worker(private_api):
+    api = private_api
+    req = song()
+    api.respond = lambda path: ((202, {"job_id": "job"}) if path == "/v1/resolve"
+                                else (200, ready(req)))
+    with ThreadPoolExecutor(1) as worker:
+        _, content = worker.submit(api.client._resolve, req, threading.Event()).result(timeout=5)
+        assert content.origin == "lookup"
+    with ThreadPoolExecutor(1) as worker:
+        worker.submit(api.client.dj_listing, {}).result(timeout=5)
+    assert [path for _, _, path in api.calls] == [
+        "/v1/info", "/v1/resolve", "/v1/jobs/job", "/v1/dj-listings"]
+    session = api.calls[0][0]
+    assert all(s is session for s, _, _ in api.calls)
+    assert not api.closed
+    api.client.close()
+    assert api.closed == [session]
+    with pytest.raises(OSError, match="closed"):
+        api.client.dj_listing({})
+
+
+def test_concurrent_workers_verify_once_and_close_only_idle_sessions(private_api, monkeypatch):
+    api = private_api
+    probing, waiting = threading.Event(), threading.Event()
+    started, finish = threading.Event(), threading.Event()
+    verify = api.client._verify
+
+    def verify_worker(session, identity):
+        if probing.is_set():
+            waiting.set()
+        verify(session, identity)
+
+    def respond(path):
+        if path == "/v1/info":
+            probing.set()
+            assert waiting.wait(5)
+        elif path == "/v1/resolve":
+            started.set()
+            assert finish.wait(5)
+        else:
+            assert started.wait(5)
+        return 200, {}
+
+    api.respond = respond
+    monkeypatch.setattr(api.client, "_verify", verify_worker)
+    with ThreadPoolExecutor(2) as workers:
+        active = workers.submit(api.client._api, "POST", "/v1/resolve")
+        try:
+            assert probing.wait(5)
+            workers.submit(api.client.dj_listing, {}).result(timeout=5)
+            assert len(api.calls) == 3
+            sessions = {path: s for s, _, path in api.calls}
+            assert sessions["/v1/info"] is sessions["/v1/resolve"]
+            assert sessions["/v1/resolve"] is not sessions["/v1/dj-listings"]
+            api.client.close()
+            assert api.closed == [sessions["/v1/dj-listings"]]
+        finally:
+            finish.set()
+        assert active.result(timeout=5) == (200, {})
+        assert api.closed[-1] is sessions["/v1/resolve"]
+
+
+def test_failed_probe_can_recover_without_replaying_failed_write(private_api):
+    api = private_api
+
+    def respond(path):
+        if len(api.calls) == 1 or path == "/v1/dj-listings":
+            raise requests.Timeout()
+        return 200, {}
+
+    api.respond = respond
+    for _ in range(2):
+        with pytest.raises(requests.Timeout):
+            api.client.dj_listing({}, write=True)
+    assert [(method, path) for _, method, path in api.calls] == [
+        ("GET", "/v1/info"), ("GET", "/v1/info"), ("PUT", "/v1/dj-listings")]

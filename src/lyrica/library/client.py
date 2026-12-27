@@ -1,4 +1,4 @@
-"""Local read-through copy and durable offset outbox for the SSH library."""
+"""Local read-through copy and durable offset outbox for a private library."""
 import base64
 import hashlib
 import io
@@ -11,7 +11,8 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import closing, contextmanager
+from concurrent.futures import Future
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -32,6 +33,11 @@ from lyrica.providers.cache import _lyrics_from_payload
 
 log = logging.getLogger(__name__)
 _CHECK_REVISION_S = 120
+_IDLE_SESSIONS = 3  # Playback, pending writes and DJ listings can run concurrently.
+_FIRST_POLL_S = 0.15
+_MAX_POLL_S = 0.9
+_PREFER_WAIT_S = 1
+_OFFLINE_GRACE_S = 3.0
 
 
 def _spotify_key(request):
@@ -49,15 +55,17 @@ class Content:
     release: artwork.Release
     cover: bytes | None
     cuts: sponsorblock.Cuts
+    origin: str = ""
 
     @classmethod
-    def parse(cls, data):
+    def parse(cls, data, *, origin=""):
         lyric = data["lyrics"]
         return cls(_lyrics_from_payload(lyric) if lyric is not None else None,
                    artwork.Release(**data["release"]),
                    base64.b64decode(data["cover"], validate=True) if data["cover"]
                    and data.get("cover_match_version") == artwork.COVER_MATCH_VERSION else None,
-                   sponsorblock.Cuts(tuple(tuple(span) for span in data.get("cuts", []))))
+                   sponsorblock.Cuts(tuple(tuple(span) for span in data.get("cuts", []))),
+                   origin)
 
 
 @dataclass(frozen=True)
@@ -67,6 +75,10 @@ class Update:
     content: Content | None  # None means only the offset changed.
     pending: bool = False
     partial: str | None = None
+
+    @property
+    def origin(self):
+        return self.content.origin if self.content else ""
 
 
 def _lyrics_pending(reply):
@@ -78,11 +90,17 @@ def _lyrics_pending(reply):
 
 
 class ClientStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, budget=512 * 1024**2, library_id=None):
+        self.budget = budget
+        self.active = None
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS binding (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS usage (
+                    key TEXT PRIMARY KEY, bytes INTEGER NOT NULL, touched INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS answers (
                     key TEXT PRIMARY KEY, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS tracks (
@@ -99,6 +117,14 @@ class ClientStore:
                     key TEXT PRIMARY KEY, request TEXT NOT NULL, data BLOB NOT NULL);
             """)
         with self.db(write=True) as db:
+            if library_id:
+                db.execute("INSERT OR IGNORE INTO binding VALUES(1,?)", (library_id,))
+            pin = db.execute("SELECT id FROM binding").fetchone()
+            if pin and library_id and pin[0] != library_id:
+                raise ValueError("cache already belongs to another library")
+            self.library_id = pin[0] if pin else None
+            db.execute("""INSERT INTO usage SELECT key,length(CAST(payload AS BLOB)),0
+                          FROM answers WHERE key NOT IN (SELECT key FROM usage)""")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(tracks)")}
             if "spotify_key" not in columns:
                 db.execute("ALTER TABLE tracks ADD COLUMN spotify_key TEXT")
@@ -188,15 +214,50 @@ class ClientStore:
             db.execute("INSERT OR IGNORE INTO pending_covers VALUES(?,?,?)",
                        (self.cache_key(request), json.dumps(request), data))
 
+    def _read(self, db, key):
+        row = db.execute("SELECT payload FROM answers WHERE key=?", (key,)).fetchone()
+        if row:
+            db.execute("UPDATE usage SET touched=? WHERE key=?", (time.time_ns(), key))
+            return json.loads(row[0])
+        return None
+
+    def _trim(self, db, newest):
+        total = db.execute("SELECT coalesce(sum(bytes),0) FROM usage").fetchone()[0]
+        if total <= self.budget:
+            return
+        # Keep both observation and canonical keys for outstanding writes.
+        protected = {newest}
+        if self.active:
+            protected.add(self.cache_key(self.active))
+            track, _ = self._local_track(db, self.active)
+            if track:
+                protected.add("spotify/" + track)
+        for row in db.execute("""SELECT request FROM pending_covers UNION ALL
+                                 SELECT request FROM unbound UNION ALL
+                                 SELECT coalesce(e.request,t.request) FROM edits e
+                                 LEFT JOIN tracks t ON e.track=t.id"""):
+            if row[0]:
+                req = json.loads(row[0])
+                protected.add(self.cache_key(req))
+                track, _ = self._local_track(db, req)
+                if track:
+                    protected.add("spotify/" + track)
+        for key, size in db.execute("SELECT key,bytes FROM usage ORDER BY touched,key").fetchall():
+            if total <= self.budget * 0.8:
+                break
+            if key not in protected:
+                db.execute("DELETE FROM answers WHERE key=?", (key,))
+                db.execute("DELETE FROM usage WHERE key=?", (key,))
+                total -= size
+
     def cached(self, request):
-        with self.db() as db:
+        with self.db(write=True) as db:
             if _spotify_key(request):
                 track, ambiguous = self._local_track(db, request)
                 if track:
-                    row = db.execute("SELECT payload FROM answers WHERE key=?",
-                                     ("spotify/" + track,)).fetchone()
-                    if row:
-                        return json.loads(row[0])
+                    answer = self._read(db, "spotify/" + track)
+                    if answer:
+                        return answer
                     # Original cache rows used the first observation's exact recording key.
                     anchor = db.execute("SELECT request FROM tracks WHERE id=?",
                                         (track,)).fetchone()
@@ -206,9 +267,7 @@ class ClientStore:
                     alias = self._alias(db, request)
                     if alias is None or alias[0] is not None:
                         return None
-            row = db.execute("SELECT payload FROM answers WHERE key=?",
-                             (self.cache_key(request),)).fetchone()
-        return json.loads(row[0]) if row else None
+            return self._read(db, self.cache_key(request))
 
     def offset(self, request):
         with self.db() as db:
@@ -320,8 +379,11 @@ class ClientStore:
                 elif reply["track_id"] != key:
                     raise ValueError("library returned a different source track")
                 if content:
-                    db.execute("INSERT OR REPLACE INTO answers VALUES (?,?)",
-                               (cache_key, json.dumps(reply, separators=(",", ":"))))
+                    payload = json.dumps(reply, separators=(",", ":"))
+                    db.execute("INSERT OR REPLACE INTO answers VALUES (?,?)", (cache_key, payload))
+                    db.execute("INSERT OR REPLACE INTO usage VALUES (?,?,?)",
+                               (cache_key, len(payload), time.time_ns()))
+                    self._trim(db, cache_key)
             elif metadata:
                 alias = self._alias(db, request)
                 key = alias[0] if alias else None
@@ -457,28 +519,112 @@ class ClientStore:
                            (reply["revision"], uuid.uuid4().hex, key))
 
 
+def endpoint_url(url):
+    endpoint = urlsplit(url)
+    local = endpoint.scheme == "http" and endpoint.hostname in {"127.0.0.1", "localhost", "::1"}
+    tail = (endpoint.scheme == "https" and endpoint.port in (None, 443, 43831)
+            and re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net", endpoint.hostname or ""))
+    if (not (local or tail) or endpoint.username is not None or endpoint.password is not None
+            or endpoint.query or endpoint.fragment or endpoint.path not in ("", "/")
+            or endpoint.port == 0 or any(c.isspace() for c in url)):
+        raise ValueError("Use loopback HTTP or the exact Tailscale HTTPS origin")
+    host = "[::1]" if endpoint.hostname == "::1" else endpoint.hostname
+    return endpoint.scheme + "://" + host + (f":{endpoint.port}" if endpoint.port else "")
+
+
+def cache_path(root, address):
+    digest = hashlib.sha256(address.encode()).hexdigest()[:16]
+    return root / "library" / f"{digest}.sqlite"
+
+
+def request_json(url, token, method, path, payload=None, library_id=None, *, session=None):
+    headers = {"Authorization": f"Bearer {token}"}
+    if library_id:
+        headers["X-Lyrica-Library"] = library_id
+    # Older servers ignore this preference and return a normal 202. Keep the
+    # requested wait comfortably below the read timeout, including over a relay.
+    if ((method == "GET" and path.startswith("/v1/jobs/"))
+            or (method == "POST" and path in ("/v1/resolve", "/v1/refresh"))):
+        headers["Prefer"] = f"wait={_PREFER_WAIT_S}"
+    with (nullcontext(session) if session is not None else requests.Session()) as http:
+        http.trust_env = False
+        # Requests to this API are stateless. Only the connection should survive.
+        http.cookies.clear()
+        response = http.request(method, url + path, json=payload, timeout=(2, 4),
+                                headers=headers, allow_redirects=False)
+        if library_id and response.headers.get("X-Lyrica-Library") != library_id:
+            raise OSError("Library identity mismatch")
+        if (response.status_code not in (200, 202, 404, 409)
+                and not (path == "/v1/player-cover" and response.status_code == 400)):
+            raise OSError(f"library returned HTTP {response.status_code}")
+        body = response.json()
+        if not isinstance(body, dict):
+            raise OSError("Invalid library response")
+        return response.status_code, body
+
+
+def verify_library(url, token, expected=None, *, session=None):
+    status, info = request_json(endpoint_url(url), token, "GET", "/v1/info",
+                                library_id=expected, session=session)
+    identity = info.get("library_id")
+    if (status != 200 or info.get("protocol") != 1
+            or not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{32}", identity)
+            or (expected and identity != expected)):
+        raise OSError("Cannot verify library identity")
+    return identity
+
+
+def link_library(root, tunnel, remote, token):
+    """Run once with the desktop closed. Keep the old cache and outbox in place."""
+    tunnel, remote = endpoint_url(tunnel), endpoint_url(remote)
+    if not tunnel.startswith("http://") or not remote.startswith("https://"):
+        raise ValueError("Expected a trusted SSH tunnel and a Tailscale HTTPS origin")
+    identity = verify_library(tunnel, token)
+    verify_library(remote, token, identity)
+    path = cache_path(root, tunnel)
+    if (not path.exists() or cache_path(root, identity).exists()
+            or cache_path(root, remote).exists()):
+        raise ValueError("Missing or ambiguous local cache")
+    ClientStore(path, library_id=identity)
+    return identity
+
+
 class LibraryClient:
     @classmethod
     def configured(cls):
         url = os.getenv("LYRICA_LIBRARY_URL", "").strip()
         if not url:
             return None
-        return cls(url, os.getenv("LYRICA_LIBRARY_TOKEN", ""), config.cache_root())
+        return cls(url, os.getenv("LYRICA_LIBRARY_TOKEN", ""), config.cache_root(),
+                   library_id=os.getenv("LYRICA_LIBRARY_ID") or None,
+                   legacy_url=os.getenv("LYRICA_LIBRARY_CACHE_ORIGIN") or None,
+                   cache_mb=int(os.getenv("LYRICA_LIBRARY_CACHE_MB", "512")))
 
-    def __init__(self, url, token, root):
-        endpoint = urlsplit(url)
-        if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}
-                or endpoint.username is not None or endpoint.password is not None
-                or endpoint.query or endpoint.fragment or endpoint.path not in ("", "/")
-                or endpoint.port == 0):
-            raise ValueError("LYRICA_LIBRARY_URL must be the local SSH forwarding endpoint")
+    def __init__(self, url, token, root, *, library_id=None, legacy_url=None, cache_mb=512):
+        self.url = endpoint_url(url)
         if not token or not token.isascii() or not token.isprintable() or " " in token:
             raise ValueError("LYRICA_LIBRARY_TOKEN must be a nonempty ASCII token")
-        host = "[::1]" if endpoint.hostname == "::1" else endpoint.hostname
-        self.url = "http://" + host + (f":{endpoint.port}" if endpoint.port else "")
+        if cache_mb <= 0:
+            raise ValueError("LYRICA_LIBRARY_CACHE_MB must be positive")
+        if library_id or self.url.startswith("https://") or legacy_url:
+            if not re.fullmatch("[0-9a-f]{32}", library_id or ""):
+                raise ValueError("Set LYRICA_LIBRARY_ID to the verified Pi library ID")
         self.token = token
-        address = hashlib.sha256(self.url.encode()).hexdigest()[:16]
-        self.store = ClientStore(root / "library" / f"{address}.sqlite")
+        path = cache_path(root, library_id or self.url)
+        if legacy_url:
+            path = cache_path(root, endpoint_url(legacy_url))
+            if not path.exists():
+                raise ValueError("Missing original library cache")
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                if not db.execute("SELECT 1 FROM binding WHERE id=?", (library_id,)).fetchone():
+                    raise ValueError("Link the original cache before changing the endpoint")
+        self.store = ClientStore(path, library_id=library_id, budget=cache_mb * 1024**2)
+        self._http_lock = threading.Lock()
+        self.offline = threading.Event()
+        self._failed_since = None
+        self._last_reply = -float("inf")
+        self._idle = []
+        self._verification = None
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._writes = queue.Queue()
@@ -490,7 +636,13 @@ class LibraryClient:
         self._sync.start()
 
     def close(self):
-        self._stop.set()
+        with self._http_lock:
+            if self._stop.is_set():
+                return
+            self._stop.set()
+            idle, self._idle = self._idle, []
+        for session in idle:
+            session.close()
         self._wake.set()
         self._writes.put(None)
         self._writer.join(timeout=4)
@@ -512,6 +664,7 @@ class LibraryClient:
     def select(self, gen, request):
         # A blocked HTTP read for an outgoing song must never delay the incoming
         # song's cached lyrics. Selections and edits share the local FIFO.
+        self.store.active = request
         self._writes.put(("select", request, gen, 0))
 
     def save_player_cover(self, request, data):
@@ -527,7 +680,7 @@ class LibraryClient:
                 action, request, identifier, value = item
                 if action == "select":
                     cached = self.store.cached(request)
-                    content = (Content.parse(cached) if cached else
+                    content = (Content.parse(cached, origin="local") if cached else
                                Content(None, artwork.Release(), None, sponsorblock.Cuts()))
                     self._updates.put(Update(identifier, self.store.offset(request), content,
                                              pending=_lyrics_pending(cached)))
@@ -546,35 +699,121 @@ class LibraryClient:
             finally:
                 self._writes.task_done()
 
-    def _api(self, method, path, payload=None):
-        with requests.Session() as http:
-            http.trust_env = False
-            response = http.request(method, self.url + path, json=payload, timeout=(2, 4),
-                                    headers={"Authorization": f"Bearer {self.token}"},
-                                    allow_redirects=False)
-            if (response.status_code not in (200, 202, 404, 409)
-                    and not (path == "/v1/player-cover" and response.status_code == 400)):
-                raise OSError(f"library returned HTTP {response.status_code}")
-            return response.status_code, response.json()
+    @contextmanager
+    def _session(self):
+        # Track workers are short lived. Lease a session exclusively for one call
+        # so a new worker can reuse its connection without racing an active call.
+        with self._http_lock:
+            if self._stop.is_set():
+                raise OSError("Library client closed")
+            session = self._idle.pop() if self._idle else requests.Session()
+        try:
+            yield session
+        finally:
+            with self._http_lock:
+                keep = not self._stop.is_set() and len(self._idle) < _IDLE_SESSIONS
+                if keep:
+                    self._idle.append(session)
+            if not keep:
+                session.close()
 
-    def _resolve(self, request, cancelled, on_partial=None):
+    def _verify(self, session, identity):
+        # Share the result of the initial probe, including an outage. A later
+        # call may try again, but waiting workers don't each repeat a timeout.
+        with self._http_lock:
+            first = self._verification is None
+            if first:
+                self._verification = Future()
+            probe = self._verification
+        if first:
+            try:
+                verify_library(self.url, self.token, identity, session=session)
+            except Exception as exc:
+                probe.set_exception(exc)
+                with self._http_lock:
+                    self._verification = None
+                raise
+            probe.set_result(None)
+        else:
+            probe.result()
+
+    def _api(self, method, path, payload=None):
+        identity = self.store.library_id
+        with self._session() as session:
+            started = time.monotonic()
+            try:
+                if identity:
+                    self._verify(session, identity)
+                if self._stop.is_set():
+                    raise OSError("Library client closed")
+                result = request_json(self.url, self.token, method, path, payload, identity,
+                                      session=session)
+            except (requests.ConnectionError, requests.Timeout):
+                # Concurrent watches can share a failing probe. Require another
+                # failure after a grace period, ignoring pre-recovery requests.
+                with self._http_lock:
+                    if started >= self._last_reply:
+                        now = time.monotonic()
+                        if self._failed_since is None:
+                            self._failed_since = now
+                        elif now - self._failed_since >= _OFFLINE_GRACE_S:
+                            self.offline.set()
+                raise
+            with self._http_lock:
+                self._last_reply = time.monotonic()
+                self._failed_since = None
+                self.offline.clear()
+            return result
+
+    def _resolve(self, request, cancelled, on_partial=None, *, cached=None):
+        if cancelled.is_set() or self._stop.is_set():
+            return None
         if _spotify_key(request) and "track_number" not in request:
             # Persisted observations from older desktops predate metadata matching.
             request = dict(request, track_number=0)
-        status, reply = self._api("POST", "/v1/resolve", request)
+        started = time.monotonic()
+        if cached:
+            status, reply = self._api("POST", "/v1/refresh", {
+                "request": request, "content_version": cached.get("content_version")})
+            if status == 200 and reply.get("status") == "unchanged":
+                if reply["track_id"] != cached["track_id"]:
+                    raise ValueError("different track")
+                self.store.remember(request, reply, partial=True)
+                return cached | reply | {"status": "ready"}, None
+        else:
+            status, reply = self._api("POST", "/v1/resolve", request)
+        # Keep timing attribution out of the persisted payload. The next
+        # replay of this response will be a local hit regardless of its origin.
+        origin = "lookup" if status == 202 or reply.get("lookup_started") is True else "library"
+        if "lookup_started" in reply:
+            reply = {key: value for key, value in reply.items() if key != "lookup_started"}
+        poll = _FIRST_POLL_S
+        delivered = False
         while status == 202 and not self._stop.is_set():
             if on_partial and reply.get("partial") and not cancelled.is_set():
                 self.store.remember(request, reply, partial=True)
                 on_partial(reply["partial"])
                 on_partial = None  # Only the first asset precedes the final response.
-            if cancelled.wait(0.4):
+                delivered = True
+            # Count the first round trip and slow polls towards the delay.
+            # If an older server returns quickly on subsequent polls, preserve
+            # its backoff. A zero wait still checks cancellation.
+            delay = poll
+            elapsed = time.monotonic() - started
+            if not delivered and (poll == _FIRST_POLL_S or elapsed >= _PREFER_WAIT_S):
+                delay = max(0.0, poll - elapsed)
+            if cancelled.wait(delay) or self._stop.is_set():
                 return None
+            # Short lookup jobs benefit from a quick first check. Keep one
+            # request in flight and ease off during longer provider searches.
+            poll = min(_MAX_POLL_S, poll * 1.5)
             job = quote(reply["job_id"], safe="")
             query = "?progress=1" if on_partial and reply.get("progress") else ""
+            started = time.monotonic()
             status, reply = self._api("GET", "/v1/jobs/" + job + query)
         if status != 200:
             raise OSError("library lookup did not complete")
-        content = Content.parse(reply)
+        content = Content.parse(reply, origin=origin)
         self.store.remember(request, reply, content=True)
         return reply, content
 
@@ -651,7 +890,8 @@ class LibraryClient:
         def preview(fields):
             kind = "lyrics" if "lyrics" in fields else "artwork"
             data = {"lyrics": None, "release": {}, "cover": None} | fields
-            self._updates.put(Update(gen, self.store.offset(request), Content.parse(data),
+            self._updates.put(Update(gen, self.store.offset(request),
+                                     Content.parse(data, origin="lookup"),
                                      pending=kind == "artwork", partial=kind))
 
         while not cancelled.is_set() and not self._stop.is_set():
@@ -668,6 +908,15 @@ class LibraryClient:
                 if (not cached or needs_binding or old_cover or self.store.pending_nudge(request)
                         or (retry and time.time() >= retry)):
                     resolved = self._resolve(request, cancelled, preview)
+                    if resolved is None:
+                        return
+                    cached, content = resolved
+                    self._updates.put(Update(gen, self.store.offset(request), content,
+                                             pending=_lyrics_pending(cached)))
+                    self._checked[key] = time.monotonic()
+                elif (self.store.library_id and time.monotonic()
+                      - self._checked.get(key, -float("inf")) >= _CHECK_REVISION_S):
+                    resolved = self._resolve(request, cancelled, cached=cached)
                     if resolved is None:
                         return
                     cached, content = resolved

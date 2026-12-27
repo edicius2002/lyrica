@@ -165,11 +165,14 @@ def read(key, library):
     return cached["rows"] if cached else None
 
 
-def save(key, songs, library, *, complete=True):
+def save(key, songs, library, *, complete=True, defer=None):
     rows = [[s.start, s.end, s.artist, s.title] for s in songs]
     ttl = (HIT_TTL if rows else MISS_TTL) if complete else PARTIAL_TTL
     expiry = int(time.time()) + ttl
     body = dict(key, expires=expiry, rows=rows)
     result = _local(body, write=True)
-    if complete and result and result["saved"]:
-        _shared(library, body, write=True)
+    if complete and result and result["saved"] and library is not None:
+        if defer is None:
+            _shared(library, body, write=True)
+        else:
+            defer(lambda: _shared(library, body, write=True))

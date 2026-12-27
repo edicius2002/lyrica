@@ -156,9 +156,14 @@ later disappears. An initially unique snapshot also fails closed if its binding
 has multiple matches when resolving an action. Indistinguishable tabs cannot
 be reliably tracked individually from these metadata fields.
 
-The Windows reader owns one session manager on its asyncio loop. A slow read
-clears the displayed snapshot after five seconds. The reader waits for that
-same operation to finish before retrying a terminal failure. Session, playback,
+The Windows reader owns one session manager on its asyncio loop. A stalled
+manager request clears the displayed snapshot after five seconds. Each
+session can have one outstanding metadata read. New reads run concurrently
+with a shared 100 ms display budget. A pending player cannot hold up a
+responsive player in another app. An unresolved session in the same app
+makes playback actions ambiguous until the reader can verify the selection.
+The display clock uses a positive, finite playback rate when available.
+Session, playback,
 timeline and metadata events wake the reader. A periodic full read recovers
 changes that a player missed reporting. Between full reads, timeline updates
 can reuse the artist, title and album already read for a session.
@@ -172,6 +177,8 @@ reader's loop. Each resolves the exact binding against live session metadata
 and rechecks it before using the player. A changed or ambiguous binding ends
 the request. Each action has one in-flight slot. A caller reaching its deadline
 returns while the slot remains occupied until the outstanding work completes.
+The overlay processes a seek asynchronously. Its provisional clock expires
+after two seconds, observes pauses and uses recording time for comparison.
 
 ## Integration boundaries
 

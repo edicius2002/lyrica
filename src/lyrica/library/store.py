@@ -17,12 +17,15 @@ from lyrica.library.contract import (
     source_track_key,
     spotify_metadata_key,
 )
-from lyrica.providers.cache import _entry_payload, entry_from_payload
+from lyrica.providers.cache import CacheEntry, _entry_payload, entry_from_payload
 
 LEASE_SECONDS = 45
 MAX_LOOKUPS = 4
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS library_identity(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS provider_cache(
     cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL
 );
@@ -73,6 +76,8 @@ class Store:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version > 2:
                 raise ValueError("unsupported library schema")
+            db.execute("INSERT OR IGNORE INTO library_identity VALUES(1,?)", (uuid.uuid4().hex,))
+            self.library_id = db.execute("SELECT id FROM library_identity").fetchone()[0]
             if version < 2:
                 db.execute("ALTER TABLE source_tracks ADD COLUMN spotify_key TEXT")
                 rows = db.execute("""SELECT id, observation FROM source_tracks
@@ -348,8 +353,9 @@ class ProviderCache:
             row = db.execute("SELECT payload FROM provider_cache WHERE cache_key=?",
                              (path.name,)).fetchone()
         entry = entry_from_payload(json.loads(row[0]), identity) if row else None
-        if entry is not None:
-            self.entries[path.name] = entry
+        # An expired lookup budget may leave this candidate unqueried. Keep it
+        # eligible for retry without persisting a negative result.
+        self.entries[path.name] = entry or CacheEntry()
         return entry
 
     def write_entry(self, path, entry, identity):

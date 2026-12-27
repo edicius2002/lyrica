@@ -112,6 +112,59 @@ test("a changed YouTube URL cannot attach the next video ID to playback of the o
   p.advance(250, 1.75); assert.equal(p.read().external_id, "");
 });
 
+test("a lone YouTube tab gets two quick probes on startup and navigation, even if its ID never confirms", async () => {
+  const page = pageFixture();
+  const watch = id => "https://www.youtube.com/watch?v=" + id;
+  const tab = {id: 1, audible: true, status: "complete", url: watch("aaaaaaaaaaa")};
+  page.location.href = tab.url;
+  let ad = false;
+  page.media.closest = () => ({matches: () => ad, querySelector: () => ({href: tab.url})});
+  let now = 0, next, updated;
+  const event = {addListener() {}};
+  const posted = [];
+  const tabs = {
+    onUpdated: {addListener(fn) { updated = fn; }}, onRemoved: event, onReplaced: event,
+    async query() { return [tab]; },
+    async sendMessage() { return page.read(); }
+  };
+  const ctx = vm.createContext({
+    chrome: {tabs, runtime: {onInstalled: event, onStartup: event, onMessage: event},
+      storage: {session: {async get() { return {}; }, async set() {}}}},
+    crypto, URL, AbortController, performance: {now: () => now},
+    setTimeout(fn, ms) { next = {fn, ms}; return next; },
+    clearTimeout(timer) { if (timer === next) next = null; },
+    async fetch(_, opts) { posted.push(JSON.parse(opts.body)); return {status: 204}; }
+  });
+  vm.runInContext(source("worker.js"), ctx);
+  async function step(ms) {
+    assert.equal(next.ms, ms);
+    now += ms;
+    page.advance(ms, now / 1000);
+    await next.fn();
+  }
+  await ctx.refresh();
+  assert.equal(posted.at(-1).uncertain, true);
+  await step(250);
+  assert.equal(posted.at(-1).tabs[0].external_id, "");
+  await step(250);
+  assert.equal(posted.at(-1).tabs[0].external_id, "aaaaaaaaaaa");
+  assert.equal(next.ms, 1400);
+  for (const id of ["bbbbbbbbbbb", "ccccccccccc"]) {
+    ad = id === "ccccccccccc";
+    page.location.href = tab.url = watch(id);
+    updated(tab.id, {url: tab.url});
+    await step(250);
+    assert.equal(posted.at(-1).uncertain, true);
+    await step(250);
+    assert.equal(posted.at(-1).tabs[0].external_id, "");
+    await step(250);
+    assert.equal(posted.at(-1).tabs[0].external_id, ad ? "" : id);
+    assert.equal(next.ms, 1400);
+  }
+  await step(1400);
+  assert.equal(next.ms, 1400);
+});
+
 test("Spotify confirms the current track widget even on a playlist, never the browsed path alone", () => {
   const p = pageFixture();
   const id = "a".repeat(22);

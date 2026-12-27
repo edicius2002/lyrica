@@ -22,7 +22,7 @@ from lyrica.textmatch import fold
 from lyrica.ttml import parse_ttml
 
 SEARCH_URL = "https://lyrics-api.binimum.org/getLyrics"
-HEADERS = {"User-Agent": "lyrica/0.2.7 (personal overlay)"}
+HEADERS = {"User-Agent": "lyrica/0.2.9 (personal overlay)"}
 TIMEOUT = 15
 
 logger = logging.getLogger(__name__)
@@ -168,8 +168,7 @@ class CommunityTtmlProvider(LyricsProvider):
             return ProviderOutcome.no_match(reason="no_document")
         lyrics = parse_ttml(body)
         if lyrics is None:
-            logger.info("community-ttml: unparseable document for %r - %r",
-                        query.artist, query.title)
+            logger.info("community-ttml: unparseable document")
             return ProviderOutcome.retryable(reason="invalid_document")
         lyrics.source = f"community-ttml/{rec.get('timing_type', '?')}"
         lyrics.exact = score >= self.EXACT_SCORE

@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 
 import pytest
+import requests
 
 from lyrica import artwork, providers, sponsorblock
 from lyrica.library.contract import normalize_request, source_track_key
@@ -34,6 +35,44 @@ def ready(lib, request):
 
 def hit():
     return ProviderOutcome.hit(Lyrics(lines=[(1.0, "first")], synced=True, source="test"))
+
+
+@pytest.mark.parametrize("wait_on_post", [True, False])
+def test_prefer_wait_returns_completion_without_another_round_trip(tmp_path, wait_on_post):
+    gate = threading.Event()
+
+    def fetch(request, cache):
+        gate.wait(4)
+        return None, {}, None, 0
+
+    library = Library(Store(tmp_path / "remote.sqlite"), fetch=fetch)
+    with make_server(library, "test", 0) as http:
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{http.server_port}/v1/"
+        headers = {"Authorization": "Bearer test"}
+        prefer = headers | {"Prefer": "wait=1"}
+        release = threading.Timer(0.25, gate.set)
+        try:
+            if wait_on_post:
+                release.start()
+            result = requests.post(url + "resolve", json=observation(), timeout=3,
+                                   headers=prefer if wait_on_post else headers)
+            if not wait_on_post:
+                assert result.status_code == 202
+                release.start()
+                result = requests.get(url + "jobs/" + result.json()["job_id"],
+                                      headers=prefer, timeout=3)
+            assert result.status_code == 200
+            assert result.json()["status"] == "ready"
+            if wait_on_post:
+                assert result.json()["lookup_started"] is True
+        finally:
+            gate.set()
+            release.cancel()
+            http.shutdown()
+            thread.join()
+            library.close()
 
 
 @pytest.mark.parametrize("first", ["lyrics", "cover"])
@@ -329,6 +368,100 @@ def test_cuts_belong_to_the_confirmed_video_even_with_a_shared_recording(tmp_pat
         library.close()
 
 
+def test_slow_video_cuts_do_not_block_lyrics_and_are_reused_on_retry(
+        tmp_path, simulated, monkeypatch):
+    release = threading.Event()
+    started = threading.Event()
+    calls = []
+
+    def slow(video):
+        calls.append(video)
+        started.set()
+        release.wait(8)
+        return sponsorblock.Cuts(((0, 4),))
+
+    monkeypatch.setattr(sponsorblock, "cuts_for", slow)
+    library = Library(Store(tmp_path / "library.db"), video_cuts=True)
+    try:
+        with ThreadPoolExecutor(1) as worker:
+            try:
+                first = worker.submit(ready, library, observation())
+                assert started.wait(3)
+                reply = first.result(timeout=1)
+                assert reply["lyrics"]["lines"] == [[1, "first"]]
+                assert reply["cover"] and reply["cuts"] == []
+                assert 0 < reply["retry_at"] - time.time() <= 3
+                assert ready(library, observation())["cuts"] == []
+                assert calls == ["abcdefghijk"]
+            finally:
+                release.set()
+        later = ready(library, observation())
+        assert later["cuts"] == [(0, 4)]
+        assert later["content_version"] != reply["content_version"]
+        assert calls == ["abcdefghijk"] and simulated.calls == 1
+    finally:
+        library.close()
+
+
+def test_video_cuts_saturation_drops_excess_work_and_does_not_stall_shutdown(
+        tmp_path, monkeypatch):
+    from lyrica.library import server
+
+    release = threading.Event()
+    calls = []
+
+    def slow(video):
+        calls.append(video)
+        release.wait(8)
+        return sponsorblock.Cuts()
+
+    monkeypatch.setattr(sponsorblock, "cuts_for", slow)
+    monkeypatch.setattr(server, "_CUT_WORKERS", 1)
+    library = Library(Store(tmp_path / "library.db"), video_cuts=True)
+    monkeypatch.setattr(library.store, "video_for_ticket", lambda ticket: ticket)
+    with ThreadPoolExecutor(1) as worker:
+        try:
+            for video in ("abcdefghijk", "abcdefghijl", "abcdefghijm"):
+                fields = {"retry_at": 1}
+                library._add_cuts(video, fields)
+                assert fields == {"cuts": [], "retry_at": 1}
+            assert len(library._cut_jobs) == 1
+            worker.submit(library.close).result(timeout=1)
+            assert not library._cut_jobs
+            assert calls == ["abcdefghijk"]
+        finally:
+            release.set()
+            library.close()
+
+
+def test_transient_video_failure_retries_but_cached_miss_keeps_ttl(tmp_path, monkeypatch):
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    calls = []
+
+    def get(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise requests.ConnectionError()
+        response = requests.Response()
+        response.status_code = 404
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    library = Library(Store(tmp_path / "library.db"), video_cuts=True)
+    try:
+        ticket = library.store.register(observation())
+        failure, absent, cached = ({"retry_at": 0} for _ in range(3))
+        start = time.time()
+        for response in (failure, absent, cached):
+            library._add_cuts(ticket, response)
+            assert response["cuts"] == []
+        assert len(calls) == 2
+        assert start + 30 <= failure["retry_at"] <= time.time() + 30
+        assert start + sponsorblock.TTL_S <= absent["retry_at"] <= cached["retry_at"]
+    finally:
+        library.close()
+
+
 def test_legacy_offsets_bind_once_only_to_compatible_spotify_tracks(tmp_path, simulated):
     store = Store(tmp_path / "library.db")
     with store.transaction() as db:
@@ -593,3 +726,45 @@ def test_http_readers_progress_while_an_independent_writer_holds_the_wal(tmp_pat
         thread.join()
         httpd.server_close()
         library.close()
+
+
+def test_two_clients_refresh_content_and_reject_wrong_library(tmp_path, monkeypatch):
+    from lyrica.library.client import LibraryClient, request_json, verify_library
+
+    path = tmp_path / "server.sqlite"
+    identity = Store(path).library_id
+    lib = Library(Store(path), video_cuts=True)
+    monkeypatch.setattr(providers, "fetch_for_candidates", lambda *a, **kw: hit().lyrics)
+    monkeypatch.setattr(artwork, "best_cover_for_candidates", lambda *a, **kw: b"cover")
+    monkeypatch.setattr(artwork, "identify", lambda *a: artwork.Release("Artist", "Song"))
+    monkeypatch.setattr(sponsorblock, "cuts_for", lambda _: sponsorblock.Cuts(()))
+    req = observation()
+    with make_server(lib, "token", 0) as http:
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{http.server_port}"
+        a, b = [LibraryClient(url, "token", tmp_path / d, library_id=identity) for d in "ab"]
+        try:
+            assert verify_library(url, "token") == identity
+            with pytest.raises(OSError):
+                verify_library(url, "wrong-token")
+            cancel = threading.Event()
+            first, _ = a._resolve(req, cancel)
+            second, _ = b._resolve(req, cancel)
+            assert first["content_version"] == second["content_version"]
+            target = "/v1/source-tracks/" + first["track_id"] + "/offset"
+            edit = dict(expected_revision=0, offset_ms=750, operation_id="test-operation")
+            with pytest.raises(OSError):
+                request_json(url, "token", "PUT", target, edit, "0" * 32)
+            assert a._api("PUT", target, edit)[0] == 200
+            refreshed, content = b._resolve(req, cancel, cached=second)
+            assert content is None and b.store.offset(req) == 750
+            monkeypatch.setattr(sponsorblock, "cuts_for", lambda _: sponsorblock.Cuts(((0, 1),)))
+            updated, content = b._resolve(req, cancel, cached=refreshed)
+            assert content.cuts.spans == ((0, 1),)
+            assert updated["content_version"] != first["content_version"]
+            assert updated["revision"] == refreshed["revision"]
+        finally:
+            a.close()
+            b.close()
+            http.shutdown()
+            lib.close()

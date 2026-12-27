@@ -4,7 +4,7 @@
 
 ## Tracklist selection
 
-Local imports, playback chapters and bundled lists take priority. Lyrica then checks the local cache and, when configured, the private library. A new chapter list can replace an empty search result while a set is playing.
+Local imports, playback chapters and bundled lists take priority. Lyrica checks them independently of public lookups. A valid chapter list can replace a pending search while a set is playing. A late response from the earlier search cannot overwrite those chapters.
 
 The [YouTube Data API](https://developers.google.com/youtube/data/getting-started) is optional. Enable it in your Google Cloud project, restrict a personal API key to YouTube Data API v3 and set `LYRICA_YOUTUBE_KEY` in the desktop application's private `.env` file. Restart Lyrica. Keep the key out of the extension, repository and library database.
 
@@ -62,6 +62,8 @@ Update and restart the [library service](pi-library.md) on the Pi to enable shar
 The archive lookup uses separate cache keys so an older miss cannot hide a newly supported listing. A client with a cached miss can pick up a positive result from another device. Between competing writes, the library keeps the list with more named intervals and breaks ties by expiry. A 404 response containing `unknown route` means the service needs an upgrade. A 404 containing `not cached` means the route works and that recording has no entry yet.
 
 Only public artist names, titles and time intervals accompany the cache key and expiry. Raw comments, YouTube descriptions, keys, manual imports, tags, offsets, audio and fingerprints stay out of the shared DJ cache. Only use trusted devices with the private library token.
+
+During playback, the first eligible public list can supply a preview while the remaining providers finish. The current credit stays in place until its interval ends. Subsequent tracks use the merged list. After local validation, the desktop queues public cache writes in the background. Only the newest pending write is retained when another write is already running.
 
 ## Controls
 

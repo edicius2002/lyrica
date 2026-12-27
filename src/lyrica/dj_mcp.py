@@ -83,7 +83,7 @@ def _call(url, name, arguments):
             session.headers["Accept"] = "application/json, text/event-stream"
             info = _post(session, url, "initialize", {
                 "protocolVersion": _VERSION, "capabilities": {},
-                "clientInfo": {"name": "lyrica", "version": "0.2.7"}}, 1)
+                "clientInfo": {"name": "lyrica", "version": "0.2.9"}}, 1)
             if info.get("protocolVersion") != _VERSION:
                 return None
             session.headers["MCP-Protocol-Version"] = _VERSION

@@ -285,7 +285,7 @@ class MusixmatchProvider(LyricsProvider):
         except (AttributeError, KeyError, TypeError):
             return ProviderOutcome.retryable(reason="invalid_payload")
         if not track:
-            return ProviderOutcome.no_match(reason="no_track")
+            return ProviderOutcome.no_match(reason="missing_track_data")
         decision = validate_identity(
             requested_artist=query.artist,
             requested_artist_reading=query.artist_reading,

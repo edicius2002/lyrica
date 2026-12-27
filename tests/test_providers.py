@@ -3,13 +3,17 @@
 Fake providers stand in for real sources so the ordering rules can be tested
 without a network. Placeholder text only — nothing here is a real lyric.
 """
+import queue
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from lyrica import providers
 from lyrica.lyrics import Lyrics, Precision
-from lyrica.providers.base import ProviderOutcome
+from lyrica.providers.base import OutcomeKind, ProviderOutcome
+from lyrica.providers.identity import SongQuery
+from lyrica.providers.musixmatch import MusixmatchProvider
 
 
 def synced(source: str = "fake") -> Lyrics:
@@ -410,13 +414,58 @@ def test_cache_identity_is_case_insensitive_like_its_stable_path(monkeypatch):
 
 # --- candidates -------------------------------------------------------------
 
+def test_candidates_share_one_deadline_and_still_read_later_cache_hits(monkeypatch):
+    use(monkeypatch, Fake("x", synced()))
+    providers.fetch_lyrics("A", "cached")
+    source, = use(monkeypatch, Fake("x", None))
+    now, waits = 100.0, []
+
+    class TimedQueue(queue.Queue):
+        def get(self, *, timeout):
+            nonlocal now
+            # Wait for the offline fake to finish, then simulate delivery
+            # in 11.98 s or a stall that spends the last 20 ms.
+            answer = super().get(timeout=3)
+            waits.append(timeout)
+            if len(waits) == 1:
+                now += 11.98
+                return answer
+            now += timeout
+            raise queue.Empty
+
+    monkeypatch.setattr(providers, "time", SimpleNamespace(
+        monotonic=lambda: now, perf_counter=time.perf_counter))
+    monkeypatch.setattr(providers, "queue", SimpleNamespace(Queue=TimedQueue, Empty=queue.Empty))
+    result = providers.fetch_for_candidates([
+        ("A", "miss"), ("A", "stalled"), ("A", "skipped"), ("A", "cached"),
+    ])
+    assert waits == pytest.approx([12.0, 0.02])
+    assert source.calls == 2
+    assert result.queried == ("A", "cached")
+    assert not providers._cache_path("A", "skipped", 0).exists()
+    state = providers.read_entry(providers._cache_path("A", "stalled", 0)).states["x"]
+    assert state.kind is OutcomeKind.RETRYABLE
+    assert state.reason == "overall_timeout"
+
+
+@pytest.mark.parametrize("status, reason", [(404, "no_track"), (200, "missing_track_data")])
+def test_musixmatch_distinguishes_explicit_miss_from_empty_matcher(monkeypatch, status, reason):
+    provider = MusixmatchProvider()
+    monkeypatch.setattr(provider, "_token_outcome", lambda: ("token", None))
+    monkeypatch.setattr(provider, "_call", lambda *args: {
+        "message": {"header": {"status_code": status}, "body": {}}})
+    result = provider.lookup(SongQuery("A", "B", 200.0))
+    assert result.kind is OutcomeKind.NO_MATCH
+    assert result.reason == reason
+
+
 def test_candidates_prefer_the_best_reading_not_the_first(monkeypatch):
     # The first reading of the metadata finds only plain text; a later reading
     # finds synced lyrics, and that is the one worth showing.
     answers = {("A", "weak"): plain(), ("A", "strong"): synced()}
     use(monkeypatch, Fake("x", None))
     monkeypatch.setattr(providers, "fetch_lyrics",
-                        lambda a, t, d=0.0, al="": answers.get((a, t)))
+                        lambda a, t, d=0.0, al="", *, deadline=None: answers.get((a, t)))
     result = providers.fetch_for_candidates([("A", "weak"), ("A", "strong")])
     assert result.precision is Precision.LINE
 
@@ -428,7 +477,7 @@ def test_candidates_stop_at_a_definitive_answer(monkeypatch):
     word_level = Lyrics(lines=[(0.0, "a")], words=[[(0.0, 0.5, "a")]],
                         synced=True, voices=["v1", "v2"])
 
-    def fake_fetch(artist, title, duration=0.0, album=""):
+    def fake_fetch(artist, title, duration=0.0, album="", *, deadline=None):
         seen.append(title)
         return word_level if title == "strong" else None
 
@@ -444,7 +493,7 @@ def test_candidates_keep_looking_for_the_staged_performance(monkeypatch):
                     synced=True, backing=["(oh)"],
                     backing_words=[[(0.1, 0.4, "oh")]])
 
-    def fake_fetch(artist, title, duration=0.0, album=""):
+    def fake_fetch(artist, title, duration=0.0, album="", *, deadline=None):
         seen.append(title)
         return flat if title == "channel title" else staged
 
@@ -463,7 +512,7 @@ def test_no_candidates_returns_none(monkeypatch):
 def test_candidate_raw_title_reaches_provider_identity_validation(monkeypatch):
     received = []
 
-    def fetch(artist, title, duration=0.0, album="", *, raw_title=""):
+    def fetch(artist, title, duration=0.0, album="", *, raw_title="", deadline=None):
         received.append((artist, title, raw_title))
         return synced()
 

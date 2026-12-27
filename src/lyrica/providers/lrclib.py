@@ -12,7 +12,7 @@ from lyrica.providers.base import LyricsProvider, ProviderOutcome
 from lyrica.providers.identity import SongQuery, validate_identity
 
 API = "https://lrclib.net/api"
-HEADERS = {"User-Agent": "lyrica/0.2.7 (personal research overlay)"}
+HEADERS = {"User-Agent": "lyrica/0.2.9 (personal research overlay)"}
 
 
 def _from_record(d: dict, source: str, *, exact: bool) -> Lyrics | None:

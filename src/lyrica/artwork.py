@@ -17,6 +17,8 @@ import os
 import re
 import time
 import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,12 +40,23 @@ logger = logging.getLogger(__name__)
 # Apple's public catalogue search. No key, no registration, and the size is
 # part of the image URL, so asking for a large one is a substitution.
 SEARCH_URL = "https://itunes.apple.com/search"
-HEADERS = {"User-Agent": "lyrica/0.2.7 (personal overlay)"}
+HEADERS = {"User-Agent": "lyrica/0.2.9 (personal overlay)"}
 
 # The open fallback. Also keyless, but slower and patchier — good exactly where
 # a commercial catalogue is not.
 DISCOGS_URL = "https://api.discogs.com/database/search"
 COVER_MATCH_VERSION = 2
+_failed_searches: ContextVar[set[str] | None] = ContextVar("failed_searches", default=None)
+
+
+@contextmanager
+def catalogue_lookup():
+    """Share transient search failures between one track's release and cover lookups."""
+    token = _failed_searches.set(set())
+    try:
+        yield
+    finally:
+        _failed_searches.reset(token)
 
 # Downscaled brutally before blurring. A 30-pixel-wide image blurred and scaled
 # back up is both far faster and softer than blurring at full size, and detail
@@ -155,6 +168,9 @@ def _apple_match(artist: str, title: str, album: str = "", *, cached_only=False,
 
     if cached_only:
         return None
+    failed = _failed_searches.get()
+    if failed is not None and query in failed:
+        raise Unreachable
     try:
         r = requests.get(SEARCH_URL,
                          params={"term": query, "entity": "song", "limit": 3},
@@ -163,6 +179,8 @@ def _apple_match(artist: str, title: str, album: str = "", *, cached_only=False,
         results = r.json().get("results") or []
     except (requests.RequestException, ValueError):
         logger.debug("cover search failed for %r", query, exc_info=True)
+        if failed is not None:
+            failed.add(query)
         # Not written to the cache: a search that could not be made says nothing
         # about whether the catalogue has the track.
         raise Unreachable from None
