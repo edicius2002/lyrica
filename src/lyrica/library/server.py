@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -34,6 +35,7 @@ _CUT_WAIT_S = 0.1
 _CUT_POLL_S = 2
 MAX_COVER_BODY = MAX_BODY + 4 * ((MAX_PLAYER_COVER_BYTES + 2) // 3)
 OFFSET_PATH = re.compile(r"/v1/source-tracks/([a-zA-Z0-9_-]{1,160})/offset")
+COVER_PATH = re.compile(r"/v1/covers/([0-9a-f]{64})")
 JOB_PATH = re.compile(r"/v1/jobs/([0-9a-f]{64})")
 
 
@@ -168,7 +170,7 @@ class Library:
         saved = self.store.save_player_cover(request, data)
         return (200 if saved else 409), {"saved": saved}
 
-    def resolve(self, request, *, prefer_wait=False):
+    def resolve(self, request, *, prefer_wait=False, separate_cover=False):
         request = normalize_request(request)
         pending = "track_number" in request and request["duration"] <= 0
         ticket = None if pending else self.store.register(request)
@@ -177,10 +179,13 @@ class Library:
                              identity_pending=pending, revision=0,
                              offset_ms=0, lyrics=None, release=asdict(artwork.Release()),
                              cover=None, cuts=[], retry_at=0)
-        return self.poll(ticket, refresh=True, progress=prefer_wait, prefer_wait=prefer_wait)
+        return self.poll(ticket, refresh=True, progress=prefer_wait, prefer_wait=prefer_wait,
+                         separate_cover=separate_cover)
 
-    def poll(self, ticket, *, refresh=False, progress=False, prefer_wait=False):
-        response, job = self.store.poll(ticket, refresh=refresh, progress=progress or prefer_wait)
+    def poll(self, ticket, *, refresh=False, progress=False, prefer_wait=False,
+             separate_cover=False):
+        response, job = self.store.poll(ticket, refresh=refresh, progress=progress or prefer_wait,
+                                        separate_cover=separate_cover)
         if job:
             logger.info("lookup started for recording %s", job[0])
             with self._preview_lock:
@@ -203,7 +208,8 @@ class Library:
                         timeout=1.0)
                 # Re-read the current lease, offset and content, without starting
                 # a second refresh or waiting again if the budget expired.
-                status, answer = self.poll(ticket, progress=progress)
+                status, answer = self.poll(ticket, progress=progress,
+                                           separate_cover=separate_cover)
                 if refresh and status == 200:
                     answer["lookup_started"] = True
                 return status, answer
@@ -219,6 +225,8 @@ class Library:
         self._add_cuts(ticket, response)
         visible = {k: response.get(k) for k in
                    ("track_id", "lyrics", "release", "cover", "cover_match_version", "cuts")}
+        if "cover_hash" in response:
+            visible["cover_hash"] = response["cover_hash"]
         response["content_version"] = hashlib.sha256(
             json.dumps(visible, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
@@ -330,6 +338,10 @@ def make_server(library, token, port=43830):
         def respond(self, status, value):
             payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
             self.send_response(status)
+            encodings = self.headers.get("Accept-Encoding", "").lower().split(",")
+            if len(payload) >= 1024 and any(e.strip() == "gzip" for e in encodings):
+                payload = gzip.compress(payload, compresslevel=1)
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
@@ -362,11 +374,16 @@ def make_server(library, token, port=43830):
                 return 412, {"error": "different library"}
             if self.command == "GET" and self.path == "/v1/info":
                 return 200, {"library_id": library.store.library_id, "protocol": 1,
-                             "capabilities": ["refresh"]}
-            prefer_wait = self.headers.get("Prefer") == "wait=1"
+                             "capabilities": ["refresh", "separate-cover"]}
+            cover = COVER_PATH.fullmatch(self.path)
+            if self.command == "GET" and cover:
+                data = library.store.cover(cover[1])
+                return 200, {"cover": base64.b64encode(data).decode("ascii")}
+            options = {"prefer_wait": self.headers.get("Prefer") == "wait=1",
+                       "separate_cover": self.headers.get("X-Lyrica-Cover") == "separate"}
             if self.command == "POST" and self.path == "/v1/refresh":
                 body = self.body()
-                status, answer = library.resolve(body.get("request"), prefer_wait=prefer_wait)
+                status, answer = library.resolve(body.get("request"), **options)
                 if (status == 200 and answer.get("content_version")
                         and answer["content_version"] == body.get("content_version")):
                     return 200, dict(status="unchanged", **{
@@ -374,7 +391,7 @@ def make_server(library, token, port=43830):
                     })
                 return status, answer
             if self.command == "POST" and self.path == "/v1/resolve":
-                return library.resolve(self.body(), prefer_wait=prefer_wait)
+                return library.resolve(self.body(), **options)
             if self.path == "/v1/dj-listings" and self.command in ("POST", "PUT"):
                 write = self.command == "PUT"
                 body = self.body(dj_cache.MAX_BODY if write else MAX_BODY)
@@ -385,7 +402,7 @@ def make_server(library, token, port=43830):
             path, _, query = self.path.partition("?")
             job = JOB_PATH.fullmatch(path)
             if self.command == "GET" and job and query in ("", "progress=1"):
-                return library.poll(job[1], progress=query == "progress=1", prefer_wait=prefer_wait)
+                return library.poll(job[1], progress=query == "progress=1", **options)
             track = OFFSET_PATH.fullmatch(self.path)
             if track:
                 if self.command == "PUT":

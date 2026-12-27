@@ -546,6 +546,7 @@ def request_json(url, token, method, path, payload=None, library_id=None, *, ses
     if ((method == "GET" and path.startswith("/v1/jobs/"))
             or (method == "POST" and path in ("/v1/resolve", "/v1/refresh"))):
         headers["Prefer"] = f"wait={_PREFER_WAIT_S}"
+        headers["X-Lyrica-Cover"] = "separate"
     with (nullcontext(session) if session is not None else requests.Session()) as http:
         http.trust_env = False
         # Requests to this API are stateless. Only the connection should survive.
@@ -789,8 +790,11 @@ class LibraryClient:
             reply = {key: value for key, value in reply.items() if key != "lookup_started"}
         poll = _FIRST_POLL_S
         delivered = False
+        preview_cover = None
         while status == 202 and not self._stop.is_set():
-            if on_partial and reply.get("partial") and not cancelled.is_set():
+            if reply.get("partial"):
+                preview_cover = reply["partial"].get("cover") or preview_cover
+            if on_partial and not cached and reply.get("partial") and not cancelled.is_set():
                 self.store.remember(request, reply, partial=True)
                 on_partial(reply["partial"])
                 on_partial = None  # Only the first asset precedes the final response.
@@ -813,9 +817,58 @@ class LibraryClient:
             status, reply = self._api("GET", "/v1/jobs/" + job + query)
         if status != 200:
             raise OSError("library lookup did not complete")
+        if "cover_hash" in reply:
+            if cancelled.is_set() or self._stop.is_set():
+                return None
+            known = cached or self.store.cached(request)
+            cover = self._cover_for(request, reply, known, preview_cover, cancelled,
+                                    on_partial, origin)
+            if cover is None:
+                return None
+            reply["cover"] = cover
         content = Content.parse(reply, origin=origin)
         self.store.remember(request, reply, content=True)
         return reply, content
+
+    def _cover_for(self, request, reply, known, preview_cover, cancelled, on_partial, origin):
+        digest = reply["cover_hash"]
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("invalid cover hash")
+
+        def matches(encoded):
+            if not isinstance(encoded, str) or not encoded:
+                return False
+            try:
+                data = base64.b64decode(encoded, validate=True)
+            except ValueError:
+                return False
+            return hashlib.sha256(data).hexdigest() == digest
+
+        # A provider preview or a previous response can already contain this exact image.
+        for candidate in (preview_cover, (known or {}).get("cover")):
+            if matches(candidate):
+                return candidate
+
+        if on_partial and reply.get("lyrics"):
+            self.store.remember(request, reply, partial=True)
+            on_partial(reply | {"_origin": origin})
+
+        if cancelled.is_set() or self._stop.is_set():
+            return None
+        try:
+            status, result = self._api("GET", "/v1/covers/" + digest)
+            if status != 200 or not matches(result.get("cover")):
+                raise OSError("missing or mismatched library cover")
+            return result["cover"]
+        except (OSError, ValueError, TypeError):
+            # Do not replace a complete offline copy. Without one, keep the
+            # lyrics and force a fresh response rather than an unchanged 200.
+            if not known and reply.get("lyrics") and not self.store.cached(request):
+                retry = time.time() + 30
+                fallback = reply | {"content_version": None,
+                                    "retry_at": min(reply.get("retry_at") or retry, retry)}
+                self.store.remember(request, fallback, content=True)
+            raise
 
     def _flush(self):
         delay = 1
@@ -891,7 +944,7 @@ class LibraryClient:
             kind = "lyrics" if "lyrics" in fields else "artwork"
             data = {"lyrics": None, "release": {}, "cover": None} | fields
             self._updates.put(Update(gen, self.store.offset(request),
-                                     Content.parse(data, origin="lookup"),
+                                     Content.parse(data, origin=fields.get("_origin", "lookup")),
                                      pending=kind == "artwork", partial=kind))
 
         while not cancelled.is_set() and not self._stop.is_set():
@@ -916,7 +969,7 @@ class LibraryClient:
                     self._checked[key] = time.monotonic()
                 elif (self.store.library_id and time.monotonic()
                       - self._checked.get(key, -float("inf")) >= _CHECK_REVISION_S):
-                    resolved = self._resolve(request, cancelled, cached=cached)
+                    resolved = self._resolve(request, cancelled, preview, cached=cached)
                     if resolved is None:
                         return
                     cached, content = resolved
