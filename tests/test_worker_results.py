@@ -29,6 +29,25 @@ def _panel() -> Overlay:
     return panel
 
 
+@pytest.mark.parametrize("outgoing", [False, True])
+def test_library_lyrics_can_open_first_scene_before_cover_without_skipping_fade(outgoing):
+    from lyrica.library.client import Content, Update
+
+    panel = _panel()
+    panel._shown.snapshot = Snapshot(ok=outgoing, title="Previous" if outgoing else "")
+    deadline = time.monotonic() + 10
+    panel._loading = Track(gen=8, snapshot=Snapshot(ok=True, title="Current"),
+                           deadline=deadline, lyrics_at=deadline if outgoing else 0)
+    lyrics = Lyrics(lines=[(0.0, "ready")], words=[[]], synced=True)
+    content = Content(lyrics, artwork.Release(), None, sponsorblock.Cuts(), "library")
+    panel._library = SimpleNamespace(updates=lambda: [Update(8, 250, content, partial="lyrics")])
+    panel._drain_worker_results()
+    assert panel._loading.lyrics is lyrics
+    assert panel._loading.offset == .25
+    assert panel._loading.cover is None
+    assert (panel._promotion_scene() is None) is outgoing
+
+
 def test_late_lyrics_are_committed_to_an_already_promoted_track():
     panel = _panel()
     lyrics = Lyrics(lines=[(0.0, "late")], words=[[]], synced=True)

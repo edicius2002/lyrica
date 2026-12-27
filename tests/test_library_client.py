@@ -860,3 +860,53 @@ def test_failed_probe_can_recover_without_replaying_failed_write(private_api):
             api.client.dj_listing({}, write=True)
     assert [(method, path) for _, method, path in api.calls] == [
         ("GET", "/v1/info"), ("GET", "/v1/info"), ("PUT", "/v1/dj-listings")]
+
+
+def test_startup_verification_warms_first_request_without_blocking_local_playback(private_api):
+    api, req = private_api, song()
+    started, release = threading.Event(), threading.Event()
+
+    def blocked(path):
+        if path == "/v1/info":
+            started.set()
+            assert release.wait(5)
+        return 200, {}
+
+    api.respond = blocked
+    api.client.store.remember(req, ready(req), content=True)
+    api.client._warm_connection()
+    try:
+        assert started.wait(5)
+        api.client.select(1, req)
+        api.client._writes.join()
+        replay, = api.client.updates()
+        assert replay.origin == "local" and replay.content.release.album == "Album"
+        assert [path for _, _, path in api.calls] == ["/v1/info"]
+    finally:
+        release.set()
+    api.client.dj_listing({})
+    assert [path for _, _, path in api.calls] == ["/v1/info", "/v1/dj-listings"]
+    assert api.calls[0][0] is api.calls[1][0]
+
+
+def test_failed_startup_probe_does_not_disable_retry(private_api):
+    api = private_api
+    started, release = threading.Event(), threading.Event()
+
+    def offline(path):
+        started.set()
+        assert release.wait(5)
+        raise requests.Timeout()
+
+    api.respond = offline
+    api.client._warm_connection()
+    try:
+        assert started.wait(5)
+        warming = api.client._warming
+    finally:
+        release.set()
+    with pytest.raises(requests.Timeout):
+        warming.result(timeout=5)
+    api.respond = lambda path: (200, {})
+    assert api.client.dj_listing({}) == (200, {})
+    assert [path for _, _, path in api.calls] == ["/v1/info", "/v1/info", "/v1/dj-listings"]

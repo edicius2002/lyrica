@@ -2,6 +2,13 @@
 
 This file summarizes user-visible changes. See the [implementation history](docs/IMPLEMENTATION_PLAN.md) for design decisions and measurements.
 
+## 0.3.0 - 2026-12-27
+
+- Start the private HTTPS connection while the desktop initializes. Offline playback can read the local cache during verification.
+- Show available lyrics before a new cover arrives. Reuse matching covers and compress eligible library responses. Existing 0.2.9 clients and servers remain compatible.
+- Read cached lyrics and timing corrections together. Give recently replayed tracks priority when the desktop cache reaches its limit.
+- Add a Tailscale path diagnostic for the private library.
+
 ## 0.2.9 - 2026-12-26
 
 - Reduce round trips to the private library. A search can return its first asset or final result on the original request, with a one-second wait limit. Older clients and servers still work.

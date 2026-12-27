@@ -5,6 +5,23 @@ a shared library. Once Windows has a complete result, it can show that track
 again while the Pi is offline. Each source track has its own sync offset, so
 adjusting a YouTube video leaves the Spotify recording and other videos alone.
 
+## Playback in 0.3.0
+
+The desktop starts an authenticated HTTPS identity check in the background
+while the overlay initializes. No track data is needed to establish this
+connection. Local playback remains available during the check. The first
+network request reuses the verified connection when possible.
+
+Upgrade the Pi first. The 0.2.9 desktop can continue to use the same database
+and API while other desktops upgrade. A 0.3.0 desktop also accepts a 0.2.9
+server's original inline responses. Keep the library ID, token, cache origin
+and data directory unchanged.
+
+See [cover transfer](pi-transfer.md), [desktop caching](pi-cache.md) and
+[network diagnostics](pi-network.md). The desktop preloads the next two
+known segments in DJ mode. Ordinary media sessions report only the current
+track. Browsing a playlist does not authorize speculative provider lookups.
+
 ## Set up the Pi
 
 The [systemd user service](../deploy/lyrica-library.service) uses

@@ -22,7 +22,7 @@ from lyrica.textmatch import fold
 from lyrica.ttml import parse_ttml
 
 SEARCH_URL = "https://lyrics-api.binimum.org/getLyrics"
-HEADERS = {"User-Agent": "lyrica/0.2.9 (personal overlay)"}
+HEADERS = {"User-Agent": "lyrica/0.3.0 (personal overlay)"}
 TIMEOUT = 15
 
 logger = logging.getLogger(__name__)

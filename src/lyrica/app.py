@@ -1800,6 +1800,11 @@ class Overlay:
                             self._cuts_discontinuous |= track.cuts.spans != self._cuts.spans
                             self._cuts, self._cuts_checked = track.cuts, None
                     if update.partial == "lyrics":
+                        # On first launch there is no outgoing scene to fade.
+                        # Do not spend the initial card wait on a deferred cover.
+                        if (track is not self._shown and not self._shown.snapshot.ok
+                                and not track.lyrics_at and track.lyrics_state == LYRICS_PRESENT):
+                            track.deadline = 0.0
                         continue
                     track.identified = content.release
                     if track is self._shown:

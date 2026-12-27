@@ -595,10 +595,13 @@ class LibraryClient:
         url = os.getenv("LYRICA_LIBRARY_URL", "").strip()
         if not url:
             return None
-        return cls(url, os.getenv("LYRICA_LIBRARY_TOKEN", ""), config.cache_root(),
-                   library_id=os.getenv("LYRICA_LIBRARY_ID") or None,
-                   legacy_url=os.getenv("LYRICA_LIBRARY_CACHE_ORIGIN") or None,
-                   cache_mb=int(os.getenv("LYRICA_LIBRARY_CACHE_MB", "512")))
+        client = cls(url, os.getenv("LYRICA_LIBRARY_TOKEN", ""), config.cache_root(),
+                     library_id=os.getenv("LYRICA_LIBRARY_ID") or None,
+                     legacy_url=os.getenv("LYRICA_LIBRARY_CACHE_ORIGIN") or None,
+                     cache_mb=int(os.getenv("LYRICA_LIBRARY_CACHE_MB", "512")))
+        if client.url.startswith("https://"):
+            client._warm_connection()
+        return client
 
     def __init__(self, url, token, root, *, library_id=None, legacy_url=None, cache_mb=512):
         self.url = endpoint_url(url)
@@ -625,6 +628,7 @@ class LibraryClient:
         self._last_reply = -float("inf")
         self._idle = []
         self._verification = None
+        self._warming = None
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._writes = queue.Queue()
@@ -737,7 +741,33 @@ class LibraryClient:
         else:
             probe.result()
 
+    def _warm_connection(self):
+        """Start TLS and identity verification while the desktop initializes."""
+        ready = Future()
+        self._warming = ready
+
+        def connect():
+            try:
+                with self._session() as session:
+                    self._verify(session, self.store.library_id)
+            except Exception as exc:
+                # Release subsequent callers to retry before waking the waiters.
+                self._warming = None
+                ready.set_exception(exc)
+                if not isinstance(exc, (OSError, ValueError)):
+                    raise
+            else:
+                self._warming = None
+                ready.set_result(None)
+
+        threading.Thread(target=connect, name="library-connect", daemon=True).start()
+
     def _api(self, method, path, payload=None):
+        # Only network workers wait. Lease the already verified connection
+        # after the warmup returns it to the pool, even during a fast startup.
+        warming = self._warming
+        if warming is not None:
+            warming.result()
         identity = self.store.library_id
         with self._session() as session:
             started = time.monotonic()
