@@ -76,4 +76,5 @@ ignore = [
 "research/dj_eval/**/*.py" = ["S101", "S311"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
