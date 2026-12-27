@@ -11,6 +11,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import Counter, deque
 from concurrent.futures import Future
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -93,6 +94,8 @@ class ClientStore:
     def __init__(self, path: Path, *, budget=512 * 1024**2, library_id=None):
         self.budget = budget
         self.active = None
+        self._plays = deque(maxlen=128)
+        self._plays_lock = threading.Lock()
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
@@ -214,12 +217,18 @@ class ClientStore:
             db.execute("INSERT OR IGNORE INTO pending_covers VALUES(?,?,?)",
                        (self.cache_key(request), json.dumps(request), data))
 
-    def _read(self, db, key):
+    def _read(self, db, key, *, playback):
         row = db.execute("SELECT payload FROM answers WHERE key=?", (key,)).fetchone()
-        if row:
+        if not row:
+            return None
+        if playback:
+            # watch() persists recency later. Keep the visible read off the writer
+            # lock and count only actual selections, never background refreshes.
+            with self._plays_lock:
+                self._plays.append((key, time.time_ns()))
+        else:
             db.execute("UPDATE usage SET touched=? WHERE key=?", (time.time_ns(), key))
-            return json.loads(row[0])
-        return None
+        return json.loads(row[0])
 
     def _trim(self, db, newest):
         total = db.execute("SELECT coalesce(sum(bytes),0) FROM usage").fetchone()[0]
@@ -227,22 +236,39 @@ class ClientStore:
             return
         # Keep both observation and canonical keys for outstanding writes.
         protected = {newest}
-        if self.active:
-            protected.add(self.cache_key(self.active))
-            track, _ = self._local_track(db, self.active)
+
+        def protect(request):
+            protected.add(self.cache_key(request))
+            if not _spotify_key(request):
+                return
+            track, _ = self._local_track(db, request)
             if track:
                 protected.add("spotify/" + track)
+                # A legacy answer can still live under the original observation.
+                anchor = db.execute("SELECT request FROM tracks WHERE id=?", (track,)).fetchone()
+                if anchor:
+                    protected.add(self.cache_key(json.loads(anchor[0])))
+
+        if self.active:
+            protect(self.active)
         for row in db.execute("""SELECT request FROM pending_covers UNION ALL
                                  SELECT request FROM unbound UNION ALL
                                  SELECT coalesce(e.request,t.request) FROM edits e
                                  LEFT JOIN tracks t ON e.track=t.id"""):
             if row[0]:
-                req = json.loads(row[0])
-                protected.add(self.cache_key(req))
-                track, _ = self._local_track(db, req)
-                if track:
-                    protected.add("spotify/" + track)
-        for key, size in db.execute("SELECT key,bytes FROM usage ORDER BY touched,key").fetchall():
+                protect(json.loads(row[0]))
+        # A replay in the recent window wins over a single listen. Replayed
+        # answers remain evictable when other entries cannot meet the budget.
+        with self._plays_lock:
+            recent = dict(self._plays)
+            counts = Counter(key for key, _ in self._plays)
+
+        def priority(row):
+            key, _, touched = row
+            return counts[key] > 1, max(touched, recent.get(key, 0)), key
+
+        rows = db.execute("SELECT key,bytes,touched FROM usage")
+        for key, size, _ in sorted(rows, key=priority):
             if total <= self.budget * 0.8:
                 break
             if key not in protected:
@@ -250,48 +276,59 @@ class ClientStore:
                 db.execute("DELETE FROM usage WHERE key=?", (key,))
                 total -= size
 
+    def playback(self, request):
+        """Read the answer, identity and local offset from one SQLite snapshot."""
+        with self.db() as db:
+            db.execute("BEGIN")
+            track, ambiguous = self._local_track(db, request)
+            cached = self._cached(db, request, track, ambiguous, playback=True)
+            return cached, self._offset(db, request, track, ambiguous)
+
     def cached(self, request):
         with self.db(write=True) as db:
-            if _spotify_key(request):
-                track, ambiguous = self._local_track(db, request)
-                if track:
-                    answer = self._read(db, "spotify/" + track)
-                    if answer:
-                        return answer
-                    # Original cache rows used the first observation's exact recording key.
-                    anchor = db.execute("SELECT request FROM tracks WHERE id=?",
-                                        (track,)).fetchone()
-                    if anchor:
-                        request = json.loads(anchor[0])
-                elif ambiguous:
-                    alias = self._alias(db, request)
-                    if alias is None or alias[0] is not None:
-                        return None
-            return self._read(db, self.cache_key(request))
+            return self._cached(db, request, *self._local_track(db, request), playback=False)
+
+    def _cached(self, db, request, track, ambiguous, *, playback):
+        if _spotify_key(request):
+            if track:
+                answer = self._read(db, "spotify/" + track, playback=playback)
+                if answer:
+                    return answer
+                # Original cache rows used the first observation's exact recording key.
+                anchor = db.execute("SELECT request FROM tracks WHERE id=?", (track,)).fetchone()
+                if anchor:
+                    request = json.loads(anchor[0])
+            elif ambiguous:
+                alias = self._alias(db, request)
+                if alias is None or alias[0] is not None:
+                    return None
+        return self._read(db, self.cache_key(request), playback=playback)
 
     def offset(self, request):
         with self.db() as db:
-            key, ambiguous = self._local_track(db, request)
-            if _spotify_key(request):
-                pending = db.execute("SELECT desired FROM edits WHERE track=?",
-                                     (self._pending(request),)).fetchone()
-                if pending:
-                    return pending[0]
-                if ambiguous:
-                    return 0
-                # An offline nudge may still be queued under its exact observation.
-                pending = db.execute("""
-                    SELECT track,request,desired FROM edits
-                    WHERE track LIKE 'pending/%' AND NOT conflict AND (basis IS NULL OR basis=?)
-                """, (key,)).fetchall()
-                matched, _ = match_spotify_observation(
-                    request, ((r["track"], json.loads(r["request"])) for r in pending))
-                if matched:
-                    return next(r["desired"] for r in pending if r["track"] == matched)
-            row = db.execute("""
-                SELECT coalesce(edits.desired,tracks.offset) FROM tracks
-                LEFT JOIN edits ON edits.track=tracks.id WHERE tracks.id=?
-            """, (key,)).fetchone()
+            return self._offset(db, request, *self._local_track(db, request))
+
+    def _offset(self, db, request, key, ambiguous):
+        if _spotify_key(request):
+            pending = db.execute("SELECT desired FROM edits WHERE track=?",
+                                 (self._pending(request),)).fetchone()
+            if pending:
+                return pending[0]
+            if ambiguous:
+                return 0
+            # An offline nudge may still be queued under its exact observation.
+            pending = db.execute("""
+                SELECT track,request,desired FROM edits
+                WHERE track LIKE 'pending/%' AND NOT conflict AND (basis IS NULL OR basis=?)
+            """, (key,)).fetchall()
+            matched, _ = match_spotify_observation(
+                request, ((r["track"], json.loads(r["request"])) for r in pending))
+            if matched:
+                return next(r["desired"] for r in pending if r["track"] == matched)
+        row = db.execute("""
+            SELECT coalesce(edits.desired,tracks.offset) FROM tracks
+            LEFT JOIN edits ON edits.track=tracks.id WHERE tracks.id=?
+        """, (key,)).fetchone()
         return row[0] if row else 0
 
     def _remember(self, db, key, request, revision, offset):
@@ -679,10 +716,10 @@ class LibraryClient:
                     return
                 action, request, identifier, value = item
                 if action == "select":
-                    cached = self.store.cached(request)
+                    cached, offset = self.store.playback(request)
                     content = (Content.parse(cached, origin="local") if cached else
                                Content(None, artwork.Release(), None, sponsorblock.Cuts()))
-                    self._updates.put(Update(identifier, self.store.offset(request), content,
+                    self._updates.put(Update(identifier, offset, content,
                                              pending=_lyrics_pending(cached)))
                 elif action == "cover":
                     self.store.queue_cover(request, value)
