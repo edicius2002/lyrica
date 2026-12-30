@@ -310,7 +310,8 @@ class Store:
         expected, value, op = (edit.get(k) for k in ("expected_revision", "offset_ms",
                                                       "operation_id"))
         if (type(expected) is not int or not 0 <= expected < 2**53 or type(value) is not int
-                or abs(value) > 30_000 or not isinstance(op, str) or not 1 <= len(op) <= 128):
+                or not -(2**63) <= value < 2**63
+                or not isinstance(op, str) or not 1 <= len(op) <= 128):
             raise ValueError("invalid offset edit")
         with self.transaction() as db:
             row = db.execute("SELECT revision, offset_ms FROM source_tracks WHERE id=?",

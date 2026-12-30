@@ -556,10 +556,12 @@ def _dj_album(results, artist, title):
     return next(iter(found.values())) if len(found) == 1 else None
 
 
+_DJ_COLLAB = re.compile(r"\s+(?:feat\.?|ft\.?|featuring|&)\s+", re.IGNORECASE)
+
+
 def _featured_sleeve(rows, artist, title):
-    """Search rows often omit guests. Verify the exact recording before using its art."""
-    parts = re.split(r"\s+(?:feat\.?|ft\.?|featuring)\s+", artist, maxsplit=1,
-                     flags=re.IGNORECASE)
+    """Search rows often omit collaborators. Verify every credit on the recording."""
+    parts = _DJ_COLLAB.split(artist, maxsplit=1)
     if len(parts) != 2:
         return None
     main, guest = parts
@@ -569,6 +571,8 @@ def _featured_sleeve(rows, artist, title):
     for row in rows:
         if (not isinstance(row, dict) or type(row.get("id")) is not int
                 or not isinstance(row.get("title"), str) or fold(row["title"]) != fold(title)
+                or not isinstance(row.get("artist"), dict)
+                or _dj_artist(str(row["artist"].get("name", ""))) != _dj_artist(main)
                 or not isinstance(row.get("album"), dict) or row["album"].get("cover_big") != url):
             continue
         reply = requests.get(f"https://api.deezer.com/track/{row['id']}",
@@ -614,8 +618,7 @@ def _verified_sleeve(rows, artist, title):
     if not url:
         url = _featured_sleeve(rows, artist, title)
         if url:
-            credited = re.split(r"\s+(?:feat\.?|ft\.?|featuring)\s+", artist,
-                                maxsplit=1, flags=re.IGNORECASE)[0]
+            credited = _DJ_COLLAB.split(artist, maxsplit=1)[0]
     reference = _remember_dj_release(rows, artist, title, url, credited=credited)
     return url, reference
 
@@ -678,8 +681,9 @@ def dj_cover(artist, title, candidates, *, size=600):
     data = best_cover_for_candidates(candidates, "", size=size)
     if data and decode(data) is not None:
         return data
-    # Earlier misses did not check remix credits or featured guests.
-    miss = _digest("dj-deezer-miss-v2", artist.casefold(), title.casefold())
+    # Retry old misses for joint credits, keeping unrelated negative entries.
+    version = "v3" if " & " in artist else "v2"
+    miss = _digest(f"dj-deezer-miss-{version}", artist.casefold(), title.casefold())
     if _read(miss) == b"":
         return None
     try:

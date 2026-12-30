@@ -102,7 +102,7 @@ _SETS = {
 
 
 def local_id(snap: Snapshot) -> str:
-    """Allow display-only fallback for known uploads when Chrome lacks an ID."""
+    """Allow display-only fallback for known uploads when the browser lacks an ID."""
     for video, (channel, title, seconds, _) in _SETS.items():
         if (snap.artist == channel and snap.title == title
                 and abs(snap.duration - seconds) <= 1):

@@ -57,7 +57,7 @@ def reader_classes() -> list[type[SessionReader]]:
 def unavailable_reason() -> str:
     """Why nothing is being read, phrased for someone looking at the overlay."""
     if sys.platform == "darwin":
-        return "Install media-control:  brew install ungive/media-control/media-control"
+        return "Install media-control:  brew install media-control"
     if sys.platform == "win32":
         return "Windows media session unavailable"
     return f"No media session support on {sys.platform}"

@@ -411,14 +411,15 @@ def test_aligning_does_nothing_without_lyrics(store_offsets):
         assert panel.offset == 0.0
 
 
-def test_an_intro_longer_than_the_limit_is_clamped(store_offsets):
+def test_aligning_remembers_a_long_intro_in_full(store_offsets):
     from lyrica import config
     from lyrica.app import Overlay
     from lyrica.lyrics import Lyrics
 
     panel = Aligning(Lyrics(lines=[(2.0, "x")], synced=True), position=500.0)
     Overlay._align(panel)
-    assert panel.offset == -config.OFFSET_LIMIT_S
+    assert panel.offset == -498.0
+    assert config.saved_offset(panel.track_key) == -498.0
 
 
 def test_a_catalogue_entry_outranks_the_reading_that_found_the_lyrics():

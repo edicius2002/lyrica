@@ -3,13 +3,42 @@ from datetime import UTC, datetime
 from threading import Event
 from types import SimpleNamespace
 
+import pytest
+
 from lyrica import dj
 from lyrica.browser_source import BrowserIdentity
 from lyrica.lyrics import Lyrics
 from lyrica.sessions import Snapshot
 
 
-def test_set_card_survives_missing_chrome_samples(overlay, monkeypatch, tmp_path):
+@pytest.mark.parametrize("browser", ["Brave", "msedge.exe", "com.brave.Browser",
+                                     "org.mozilla.firefox", "com.apple.Safari"])
+def test_browser_set_without_video_has_clock_but_no_identity(overlay, monkeypatch, browser):
+    from lyrica import app
+
+    monkeypatch.setattr(app.artwork, "available", lambda: False)
+    monkeypatch.setattr(overlay.root, "after", lambda *_: None)
+    monkeypatch.setattr(overlay, "_library", None)
+    monkeypatch.setattr(overlay, "_browser_source", None)
+    snap = Snapshot(ok=True, playing=True, app=browser, artist="Kobosil",
+                    title="KOBOSIL - EMOTIONAL SCHRANZ SET (live @ HIVE Festival 2026)",
+                    duration=5010.681, position=1232, updated_at=datetime.now(UTC))
+    monkeypatch.setattr(overlay.reader, "snapshot", snap)
+    overlay._tick()
+    slot = overlay._shown.mix
+    assert slot and slot.status == "DJ set · No video ID"
+    assert not overlay._dj.video_id and not overlay._video_for_mix(snap)
+    assert "20:32" in overlay.canvas.itemcget(overlay._dj_header.context, "text")
+    overlay.reader.snapshot = replace(snap, position=1300)
+    overlay._tick()
+    assert overlay._shown.mix is slot
+    for change in (dict(duration=120), dict(session_ambiguous=True), dict(app="Spotify.exe"),
+                   dict(title="A podcast about DJ sets")):
+        assert overlay._observe_mix(replace(snap, **change)) is None
+
+
+@pytest.mark.parametrize("browser", ["chrome.exe", "Brave", "com.brave.Browser"])
+def test_set_card_survives_missing_browser_samples(overlay, monkeypatch, tmp_path, browser):
     from lyrica import app
 
     monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
@@ -24,7 +53,7 @@ def test_set_card_survives_missing_chrome_samples(overlay, monkeypatch, tmp_path
     video = BrowserIdentity("youtube", "abcdefghijk")
     monkeypatch.setattr(overlay, "_browser_source", SimpleNamespace(
         identity_for=lambda _: identity, label_for=lambda _: "YouTube"))
-    snap = Snapshot(ok=True, playing=True, app="chrome.exe", title="Sunset",
+    snap = Snapshot(ok=True, playing=True, app=browser, title="Sunset",
                     duration=1800, position=150, observation_id="one", updated_at=datetime.now(UTC))
     monkeypatch.setattr(overlay.reader, "snapshot", snap)
     try:

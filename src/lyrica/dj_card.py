@@ -107,7 +107,8 @@ class Header:
                                       state="normal" if availability else "hidden",
                                       fill=panel.palette.artist)
             demo = "Demo  ·  " if slot.key.startswith("demo/") else ""
-            name = set_title(snap.title) if slot.song.title else snap.artist or "YouTube"
+            name = (set_title(snap.title) if slot.song.title
+                    else snap.artist or slot.song.artist or "YouTube")
             suffix = "  ·  " + clock(second)
             side = self.font.measure(availability or (value if show_delay else ""))
             room = (panel.width - panel._thumb_size - panel.chrome.px(108)

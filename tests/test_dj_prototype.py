@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import UTC, datetime
+from threading import Event
 from types import SimpleNamespace
 
 from lyrica import dj, dj_card, dj_catalog, dj_demo
@@ -98,10 +99,15 @@ def test_known_set_fallback_is_display_only_and_audio_can_override(overlay, monk
     hit = Recognition("Yak", "Reparations", 3850, 8)
     ident = BrowserIdentity("youtube", VIDEO, recognition=hit)
     monkeypatch.setattr(o, "_browser_source", SimpleNamespace(identity_for=lambda _: ident))
-    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: None)
+    # Player.close() leaves in-flight calls running. Keep this lookup from
+    # reaching the following test's provider after the patch is restored.
+    queried = Event()
+    monkeypatch.setattr(dj, "fetch_for_candidates", lambda *_: queried.set())
+    monkeypatch.setattr(dj.artwork, "dj_reference", lambda *_: None)
     try:
         assert o._video_for_mix(replace(snap)) == VIDEO
         live = o._dj.observe(VIDEO, snap.title, snap.duration, 3864, recognition=o._dj_recognition)
         assert live.confirmed and live.song.position(3864) == 22
+        assert queried.wait(3)
     finally:
         o._dj.close()

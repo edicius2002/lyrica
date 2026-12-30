@@ -125,6 +125,14 @@ def test_credit_order_is_scoped_to_the_recording_and_keeps_remixes():
         (12, "One"), (108, "Two"), (504, "Three"), (570, "Four (Guest Bootleg)")]
 
 
+def test_mixed_archive_preserves_artist_first_credit_in_heartstring_set():
+    songs = dj.parse("0:00 One - DJ HEARTSTRING\n3:00 Two - DJ HEARTSTRING\n"
+                     "95:03 REFORMIST - Shake Ya Hips", 7189)
+    fixed = dj._orient_credits("GWfHs278AlA", songs, "DJ HEARTSTRING | Mixmag")
+    assert [s.artist for s in fixed] == ["DJ HEARTSTRING", "DJ HEARTSTRING", "REFORMIST"]
+    assert fixed[-1] == songs[-1]
+
+
 def test_partial_lookups_are_short_lived_and_never_shared(monkeypatch):
     now = 100
     monkeypatch.setattr(dj_cache, "time", SimpleNamespace(time=lambda: now))

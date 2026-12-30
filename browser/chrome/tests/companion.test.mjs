@@ -257,6 +257,40 @@ test("a timeupdate wakes a sleeping worker after a long gap and requires fresh c
   assert.equal(p.read(), null);
 });
 
+test("browser-specific reports never fall back to a Chrome identity", async () => {
+  const brave = { brave: { async isBrave() { return true; } }, userAgent: "Chrome/120" };
+  for (const [navigator, override, browser] of [
+    [brave, undefined, "brave"],
+    [{userAgentData: {brands: [{brand: "Brave"}]}}, undefined, "brave"],
+    [{userAgent: "Chrome/120 Edg/120"}, undefined, "edge"],
+    [{userAgent: "Chrome/120 OPR/105"}, undefined, "opera"],
+    [{userAgent: "Chrome/120"}, "vivaldi", "vivaldi"],
+    [{userAgent: "Chrome/120"}, "arc", "arc"],
+    [{userAgent: "Chrome/120"}, "chromium", "chromium"]
+  ]) {
+    const event = {addListener() {}};
+    const sent = [];
+    const ctx = vm.createContext({
+      navigator, crypto, performance, AbortController, setTimeout, clearTimeout,
+      chrome: {
+        tabs: {onUpdated: event, onRemoved: event, onReplaced: event},
+        runtime: {onInstalled: event, onStartup: event, onMessage: event},
+        storage: {
+          local: {async get() { return {browser: override}; }},
+          session: {async get() {return {};}, async set() {}}
+        }
+      },
+      async fetch(_, opts) { sent.push(JSON.parse(opts.body)); return {status: 400}; }
+    });
+    vm.runInContext(source("worker.js"), ctx);
+    await ctx.publish([{site: "YouTube", external_id: "aaaaaaaaaaa", dj_set: true}], false);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].version, 3);
+    assert.equal(sent[0].browser, browser);
+    assert.equal(sent[0].tabs[0].dj_set, true);
+  }
+});
+
 test("audible competitors, including muted tabs retained by Windows, prevent attribution", async () => {
   const known = { id: 1, audible: true, status: "complete", url: "https://music.youtube.com/watch?v=private" };
   const unknown = { id: 2, audible: true };

@@ -14,11 +14,13 @@ library, and why the reader has to survive the tool simply not being installed.
 """
 import json
 import logging
+import math
 import shutil
 import subprocess
 from datetime import UTC, datetime
 
 from lyrica.sessions.base import SessionReader, Snapshot
+from lyrica.sessions.browsers import browser_family
 
 CLI = "media-control"
 CALL_TIMEOUT_S = 5
@@ -63,8 +65,15 @@ def snapshot_from_payload(payload: dict | None) -> Snapshot:
     """
     if not payload or not payload.get("title"):
         return Snapshot()
+    app = str(payload.get("bundleIdentifier") or "")
+    parent = str(payload.get("parentApplicationBundleIdentifier") or "")
+    if not browser_family(app) and browser_family(parent):
+        app = parent
+    rate = payload.get("playbackRate")
+    if type(rate) not in (float, int) or not math.isfinite(rate) or rate <= 0:
+        rate = 1.0
     return Snapshot(
-        app=str(payload.get("bundleIdentifier") or ""),
+        app=app,
         artist=str(payload.get("artist") or "").strip(),
         title=str(payload.get("title") or "").strip(),
         album=str(payload.get("album") or "").strip(),
@@ -72,6 +81,7 @@ def snapshot_from_payload(payload: dict | None) -> Snapshot:
         position=float(payload.get("elapsedTime") or 0.0),
         updated_at=parse_timestamp(payload.get("timestamp")),
         playing=bool(payload.get("playing")),
+        playback_rate=rate,
         ok=True,
     )
 

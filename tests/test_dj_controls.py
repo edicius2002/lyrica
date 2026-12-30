@@ -63,9 +63,9 @@ def test_adjust_and_reopen_local_set_with_repeated_credits(overlay, monkeypatch,
         o.reader.snapshot = replace(snap, position=4155)
         draw()
         assert o.track_key != first and o.offset == 0
-        adjust(-.25)
-        assert o.offset == -.25
-        assert o.canvas.itemcget(header.delay, "text") == "-0.25 s"
+        adjust(-60.25)
+        assert o.offset == -60.25
+        assert o.canvas.itemcget(header.delay, "text") == "-60.25 s"
         o._dj.close()
         o._dj = dj.Player()
         assert o._dj.import_text(video, snap.duration, listing)
@@ -74,8 +74,8 @@ def test_adjust_and_reopen_local_set_with_repeated_credits(overlay, monkeypatch,
         assert o.offset == .5
         o.reader.snapshot = replace(snap, position=4155)
         draw()
-        assert o.offset == -.25
-        adjust(.25)
+        assert o.offset == -60.25
+        adjust(60.25)
         assert o.offset == 0 and config.saved_offset(first) == .5
         o.reader.snapshot = replace(snap, position=0)
         draw()
@@ -133,8 +133,9 @@ def test_unseen_set_from_music_chapters_without_catalog(title, monkeypatch, tmp_
     assert not dj.load(VIDEO, "Holiday", 1200, "0:00 A - One\n0:01 B - Two\n0:05 C - Three")
 
 
+@pytest.mark.parametrize("browser", ["chrome.exe", "Brave"])
 def test_set_art_preloads_while_first_cover_is_blocked_and_hides_unsynced_delay(
-        overlay, monkeypatch, tmp_path):
+        overlay, monkeypatch, tmp_path, browser):
     from threading import Event
     from time import monotonic, sleep
 
@@ -150,7 +151,7 @@ def test_set_art_preloads_while_first_cover_is_blocked_and_hides_unsynced_delay(
     monkeypatch.setattr(o, "_browser_source", SimpleNamespace(
         identity_for=lambda _: BrowserIdentity("youtube", VIDEO)))
     monkeypatch.setattr(o, "_dj", dj.Player())
-    snap = Snapshot(ok=True, playing=True, app="chrome.exe", title="Club session",
+    snap = Snapshot(ok=True, playing=True, app=browser, title="Club session",
                     duration=1500, position=50, updated_at=datetime.now(UTC))
     monkeypatch.setattr(o.reader, "snapshot", snap)
     slow, release, upcoming = Event(), Event(), Event()
@@ -195,10 +196,15 @@ def test_set_art_preloads_while_first_cover_is_blocked_and_hides_unsynced_delay(
         o._nudge(-.25)
         assert config.saved_offset(second.key) == 0
         assert o.canvas.itemcget(o._dj_header.delay, "state") == "hidden"
-        for _ in range(4):
+        deadline = monotonic() + 3
+        while monotonic() < deadline and not o._dj.cover_for(first):
             sleep(.01)
             o._tick()
+        assert o._dj.cover_for(first).data == red
         assert o._shown.cover == blue
+        o.reader.snapshot = snap
+        o._tick()
+        assert o._shown.cover == red
         o.reader.snapshot = replace(snap, position=651)
         o._tick()
         o._nudge(.25)
@@ -222,6 +228,28 @@ def test_dj_cover_uses_local_fallback_before_network(monkeypatch, tmp_path):
     monkeypatch.setattr(artwork, "best_cover_for_candidates",
                         lambda *_a, **_k: pytest.fail("network before cached sleeve"))
     assert artwork.dj_cover("Guest", "Track", []) == data
+
+
+def test_dj_cover_checks_both_artists_and_retries_old_misses(monkeypatch, tmp_path):
+    from test_artwork import encoded
+
+    monkeypatch.setenv("LYRICA_CACHE_DIR", str(tmp_path))
+    artist, title = "North & South", "Track (Original Mix)"
+    url = "https://cdn-images.dzcdn.net/images/cover/" + "a" * 32 + "/500.jpg"
+    row = {"id": 42, "artist": {"name": "North"}, "title": title, "duration": 310,
+           "album": {"title": "Track", "cover_big": url}}
+    detail = {"id": 42, "contributors": [{"name": "North"}, {"name": "South"}]}
+    image = encoded(100, 100)
+    reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: detail)
+    monkeypatch.setattr(artwork, "best_cover_for_candidates", lambda *a, **k: None)
+    monkeypatch.setattr(artwork, "_dj_search", lambda *a: [row])
+    cover = SimpleNamespace(status_code=200, content=image)
+    monkeypatch.setattr(artwork.requests, "get", lambda addr, **kw: cover if addr == url else reply)
+    artwork._digest("dj-deezer-miss-v2", artist.lower(), title.lower()).write_bytes(b"")
+    assert artwork.dj_cover(artist, title, []) == image
+    assert artwork.dj_reference(artist, title) == (310, "Track")
+    assert artwork.dj_cover("North & Stranger", title, []) is None
+    assert artwork.dj_cover(artist, "Track (Other Remix)", []) is None
 
 
 def test_remix_and_guest_sleeves_require_matching_credits(monkeypatch):

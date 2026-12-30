@@ -233,6 +233,10 @@ Windows applies edits immediately and retries synchronization on reconnect.
 It keeps both sides of a conflict until the next explicit edit. Resetting
 an offset to zero also syncs.
 
+Update both the desktop and Pi to sync offsets beyond 30 seconds. If an older
+Pi rejects a correction, Lyrica keeps it on that desktop and continues syncing
+other tracks. After updating the Pi, adjust the track again to send the value.
+
 ### Artwork
 
 The Pi prefers matching catalogue artwork. If it is missing, Windows can
