@@ -278,13 +278,12 @@ def test_a_nonsense_place_is_ignored(store):
     assert config.saved_place() is None
 
 
-def test_a_wild_offset_is_clamped(store):
-    # A nudge is a correction, not a seek. Restoring a mis-saved one would show
-    # the wrong line with no obvious cause.
+def test_long_offsets_survive_but_invalid_values_are_ignored(store):
     config.settings_path().write_text('{"offset": 9999}', encoding="utf-8")
-    assert config.saved_offset() == config.OFFSET_LIMIT_S
-    config.settings_path().write_text('{"offset": "late"}', encoding="utf-8")
-    assert config.saved_offset() == 0.0
+    assert config.saved_offset() == 9999.0
+    for invalid in ('"late"', 'true', '1e999', 'NaN', '1e30'):
+        config.settings_path().write_text('{"offset": ' + invalid + '}', encoding="utf-8")
+        assert config.saved_offset() == 0.0
 
 
 def test_saving_the_same_value_twice_does_not_rewrite(store):

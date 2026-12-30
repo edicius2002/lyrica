@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 
 from lyrica.artist_names import ArtistReading, artist_cache_mode, artist_readings, clean_artist
 from lyrica.metadata import LookupCandidate
+from lyrica.sessions.browsers import browser_family
 
 # Browser apps may leave `artist` empty and encode "Artist - Title" in the title
 BROWSER_HINTS = ("chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "safari")
@@ -150,7 +151,7 @@ class Snapshot:
 
     @property
     def is_browser(self) -> bool:
-        return any(h in self.app.lower() for h in BROWSER_HINTS)
+        return bool(browser_family(self.app)) or any(h in self.app.lower() for h in BROWSER_HINTS)
 
     @property
     def is_youtube(self) -> bool:

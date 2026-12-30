@@ -241,6 +241,44 @@ def test_remote_mode_uses_new_generation_for_two_videos_with_identical_metadata(
     assert len(saved) == 1
 
 
+def test_older_library_rejecting_long_delay_keeps_local_edit_and_syncs_next_song(
+        tmp_path, monkeypatch):
+    from lyrica.library.server import Library, make_server
+    from lyrica.library.store import Store
+
+    long, other = song(), song(external="b" * 11)
+    database = Store(tmp_path / "pi.sqlite")
+    database.register(long)
+    database.register(other)
+    save = database.set_offset
+
+    def legacy_offset(key, edit):
+        if abs(edit["offset_ms"]) > 30_000:
+            raise ValueError("invalid offset edit")
+        return save(key, edit)
+
+    monkeypatch.setattr(database, "set_offset", legacy_offset)
+    remote = Library(database)
+    with make_server(remote, "sample-token", 0) as http:
+        server = threading.Thread(target=http.serve_forever, daemon=True)
+        server.start()
+        local = LibraryClient(f"http://127.0.0.1:{http.server_port}", "sample-token", tmp_path)
+        try:
+            local.edit(long, "", -65_000)
+            local.edit(other, "", 250)
+            deadline = time.monotonic() + 3
+            while database.get_offset(source_track_key(other))["offset_ms"] != 250:
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            assert ClientStore(local.store.path).offset(long) == -65_000
+            assert database.get_offset(source_track_key(long))["offset_ms"] == 0
+        finally:
+            local.close()
+            http.shutdown()
+            server.join(1)
+            remote.close()
+
+
 def test_real_loopback_service_shares_one_recording_and_recovers_three_offsets(tmp_path):
     from lyrica.library.server import Library, make_server
     from lyrica.library.store import Store
@@ -262,7 +300,8 @@ def test_real_loopback_service_shares_one_recording_and_recovers_three_offsets(t
         server.start()
         local = LibraryClient(f"http://127.0.0.1:{http.server_port}", "sample-token", tmp_path)
         try:
-            for gen, (req, offset) in enumerate(zip(items, [2000, -250, 0], strict=True)):
+            offsets = [75_500, -120_250, 0]
+            for gen, (req, offset) in enumerate(zip(items, offsets, strict=True)):
                 update = wait_for_content(local, req, gen, lambda u: not u.pending and u.content)
                 assert update.content.lyrics.lines == [(0.1, "first")]
                 local.edit(req, "", offset)
@@ -274,7 +313,7 @@ def test_real_loopback_service_shares_one_recording_and_recovers_three_offsets(t
             assert len(fetched) == 1
             http.shutdown()
             server.join(1)
-            for gen, (req, offset) in enumerate(zip(items, [2000, -250, 0], strict=True), 4):
+            for gen, (req, offset) in enumerate(zip(items, offsets, strict=True), 4):
                 update = wait_for_content(local, req, gen, lambda u: not u.pending and u.content)
                 assert update.offset_ms == offset
                 assert update.content.lyrics.lines == [(0.1, "first")]
@@ -453,7 +492,8 @@ def test_client_upgrade_retains_sent_native_operation_and_guards_target(tmp_path
                          ) == ("old-operation", 250, 0, 1)
 
 
-@pytest.mark.parametrize("delta,expected", [(500, 2500), (-2000, 0), (0, 2000), (29_000, 30_000)])
+@pytest.mark.parametrize("delta,expected", [(500, 2500), (-2000, 0), (0, 2000),
+                                           (29_000, 31_000), (-92_250, -90_250)])
 def test_native_pending_nudge_uses_remote_baseline_and_freezes_once(tmp_path, delta, expected):
     path = tmp_path / "client.sqlite"
     store = ClientStore(path)

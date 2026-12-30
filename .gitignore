@@ -35,3 +35,4 @@ research/shots/
 *.html
 !docs/**/*.html
 !browser/chrome/listen.html
+!browser/chrome/options.html

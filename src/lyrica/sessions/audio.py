@@ -5,16 +5,17 @@ import logging
 import sys
 from pathlib import PureWindowsPath
 
-from lyrica.browser_source import is_chrome_app
 from lyrica.library.contract import is_spotify_app
+from lyrica.sessions.browsers import browser_family
 
 logger = logging.getLogger(__name__)
 
 
 def audio_identity(app: str) -> str:
     """Match a media-session app ID to its executable name or packaged app ID."""
-    if is_chrome_app(app):
-        return "chrome.exe"
+    family = browser_family(app)
+    if family:
+        return "msedge.exe" if family == "edge" else family + ".exe"
     if is_spotify_app(app):
         return "spotify.exe"
     name = PureWindowsPath(app).name.casefold()

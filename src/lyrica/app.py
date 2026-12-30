@@ -53,7 +53,7 @@ from lyrica import (
     meter as meter_mod,
 )
 from lyrica import palette as palette_mod
-from lyrica.browser_source import BrowserSource, is_chrome_app
+from lyrica.browser_source import BrowserSource
 from lyrica.library.client import Content, LibraryClient
 from lyrica.library.contract import is_spotify_app, playback_request, source_track_key
 from lyrica.lineview import LineView
@@ -68,6 +68,7 @@ from lyrica.lyrics import (
 from lyrica.overlay_text import OUTLINE_COLOUR, measure, split_for_wrapping
 from lyrica.providers import fetch_for_candidates
 from lyrica.sessions import Snapshot, clean_title, create_reader
+from lyrica.sessions.browsers import browser_family
 from lyrica.workers import TrackWorkers, WorkerResult
 
 # Logical pixels at 96 dpi; scaled by the chrome's DPI factor at startup.
@@ -652,7 +653,7 @@ class Overlay:
     def __init__(self):
         self.reader = create_reader(interval=0.5)
         self._browser_source = (
-            BrowserSource() if os.name == "nt" and os.getenv("LYRICA_BROWSER_SOURCE") == "1"
+            BrowserSource() if os.getenv("LYRICA_BROWSER_SOURCE") == "1"
             else None
         )
         self._source_snapshot = None
@@ -1180,7 +1181,7 @@ class Overlay:
 
     def _video_for_mix(self, snap: Snapshot, *, display=False) -> str:
         if (not self._dj or not snap.ok or snap.session_ambiguous
-                or not is_chrome_app(snap.app)):
+                or not browser_family(snap.app)):
             return ""
         request = self._library_observation(snap)
         if request and request["source"] == "youtube" and request["external_id"]:
@@ -1198,20 +1199,34 @@ class Overlay:
 
     def _observe_mix(self, snap: Snapshot) -> dj.Slot | None:
         video = self._video_for_mix(snap, display=True)
-        if not video and not self._dj.video_id:
-            return None
         reading = self._dj_recognition
         duration = snap.duration
         previous = self._loading.snapshot
-        # Chrome drops the video ID while pausing, seeking or resampling. Keep
+        # Browsers can drop the video ID while pausing, seeking or resampling. Keep
         # the existing display only. Controls still require _video_for_mix.
-        if (not video and snap.ok and not snap.session_ambiguous and self._loading.mix
+        if (not video and self._dj.video_id and snap.ok and not snap.session_ambiguous
+                and self._loading.mix
                 and snap.playback_key() == previous.playback_key()
                 and (not snap.duration or abs(snap.duration - previous.duration) <= 1)
                 and (self._library_request or {}).get("source", "") in ("", "youtube")):
             video = self._dj.video_id
             reading = self._dj.reading
             duration = duration or previous.duration
+        if not video:
+            if self._dj.video_id:
+                self._dj.reset()
+            # OS metadata alone can identify a set, never a specific upload.
+            # Leave the player unbound and skip all listing and history work.
+            if (not snap.ok or snap.session_ambiguous or not browser_family(snap.app)
+                    or (self._library_request or {}).get("source", "") not in ("", "youtube")
+                    or duration < 1200 or not dj.likely_set(snap.title, duration, snap.artist)):
+                return None
+            slot = self._loading.mix
+            if (slot and slot.key == "browser/set" and previous.duration == duration
+                    and previous.playback_key() == snap.playback_key()):
+                return slot
+            return dj.Slot("browser/set", dj.Segment(0, duration, "DJ set", ""),
+                           ready=True, status="DJ set · No video ID")
         previous_candidate = self._dj.candidate
         mix = self._dj.observe(video, snap.title, duration, snap.live_position(),
                                self._dj_chapters, reading, channel=snap.artist,
@@ -1330,8 +1345,7 @@ class Overlay:
         snap = self.reader.snapshot
         if self._demo:
             if self._shown.can_sync and self._shown.mix and self._shown.mix.key.startswith("demo/"):
-                limit = config.OFFSET_LIMIT_S
-                self.offset = self._shown.offset = max(-limit, min(limit, self.offset + dt))
+                self.offset = self._shown.offset = self.offset + dt
             return
         if self._shown.mix or self._loading.mix:
             self._set_offset(self.offset + dt)
@@ -1366,12 +1380,13 @@ class Overlay:
         target = track or self._shown
         if target.lyrics_state == LYRICS_ABSENT or (target.lyrics and target.lyrics.instrumental):
             return
-        value = max(-config.OFFSET_LIMIT_S, min(config.OFFSET_LIMIT_S, seconds))
+        if not config.valid_offset(seconds):
+            return
         if self._shown.mix or self._loading.mix:
             if not target.can_sync or not self._mix_is_current(local_offset=True):
                 return
-            config.save_offset(value, self._shown.mix.key)
-            self._shown.offset = value
+            config.save_offset(seconds, self._shown.mix.key)
+            self._shown.offset = seconds
         elif self._library:
             snap = self.reader.snapshot
             track = track or self._shown
@@ -1379,14 +1394,14 @@ class Overlay:
                     or snap.playback_key() != track.snapshot.playback_key()
                     or self._library_observation(snap) != track.library_request):
                 return
-            track.offset = value
+            track.offset = seconds
             track.offset_edited = True
-            self._library.edit(track.library_request, track.edit_session, round(value * 1000))
+            self._library.edit(track.library_request, track.edit_session, round(seconds * 1000))
             if track is not self._shown:
                 return
         else:
-            config.save_offset(value, self.track_key)
-        self.offset = value
+            config.save_offset(seconds, self.track_key)
+        self.offset = seconds
 
     # --- collapsing to the card ---
     def _card_span(self) -> int:
@@ -1964,7 +1979,7 @@ class Overlay:
 
     @staticmethod
     def _is_unnamed_reel(snap: Snapshot) -> bool:
-        return (is_chrome_app(snap.app) and snap.title.strip().casefold() == "instagram"
+        return (bool(browser_family(snap.app)) and snap.title.strip().casefold() == "instagram"
                 and not snap.artist.strip() and not snap.album.strip())
 
     def _lookup_candidates(self, snap: Snapshot):
@@ -2502,7 +2517,7 @@ class Overlay:
     def _source_for_card(self, shown: Snapshot, current: Snapshot) -> str:
         if self._library and self._shown is not self._loading:
             return ""
-        if (self._browser_source is None or not shown.ok or not is_chrome_app(shown.app)
+        if (self._browser_source is None or not shown.ok or not browser_family(shown.app)
                 or not current.ok or current.session_ambiguous
                 or current.playback_key() != shown.playback_key()):
             self._source_snapshot = None
@@ -3650,7 +3665,7 @@ class Overlay:
             if mix.ready:
                 self._loading.lyrics = mix.lyrics
                 self._loading.lyrics_state = lyrics_state(mix.lyrics)
-        elif snap.ok and (self._library or (self._browser_source and is_chrome_app(snap.app))):
+        elif snap.ok and (self._library or (self._browser_source and browser_family(snap.app))):
             self._observe_source_track(snap)
         elif not snap.ok and self._shown.mix and self._shown.mix.key.startswith("demo/"):
             self._fetching_key = ""
@@ -3663,7 +3678,7 @@ class Overlay:
             self._library_request = None
         elif not snap.ok:
             self._fetching_key = ""
-        elif (snap.playback_key() != self._fetching_key
+        elif (self._loading.mix or snap.playback_key() != self._fetching_key
               or snap.library_pending != self._loading.snapshot.library_pending
               or snap.session_ambiguous != self._loading.snapshot.session_ambiguous):
             self._fetching_key = snap.playback_key()

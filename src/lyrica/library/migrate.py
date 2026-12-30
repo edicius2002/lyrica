@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import math
 import re
 import sqlite3
 import tempfile
@@ -70,9 +69,7 @@ def _import(root: Path, store: Store) -> dict:
             lyrics["existing"] += len(batch) - changed
     with store.transaction() as db:
         for key, value in entries.items():
-            if (len(key.split("|", 2)) != 3 or type(value) not in (int, float)
-                    or not -config.OFFSET_LIMIT_S <= value <= config.OFFSET_LIMIT_S
-                    or not math.isfinite(value)):
+            if len(key.split("|", 2)) != 3 or not config.valid_offset(value):
                 offsets["invalid"] += 1
                 continue
             source = "spotify" if is_spotify_app(key.partition("|")[0]) else ""

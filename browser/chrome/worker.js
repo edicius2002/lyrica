@@ -48,6 +48,24 @@ async function readTab(tab) {
 
 let session;
 let legacyUntil = 0;
+async function browserFamily() {
+  // A browser can deliberately use Chrome's UA. Allow an explicit, local
+  // choice per profile and never send user agents or brand lists to Lyrica.
+  const {browser} = await chrome.storage.local?.get("browser") || {};
+  if (["brave", "edge", "opera", "vivaldi", "arc", "chromium", "chrome"].includes(browser)) {
+    return browser;
+  }
+  const nav = globalThis.navigator;
+  const brands = nav?.userAgentData?.brands?.map(item => item.brand) || [];
+  const ua = nav?.userAgent || "";
+  if (brands.includes("Brave") || await nav?.brave?.isBrave?.()) return "brave";
+  if (brands.includes("Microsoft Edge") || /\bEdg\//.test(ua)) return "edge";
+  if (brands.includes("Opera") || /\bOPR\//.test(ua)) return "opera";
+  if (brands.includes("Vivaldi") || /\bVivaldi\//.test(ua)) return "vivaldi";
+  if (brands.includes("Arc")) return "arc";
+  return "chrome";
+}
+
 async function publish(tabs, uncertain) {
   if (!session) {
     const saved = await chrome.storage.session.get("sender");
@@ -60,6 +78,7 @@ async function publish(tabs, uncertain) {
   // Reserve the sequence before sending, including across worker restarts.
   await chrome.storage.session.set({ sender: session });
   const { client, sequence } = session;
+  const browser = await browserFamily();
   const controller = new AbortController();
   const cutoff = setTimeout(() => controller.abort(), 700);
   const send = body => fetch(endpoint, {
@@ -73,12 +92,18 @@ async function publish(tabs, uncertain) {
     signal: controller.signal
   });
   try {
-    if (performance.now() >= legacyUntil) {
+    if (browser !== "chrome" || performance.now() >= legacyUntil) {
       // Only one unambiguous tab may contribute a bounded chapter list.
       const basic = tabs.map(({ chapters, recognition, dj_set, ...rest }) => rest);
       const extra = !uncertain && tabs.length === 1 &&
         (tabs[0].chapters || tabs[0].recognition || tabs[0].dj_set);
-      let response = await send({ version: 2, client, sequence, tabs: extra ? tabs : basic, uncertain });
+      const report = {client, sequence, tabs: extra ? tabs : basic, uncertain};
+      if (browser !== "chrome") {
+        // Older desktops would attribute a v1/v2 report to Chrome.
+        await send({version: 3, browser, ...report});
+        return;
+      }
+      let response = await send({version: 2, ...report});
       // Preserve chapters and recognition on desktops predating set tags.
       if (response.status === 400 && extra && tabs[0].dj_set) {
         const { dj_set, ...tab } = tabs[0];

@@ -1,4 +1,4 @@
-"""Match fresh Chrome companion observations to the session Windows selected."""
+"""Match fresh companion observations to the browser selected by the OS."""
 
 import json
 import logging
@@ -14,6 +14,7 @@ from time import monotonic
 from uuid import UUID
 
 from lyrica.sessions.base import Snapshot, split_browser_title
+from lyrica.sessions.browsers import COMPANION_BROWSERS, browser_family
 
 _HOST = "127.0.0.1"
 _PORT = 43829
@@ -30,14 +31,6 @@ _TTL = 8.0
 _MAX_BODY = 65536
 _MAX_CLIENTS = 8
 logger = logging.getLogger(__name__)
-
-
-def is_chrome_app(app: str) -> bool:
-    app = app.strip().lower()
-    return (app in {"chrome", "chrome.exe", "google chrome", "chrome beta",
-                    "chrome dev", "chrome canary", "chrome sxs"}
-            or re.fullmatch(r"chrome\.userdata\.(?:default|profile[0-9]+)", app) is not None
-            or app.replace("/", "\\").endswith("\\chrome.exe"))
 
 
 def _normal(text: str) -> str:
@@ -126,7 +119,7 @@ class _Tab:
     @classmethod
     def parse(cls, item: dict, version: int):
         required = {"site", "title", "artist", "duration", "position"}
-        optional = {"external_id", "chapters", "recognition", "dj_set"} if version == 2 else set()
+        optional = {"external_id", "chapters", "recognition", "dj_set"} if version >= 2 else set()
         if (not isinstance(item, dict) or not required <= item.keys()
                 or (item.keys() - required) - optional):
             raise ValueError("invalid tab")
@@ -162,6 +155,7 @@ class _Report:
     at: float
     uncertain: bool
     tabs: tuple[_Tab, ...]
+    browser: str
 
 
 def _report(body: bytes, at: float) -> tuple[str, _Report]:
@@ -169,11 +163,19 @@ def _report(body: bytes, at: float) -> tuple[str, _Report]:
     if not isinstance(obj, dict):
         raise ValueError("invalid observation")
     version = obj.get("version", 1)
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise ValueError("unknown report version")
     fields = {"client", "sequence", "uncertain", "tabs"}
-    if obj.keys() != (fields | {"version"} if version == 2 else fields):
+    if version >= 2:
+        fields.add("version")
+    if version == 3:
+        fields.add("browser")
+    if obj.keys() != fields:
         raise ValueError("invalid observation fields")
+    # Legacy extension reports were issued for Chrome only.
+    browser = obj.get("browser", "chrome")
+    if not isinstance(browser, str) or browser not in COMPANION_BROWSERS:
+        raise ValueError("unknown browser")
     client, seq, uncertain, tabs = (obj[k] for k in ("client", "sequence", "uncertain", "tabs"))
     if not isinstance(client, str) or str(UUID(client)) != client:
         raise ValueError("invalid client")
@@ -181,7 +183,7 @@ def _report(body: bytes, at: float) -> tuple[str, _Report]:
         raise ValueError("invalid sequence or uncertainty")
     if not isinstance(tabs, list) or len(tabs) > 16:
         raise ValueError("invalid tab count")
-    return client, _Report(seq, at, uncertain, tuple(_Tab.parse(t, version) for t in tabs))
+    return client, _Report(seq, at, uncertain, tuple(_Tab.parse(t, version) for t in tabs), browser)
 
 
 def _smtc_position(snap: Snapshot) -> float | None:
@@ -259,7 +261,9 @@ class _Observations:
                 self.latest = self.latest | expired
 
     def identity_for(self, snap: Snapshot) -> BrowserIdentity | None:
-        if not snap.ok or not snap.playing or snap.session_ambiguous or not is_chrome_app(snap.app):
+        browser = browser_family(snap.app)
+        if (not snap.ok or not snap.playing or snap.session_ambiguous
+                or browser not in COMPANION_BROWSERS or snap.playback_rate != 1):
             return None
         now = monotonic()
         if now < self.overflow_until:
@@ -269,7 +273,7 @@ class _Observations:
         found = None
         for report in self.latest.values():
             age = now - report.at
-            if age >= _TTL:
+            if report.browser != browser or age >= _TTL:
                 continue
             if report.uncertain:
                 return None
@@ -379,7 +383,7 @@ class _Server(ThreadingMixIn, TCPServer):
             self.slots.release()
 
     def handle_error(self, request, client_address):
-        logger.debug("Chrome companion connection interrupted")
+        logger.debug("Browser companion connection interrupted")
 
     def service_actions(self):
         self.observations.expire()
@@ -397,14 +401,14 @@ class BrowserSource:
         try:
             server = _Server()
         except OSError:
-            logger.warning("Chrome companion could not listen on the loopback port")
+            logger.warning("Browser companion could not listen on the loopback port")
             return False
         try:
             threading.Thread(target=server.serve_forever, args=(0.2,), daemon=True,
                              name="browser-source").start()
         except RuntimeError:
             server.server_close()
-            logger.warning("Chrome companion could not start its receiver thread")
+            logger.warning("Browser companion could not start its receiver thread")
             return False
         self._server = server
         return True

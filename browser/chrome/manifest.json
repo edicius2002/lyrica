@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Lyrica",
-  "description": "Connect Chrome to Lyrica for Windows to display playback sources and identify tracks in YouTube DJ sets.",
-  "version": "1.5.1",
+  "description": "Connect your browser to Lyrica on Windows and macOS for playback sources and track identification in YouTube DJ sets.",
+  "version": "1.6.0",
+  "options_ui": { "page": "options.html", "open_in_tab": false },
   "minimum_chrome_version": "116",
   "action": { "default_title": "Identify tracks in this video with Shazam" },
   "content_security_policy": {

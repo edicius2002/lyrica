@@ -64,14 +64,6 @@ def _parse_size(raw: str, source: str) -> float | None:
 
 # How solid the panel is. Below the lower bound the desktop reads through the
 # text; at 1.0 it is an opaque slab and stops being glass at all.
-# How far the sync nudge may be remembered. A correction, not a seek.
-# How far a nudge may go. Wide enough for a music video's intro, which is the
-# thing it mostly corrects: one measured video ran twenty seconds ahead of a
-# lyric timeline written for the release. Still bounded, because past this it is
-# a mis-saved file rather than a preference — and the card shows the figure, so
-# a large one is never a mystery.
-OFFSET_LIMIT_S = 30.0
-
 OPACITY_MIN, OPACITY_MAX = 0.60, 1.0
 OPACITY_DEFAULT = 0.90
 
@@ -390,13 +382,13 @@ def _is_pair(value) -> bool:
             and all(isinstance(v, (int, float)) for v in value))
 
 
-def _bounded_offset(value) -> float:
-    if not isinstance(value, (int, float)):
-        return 0.0
-    # Bounded, because a nudge is a correction and not a seek: anything past a
-    # few seconds is a mis-saved file rather than a preference, and restoring it
-    # would show the wrong line with no obvious cause.
-    return max(-OFFSET_LIMIT_S, min(OFFSET_LIMIT_S, float(value)))
+def valid_offset(seconds) -> bool:
+    """Accept any duration representable in the library's SQLite millisecond column."""
+    return type(seconds) in (int, float) and -(2**63) <= seconds * 1000 < 2**63
+
+
+def _read_offset(value) -> float:
+    return float(value) if valid_offset(value) else 0.0
 
 
 # How many tracks keep a remembered nudge. A nudge is worth a few bytes and
@@ -418,14 +410,16 @@ def saved_offset(track: str = "") -> float:
         # The presence of this map is the migration marker. Once one track has
         # been given its own nudge, an absent entry means this track was reset
         # to zero; it must not inherit the old global value again.
-        return _bounded_offset(offsets.get(track))
+        return _read_offset(offsets.get(track))
     # Whatever a single global nudge was set to before nudges were per track.
     # Still honoured as the starting point for a track that has none of its own.
-    return _bounded_offset(remembered.get("offset"))
+    return _read_offset(remembered.get("offset"))
 
 
 def save_offset(seconds: float, track: str = "") -> None:
-    value = round(_bounded_offset(seconds), 2)
+    if not valid_offset(seconds):
+        return
+    value = round(seconds, 2)
     if not track:
         if value == 0.0:
             remove_setting("offset")

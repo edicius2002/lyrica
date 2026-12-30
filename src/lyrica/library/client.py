@@ -45,11 +45,6 @@ def _spotify_key(request):
     return spotify_metadata_key(request) if request["duration"] > 0 else None
 
 
-def _nudged(offset, delta):
-    limit = round(config.OFFSET_LIMIT_S * 1000)
-    return max(-limit, min(limit, offset + delta))
-
-
 @dataclass(frozen=True)
 class Content:
     lyrics: Lyrics | None
@@ -386,12 +381,12 @@ class ClientStore:
                 # This observation now has the same confirmed destination. Preserve
                 # the immutable in-flight operation and add to the latest local intent.
                 db.execute("UPDATE edits SET desired=? WHERE track=?",
-                           (_nudged(target["desired"], row["delta"]), key))
+                           (target["desired"] + row["delta"], key))
                 db.execute("DELETE FROM edits WHERE track=?", (pending,))
                 return
             # Freeze the relative intent once, against the confirmed remote revision.
             db.execute("UPDATE edits SET desired=?,base=?,delta=NULL WHERE track=?",
-                       (_nudged(offset, row["delta"]), revision, pending))
+                       (offset + row["delta"], revision, pending))
         db.execute("UPDATE edits SET track=?,basis=NULL WHERE track=?", (key, pending))
 
     def remember(self, request, reply, *, content=False, partial=False, checked_track=None):
@@ -501,13 +496,13 @@ class ClientStore:
                 if existing["conflict"]:
                     return
                 db.execute("UPDATE edits SET desired=?,delta=delta+? WHERE track=?",
-                           (_nudged(existing["desired"], delta), delta, pending))
+                           (existing["desired"] + delta, delta, pending))
             else:
                 cached = db.execute("""
                     SELECT coalesce(edits.desired, tracks.offset) FROM tracks
                     LEFT JOIN edits ON edits.track=tracks.id WHERE tracks.id=?
                 """, (track,)).fetchone()
-                projected = _nudged(cached[0] if cached else 0, delta)
+                projected = (cached[0] if cached else 0) + delta
                 db.execute("""
                     INSERT INTO edits(track,desired,base,operation,request,basis,session,delta)
                     VALUES (?,?,0,?,?,?,?,?)
@@ -592,8 +587,9 @@ def request_json(url, token, method, path, payload=None, library_id=None, *, ses
                                 headers=headers, allow_redirects=False)
         if library_id and response.headers.get("X-Lyrica-Library") != library_id:
             raise OSError("Library identity mismatch")
+        edit = method == "PUT" and path.endswith("/offset")
         if (response.status_code not in (200, 202, 404, 409)
-                and not (path == "/v1/player-cover" and response.status_code == 400)):
+                and not (response.status_code == 400 and (edit or path == "/v1/player-cover"))):
             raise OSError(f"library returned HTTP {response.status_code}")
         body = response.json()
         if not isinstance(body, dict):
@@ -970,6 +966,12 @@ class LibraryClient:
                             self.store.hold(op["operation_id"])
                             continue
                         status, reply = self._api("PUT", path, op)
+                    if status == 400:
+                        # Older libraries reject long offsets. Keep the local value and
+                        # let other tracks sync. A new edit will retry this track.
+                        self.store.hold(op["operation_id"])
+                        log.warning("Library rejected an offset. Keeping the edit locally.")
+                        continue
                     if status not in (200, 409):
                         raise OSError("offset update failed")
                     self.store.acknowledge(request, op, reply, status == 409)

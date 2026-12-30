@@ -4,19 +4,21 @@ Lyrica displays the current track above the set title and video clock. The panel
 
 ## Getting started
 
-1. Set up the [Chrome companion](configuration.md#chrome-companion) on Windows. Use Chrome 116 or later.
+1. Set up the [browser companion](configuration.md#browser-companion) on Windows or macOS for video IDs and chapters.
 2. Play a YouTube set at normal speed in one audible tab. Expand the description if YouTube has truncated the tracklist.
 3. Check the source label on the card. Lyrica can identify a track from a list without capturing audio. For missing or uncertain entries, [enable audio recognition](#audio-recognition) for that video.
 
 If Lyrica misses a set, focus the panel while the YouTube video is playing and press `Ctrl` + `M`. Lyrica remembers the video ID locally. Press the same shortcut to remove the tag and restore automatic detection. The shortcut requires a confirmed video ID and leaves audio capture off unless you have already enabled it.
 
-The DJ card stays visible even when the tracklist search finds nothing. If Chrome briefly loses the ID during a pause or seek, the same playback session can keep its card. The retained display alone cannot authorize seeking, tagging or pasting a list.
+The DJ card stays visible even when the tracklist search finds nothing. If the browser briefly loses the ID during a pause or seek, the same playback session can keep its card. The retained display alone cannot authorize seeking, tagging or pasting a list.
 
 For an example, open [Boiler Room London at 1:04:24](https://www.youtube.com/watch?v=j6QqIbRPQ34&t=3864s). The bundled [MixMachina listing](https://www.mixmachina.com/set/marlon-hoffstadt-b2b-malugi-boiler-room-london-club-heart-br-j6QqIbRPQ34/) places *Reparations* by Yak between 1:04:20 and 1:09:10. Published timestamps can vary.
 
 For a local demonstration, focus Lyrica and press `Ctrl` + `D`. The 22-second sequence shows a search, a tracklist match, and a fictional track with synchronized lyrics. Press the shortcut again to exit early. The demonstration leaves playback and saved offsets unchanged. With Lyrica closed, run `Lyrica.exe --demo-dj` for the same sequence.
 
 ## Reading the card
+
+**DJ set · No video ID** appears when a browser reports a likely set of at least 20 minutes. The panel displays its title and clock. A confirmed video ID enables tracklist lookup and editing.
 
 | Label | Interpretation |
 | --- | --- |
@@ -42,13 +44,13 @@ Select **Extensions → Lyrica** during playback. Activation applies only to the
 | ! | Recognition encountered an error. Hover over the icon for details. |
 | ? | Open a supported YouTube video before activating recognition. |
 
-Chrome processes ten-second windows of tab audio in memory. The extension uses shazamio-core to generate fingerprints locally and sends them to an unofficial Shazam endpoint. The service receives a fingerprint, duration, timestamp, and connection IP address. It can identify the recording. The extension does not capture microphone input or send raw audio to Shazam.
+The extension processes ten-second windows of tab audio in memory. The extension uses shazamio-core to generate fingerprints locally and sends them to an unofficial Shazam endpoint. The service receives a fingerprint, duration, timestamp, and connection IP address. It can identify the recording. The extension does not capture microphone input or send raw audio to Shazam.
 
 When the first two windows agree, identification typically requires about 20–30 seconds. Cuts, loops, tempo changes, and endpoint availability can affect recognition. Without a match, the panel can continue to display a listed track. See [recognition and storage](dj-recognition.md) for provider requests, retention periods, and opt-out settings.
 
 ## Synchronization and seeking
 
-Focus Lyrica to adjust a track with synchronized lyrics. Press `+` or `-` on the main keyboard or numeric keypad for 0.25-second increments. Hold `Ctrl` with the main keyboard keys for one-second increments. The lower-right corner shows the signed offset to two decimal places. The limit is ±30 seconds. Returning to zero removes the correction.
+Focus Lyrica to adjust a track with synchronized lyrics. Press `+` or `-` on the main keyboard or numeric keypad for 0.25-second increments. Hold `Ctrl` with the main keyboard keys for one-second increments. The lower-right corner shows the signed offset to two decimal places. You can advance or delay lyrics by more than 30 seconds. Returning to zero removes the correction.
 
 Lyrica stores each occurrence separately by video and start position. When lyrics are unavailable, untimed, or loading, the offset remains hidden and cannot be changed. A previous correction remains intact.
 

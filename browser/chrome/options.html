@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Lyrica · Browser</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.5 system-ui; }
+  body { min-width: 320px; max-width: 440px; margin: 24px; }
+  select { display: block; font: inherit; margin-top: 8px; width: 100%; padding: 6px; }
+</style>
+<label>Browser running Lyrica
+  <select id="browser">
+    <option value="auto">Detect automatically</option>
+    <option value="brave">Brave</option>
+    <option value="chrome">Google Chrome</option>
+    <option value="edge">Microsoft Edge</option>
+    <option value="opera">Opera / Opera GX</option>
+    <option value="vivaldi">Vivaldi</option>
+    <option value="arc">Arc</option>
+    <option value="chromium">Chromium</option>
+  </select>
+</label>
+<p>If your browser identifies itself as Chrome, select its actual name so Lyrica can match the playing tab.</p>
+<output id="status"></output>
+<script src="options.js"></script>
+</html>

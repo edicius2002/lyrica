@@ -21,10 +21,12 @@ def snap(**changes):
                             ok=True, playing=True), **changes)
 
 
-def payload(*tabs, sequence=1, uncertain=False, client=None, version=1):
+def payload(*tabs, sequence=1, uncertain=False, client=None, version=1, browser=None):
     obj = dict(client=client or str(uuid4()), sequence=sequence, tabs=tabs, uncertain=uncertain)
     if version != 1:
         obj["version"] = version
+    if browser is not None:
+        obj["browser"] = browser
     return json.dumps(obj).encode()
 
 
@@ -40,6 +42,46 @@ def observations(monkeypatch):
         reports.publish(*bs._report(payload(*tabs, **fields), now[0]))
 
     return reports, publish, now
+
+
+@pytest.mark.parametrize(("family", "windows", "mac"), [
+    ("brave", "Brave", "com.brave.Browser"),
+    ("brave", "Brave.UserData.Profile3", "com.brave.Browser.beta"),
+    ("edge", "msedge.exe", "com.microsoft.edgemac"),
+    ("opera", "Opera GX", "com.operasoftware.OperaGX"),
+    ("vivaldi", "vivaldi.exe", "com.vivaldi.Vivaldi"),
+    ("chromium", "chromium", "org.chromium.Chromium"),
+    ("arc", "Arc.exe", "company.thebrowser.Browser"),
+])
+def test_dj_reports_are_bound_to_the_playing_browser_on_both_platforms(
+        observations, family, windows, mac):
+    from lyrica.sessions.macos import snapshot_from_payload
+
+    reports, publish, _ = observations
+    video = tab("YouTube", "KOBOSIL - EMOTIONAL SCHRANZ SET (live @ HIVE Festival 2026)",
+                "Kobosil", 5010.681, 1232)
+    publish(dict(video, external_id="abcdefghijk", dj_set=True, recognition="listening"),
+            browser=family, version=3)
+    publish(dict(video, external_id="zzzzzzzzzzz"), version=2, client=str(uuid4()))
+    selected = snap(app=windows, **{k: v for k, v in video.items() if k != "site"})
+    apple = snapshot_from_payload(dict(bundleIdentifier=mac, title=selected.title,
+                                       artist="Kobosil", playing=True, duration=5010.681,
+                                       elapsedTime=1232))
+    for session in (selected, apple):
+        assert session.is_browser
+        assert reports.identity_for(session) == bs.BrowserIdentity(
+            "youtube", "abcdefghijk", recognition="listening", dj_set=True)
+        assert reports.identity_for(replace(session, position=1300)) is None
+    assert reports.identity_for(replace(selected, app="chrome.exe")).external_id == "zzzzzzzzzzz"
+    assert reports.identity_for(replace(selected, app="notbrave.exe")) is None
+    publish(version=3, browser=family, client=str(uuid4()), uncertain=True)
+    assert reports.identity_for(selected) is None
+
+
+@pytest.mark.parametrize("browser", ["", "unknown", "notbrave.exe", 1, ["chrome"]])
+def test_unrecognized_report_browser_is_rejected(browser):
+    with pytest.raises(ValueError):
+        bs._report(payload(tab(), version=3, browser=browser), 0)
 
 
 def test_clock_and_explicit_title_credit_select_only_the_matching_tab(observations):
@@ -181,6 +223,24 @@ def test_http_accepts_only_the_companion_on_literal_loopback(receiver):
     assert receiver.label_for(snap()) == ""
     assert receiver.identity_for(snap()) is None
     receiver.stop()
+
+
+def test_brave_report_upgrades_mac_session_only_at_normal_speed(receiver):
+    from lyrica.sessions.macos import snapshot_from_payload
+
+    headers = {"Origin": bs._ORIGIN, "Content-Type": "application/json"}
+    chapters = "0:00 A - One\n10:00 B - Two\n20:00 C - Three"
+    data = dict(tab("YouTube", duration=3600), external_id="abcdefghijk", chapters=chapters)
+    body = payload(data, version=3, browser="brave")
+    assert request(receiver, body=body, **headers) == (204, bs._ORIGIN)
+    assert receiver.identity_for(snap(duration=3600)) is None
+    mac = dict(bundleIdentifier="com.brave.Browser", title="Dirty Disco", artist="Zomboy",
+               elapsedTime=30, duration=3600, playing=True)
+    assert receiver.identity_for(snapshot_from_payload(mac)).chapters == chapters
+    helper = dict(mac, bundleIdentifier="com.brave.Browser.helper",
+                  parentApplicationBundleIdentifier="com.brave.Browser")
+    assert receiver.identity_for(snapshot_from_payload(helper)).chapters == chapters
+    assert receiver.identity_for(snapshot_from_payload(dict(mac, playbackRate=2))) is None
 
 
 @pytest.mark.parametrize(("site", "source", "external_id"), [

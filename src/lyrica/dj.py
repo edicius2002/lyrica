@@ -364,6 +364,7 @@ def _orient_credits(video, songs, title):
     artists = {
         "-Lpk02lBkSw": {"kachu2k", "absrismusic", "eargasm god", "zwilling", "dvaid"},
         "Q3gN-k5z1dg": {"stoltenhoff", "boltcore", "ueberrest", "noimage"},
+        "GWfHs278AlA": {"reformist"},  # Bandcamp confirms the artist on Shake Ya Hips.
     }.get(video, set())
     credits = {(s.artist, s.title) for s in songs if s.title}
     reverse = (_title_first(credits, title)
